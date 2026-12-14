@@ -1,0 +1,43 @@
+# Secrets & credentials
+.env
+.env.*
+!.env.example
+service-account.json
+*.pem
+*.key
+*.p12
+credentials*.json
+*secret*
+*token*
+*apikey*
+id_rsa*
+
+# JSON configs & runtime data (keep package manifests)
+*.json
+!package.json
+!package-lock.json
+!plugin-runner/package.json
+!plugin-runner/package-lock.json
+
+# Runtime state, local libraries & user books
+data/
+data_local/
+book/
+
+# Build outputs, binaries & caches
+dist/
+build/
+cloud-reader
+cloud-reader.exe
+*.exe
+*.exe~
+node_modules/
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.log
+.DS_Store
+
+# Personal operational notes (contains private deployment info)
+HANDOFF.md

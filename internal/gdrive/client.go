@@ -1,0 +1,313 @@
+package gdrive
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"sync/atomic"
+	"time"
+)
+
+const FolderMimeType = "application/vnd.google-apps.folder"
+const ShortcutMimeType = "application/vnd.google-apps.shortcut"
+
+type FileMeta struct {
+	ID              string `json:"id"`
+	Name            string `json:"name"`
+	MimeType        string `json:"mimeType"`
+	Size            int64  `json:"size,string"`
+	ModifiedTime    string `json:"modifiedTime"`
+	ThumbnailLink   string `json:"thumbnailLink,omitempty"`
+	ShortcutDetails *struct {
+		TargetID       string `json:"targetId"`
+		TargetMimeType string `json:"targetMimeType"`
+	} `json:"shortcutDetails,omitempty"`
+}
+
+type Client struct {
+	tokens     *TokenProvider
+	httpClient *http.Client
+
+	apiCalls   atomic.Int64
+	rangeCalls atomic.Int64
+	rangeBytes atomic.Int64
+}
+
+func NewClient(tokens *TokenProvider) *Client {
+	transport := &http.Transport{
+		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   16,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		ForceAttemptHTTP2:     true,
+	}
+	return &Client{
+		tokens: tokens,
+		httpClient: &http.Client{
+			Transport: transport,
+			Timeout:   60 * time.Second,
+		},
+	}
+}
+
+func (c *Client) Stats() (apiCalls, rangeCalls, rangeBytes int64) {
+	return c.apiCalls.Load(), c.rangeCalls.Load(), c.rangeBytes.Load()
+}
+
+func (c *Client) ClientEmail() string {
+	return c.tokens.ClientEmail()
+}
+
+func (c *Client) doAuthed(ctx context.Context, req *http.Request) (*http.Response, error) {
+	tok, err := c.tokens.Token(ctx)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	c.apiCalls.Add(1)
+	return c.httpClient.Do(req)
+}
+
+func isRetryableStatus(code int) bool {
+	return code == http.StatusTooManyRequests ||
+		code == http.StatusInternalServerError ||
+		code == http.StatusBadGateway ||
+		code == http.StatusServiceUnavailable ||
+		code == http.StatusGatewayTimeout
+}
+
+func (c *Client) doAuthedRetry(ctx context.Context, buildReq func() (*http.Request, error)) (*http.Response, error) {
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		req, err := buildReq()
+		if err != nil {
+			return nil, err
+		}
+		resp, err := c.doAuthed(ctx, req)
+		if err == nil {
+			if !isRetryableStatus(resp.StatusCode) || attempt == 2 {
+				return resp, nil
+			}
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			resp.Body.Close()
+		} else {
+			lastErr = err
+			if ctx.Err() != nil || attempt == 2 {
+				return nil, err
+			}
+		}
+		backoff := time.Duration(250*(1<<attempt)) * time.Millisecond
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(backoff):
+		}
+	}
+	return nil, lastErr
+}
+
+func (c *Client) GetFileMeta(ctx context.Context, fileID string) (*FileMeta, error) {
+	u := fmt.Sprintf("https://www.googleapis.com/drive/v3/files/%s?fields=id,name,mimeType,size,modifiedTime,shortcutDetails&supportsAllDrives=true",
+		url.PathEscape(fileID))
+	resp, err := c.doAuthedRetry(ctx, func() (*http.Request, error) {
+		return http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("drive meta error (%d): %s", resp.StatusCode, string(body))
+	}
+	var m FileMeta
+	if err := json.Unmarshal(body, &m); err != nil {
+		return nil, err
+	}
+	return &m, nil
+}
+
+func (c *Client) ListChildren(ctx context.Context, folderID string) ([]FileMeta, error) {
+	var all []FileMeta
+	pageToken := ""
+
+	for {
+		params := url.Values{}
+		params.Set("q", fmt.Sprintf("'%s' in parents and trashed = false", folderID))
+		params.Set("fields", "nextPageToken,files(id,name,mimeType,size,modifiedTime,shortcutDetails)")
+		params.Set("pageSize", "1000")
+		params.Set("supportsAllDrives", "true")
+		params.Set("includeItemsFromAllDrives", "true")
+		if pageToken != "" {
+			params.Set("pageToken", pageToken)
+		}
+
+		u := "https://www.googleapis.com/drive/v3/files?" + params.Encode()
+		resp, err := c.doAuthedRetry(ctx, func() (*http.Request, error) {
+			return http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		})
+		if err != nil {
+			return nil, err
+		}
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+		resp.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("drive list error (%d): %s", resp.StatusCode, string(body))
+		}
+
+		var page struct {
+			NextPageToken string     `json:"nextPageToken"`
+			Files         []FileMeta `json:"files"`
+		}
+		if err := json.Unmarshal(body, &page); err != nil {
+			return nil, err
+		}
+		all = append(all, page.Files...)
+		if page.NextPageToken == "" {
+			break
+		}
+		pageToken = page.NextPageToken
+	}
+
+	return all, nil
+}
+
+// FetchRange fetches [start, end] inclusive bytes of a Google Drive file.
+func (c *Client) FetchRange(ctx context.Context, fileID string, start, end int64) ([]byte, error) {
+	u := fmt.Sprintf("https://www.googleapis.com/drive/v3/files/%s?alt=media&supportsAllDrives=true",
+		url.PathEscape(fileID))
+	rangeHdr := "bytes=" + strconv.FormatInt(start, 10) + "-" + strconv.FormatInt(end, 10)
+
+	resp, err := c.doAuthedRetry(ctx, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Range", rangeHdr)
+		return req, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return nil, fmt.Errorf("drive range error (%d): %s", resp.StatusCode, string(errBody))
+	}
+
+	// Pre-allocate exact expected slice capacity to avoid repeated io.ReadAll doublings
+	wantCap := end - start + 1
+	if resp.ContentLength > 0 && resp.ContentLength < wantCap {
+		wantCap = resp.ContentLength
+	}
+	if wantCap < 0 || wantCap > 32<<20 {
+		wantCap = 64 * 1024
+	}
+	buf := bytes.NewBuffer(make([]byte, 0, wantCap))
+	if _, err := io.Copy(buf, resp.Body); err != nil {
+		return nil, err
+	}
+	data := buf.Bytes()
+	c.rangeCalls.Add(1)
+	c.rangeBytes.Add(int64(len(data)))
+	return data, nil
+}
+
+// OpenStream opens a streaming reader for a whole Google Drive file (used for standalone images or TXT).
+func (c *Client) OpenStream(ctx context.Context, fileID string) (io.ReadCloser, string, int64, error) {
+	u := fmt.Sprintf("https://www.googleapis.com/drive/v3/files/%s?alt=media&supportsAllDrives=true",
+		url.PathEscape(fileID))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, "", 0, err
+	}
+	resp, err := c.doAuthed(ctx, req)
+	if err != nil {
+		return nil, "", 0, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		resp.Body.Close()
+		return nil, "", 0, fmt.Errorf("drive stream error (%d): %s", resp.StatusCode, string(errBody))
+	}
+	return resp.Body, resp.Header.Get("Content-Type"), resp.ContentLength, nil
+}
+
+// CreateFolder creates a subfolder inside parentID (uses 0 storage quota).
+func (c *Client) CreateFolder(ctx context.Context, parentID, name string) (string, error) {
+	body, _ := json.Marshal(map[string]any{
+		"name":     name,
+		"mimeType": FolderMimeType,
+		"parents":  []string{parentID},
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		"https://www.googleapis.com/drive/v3/files?fields=id&supportsAllDrives=true",
+		bytes.NewReader(body))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.doAuthed(ctx, req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("create folder (%d): %s", resp.StatusCode, string(raw))
+	}
+	var out struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return "", err
+	}
+	return out.ID, nil
+}
+
+// MoveAndRenameFile moves a file from oldParentID to newParentID and optionally renames it.
+func (c *Client) MoveAndRenameFile(ctx context.Context, fileID, oldParentID, newParentID, newName string) error {
+	params := url.Values{}
+	params.Set("supportsAllDrives", "true")
+	if newParentID != "" && newParentID != oldParentID {
+		params.Set("addParents", newParentID)
+		if oldParentID != "" {
+			params.Set("removeParents", oldParentID)
+		}
+	}
+	u := fmt.Sprintf("https://www.googleapis.com/drive/v3/files/%s?%s", url.PathEscape(fileID), params.Encode())
+	meta := map[string]any{}
+	if newName != "" {
+		meta["name"] = newName
+	}
+	body, _ := json.Marshal(meta)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, u, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.doAuthed(ctx, req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("move/rename (%d): %s", resp.StatusCode, string(raw))
+	}
+	return nil
+}

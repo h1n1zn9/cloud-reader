@@ -1,0 +1,425 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black" />
+  <meta name="apple-mobile-web-app-title" content="CloudReader" />
+  <meta name="theme-color" content="#080a10" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  <title>CloudReader</title>
+  <script>
+    window.__crBootT0 = performance.now();
+    window.__crBootPromise = fetch('/api/bootstrap', { credentials: 'same-origin' }).catch(function () { return null; });
+  </script>
+  <link rel="stylesheet" href="/app.css?v=25" />
+</head>
+<body>
+  <!-- Persistent Opaque Top Status Bar Shield (prevents iOS 26 top blur bleed) -->
+  <div id="ios-status-shield" class="ios-status-shield" aria-hidden="true"></div>
+
+  <!-- Ambient Background Glow -->
+  <div class="ambient-glow" aria-hidden="true"></div>
+
+  <!-- Login Gate -->
+  <div id="login-view" class="overlay hidden">
+    <div class="login-card">
+      <img src="/apple-touch-icon.png" alt="Logo" class="login-logo" />
+      <h1 id="login-title">CloudReader</h1>
+      <p class="muted">輸入存取密碼以解鎖私人書櫃</p>
+      <form id="login-form">
+        <input id="login-password" type="password" placeholder="存取密碼" autocomplete="current-password" required />
+        <button type="submit" class="btn-primary">解鎖進入</button>
+      </form>
+      <p id="login-error" class="error-text hidden"></p>
+    </div>
+  </div>
+
+  <!-- Main App Shell -->
+  <div id="app-shell" class="app-shell">
+    <!-- ==================== TAB 1: 個人化收藏書櫃 ==================== -->
+    <section id="tab-shelf" class="tab-view">
+      <header class="page-header">
+        <div class="header-top">
+          <div>
+            <h1 class="page-title">我的收藏</h1>
+            <div id="shelf-subtitle" class="page-sub">載入書櫃中...</div>
+          </div>
+          <div class="header-actions">
+            <button id="btn-check-updates" class="pill-btn" type="button">🔄 追更</button>
+            <button id="btn-manage-cats" class="pill-btn" type="button">🏷 分類</button>
+            <select id="shelf-sort" class="sort-select" aria-label="排序方式">
+              <option value="recent">最近閱讀</option>
+              <option value="updated">有新章優先</option>
+              <option value="added">最近收藏</option>
+              <option value="rating">評分最高</option>
+              <option value="name">書名排序</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="search-wrap">
+          <svg class="search-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          <input id="shelf-search" type="search" placeholder="搜尋收藏的漫畫或輕小說..." autocomplete="off" />
+        </div>
+
+        <!-- Custom Category Pills -->
+        <div id="shelf-cat-pills" class="chip-strip"></div>
+
+        <!-- Type Sub-Filter -->
+        <div class="type-seg">
+          <button class="type-seg-btn active" data-stype="all" type="button">全部</button>
+          <button class="type-seg-btn" data-stype="manga" type="button">漫畫</button>
+          <button class="type-seg-btn" data-stype="novel" type="button">輕小說</button>
+        </div>
+      </header>
+
+      <main class="page-body">
+        <!-- Update Checker Progress Banner -->
+        <div id="shelf-update-banner" class="update-banner hidden"></div>
+
+        <!-- Continue Reading Horizontal Carousel -->
+        <div id="continue-section" class="section-block hidden">
+          <div class="section-header">
+            <span>繼續閱讀</span>
+          </div>
+          <div id="continue-strip" class="continue-strip"></div>
+        </div>
+
+        <!-- Personalized Collection Grid -->
+        <div id="shelf-grid" class="book-grid"></div>
+
+        <div id="shelf-empty" class="empty-card hidden">
+          <div class="empty-icon">✨</div>
+          <h3 id="shelf-empty-title">書櫃還是空的</h3>
+          <p id="shelf-empty-desc" class="muted">前往下方「來源」開啟 Google Drive 或線上腳本，把喜歡的作品點 ❤️ 加入個人化收藏吧！</p>
+          <button id="btn-go-sources" class="btn-primary" type="button">前往探索來源</button>
+        </div>
+      </main>
+    </section>
+
+    <!-- ==================== TAB 2: 來源（雲端＋線上腳本） ==================== -->
+    <section id="tab-sources" class="tab-view hidden">
+      <!-- 2A. Sources Hub Overview -->
+      <div id="sources-hub">
+        <header class="page-header">
+          <div class="header-top">
+            <div>
+              <h1 class="page-title">來源</h1>
+              <div class="page-sub">雲端儲存與線上腳本來源</div>
+            </div>
+            <div class="header-actions">
+              <button id="btn-sources-repos" class="pill-btn" type="button">＋ 倉庫</button>
+              <button id="btn-sources-refresh" class="icon-circle" type="button" title="更新腳本來源">↻</button>
+            </div>
+          </div>
+          <form id="global-search-form" class="search-form" style="margin-top:10px">
+            <div class="search-wrap" style="flex:1;margin-top:0">
+              <svg class="search-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+              <input id="global-search-input" type="search" placeholder="全來源聯合搜書（自動繁簡轉換）..." autocomplete="off" />
+            </div>
+            <button class="btn-primary btn-compact" type="submit">搜全站</button>
+          </form>
+          <div class="search-wrap" style="margin-top:8px">
+            <svg class="search-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+            <input id="source-filter-input" type="search" placeholder="篩選下方來源名稱..." autocomplete="off" />
+          </div>
+        </header>
+
+        <main class="page-body">
+          <!-- Global Multi-Source Search Results -->
+          <div id="global-search-panel" class="section-block hidden">
+            <div class="section-header">
+              <span id="global-search-title">🔍 全站搜尋結果</span>
+              <button id="btn-global-search-clear" class="pill-btn" type="button">✕ 關閉</button>
+            </div>
+            <div id="global-search-body"></div>
+          </div>
+          <!-- Cloud Storage Sources Section -->
+          <div class="section-block">
+            <div class="section-header">
+              <span>☁️ 雲端儲存</span>
+              <span id="drive-status-badge" class="status-tag">檢查中</span>
+            </div>
+            <div id="cloud-source-list" class="source-list"></div>
+          </div>
+
+          <!-- Manga Script Sources Section -->
+          <div class="section-block">
+            <div class="section-header">
+              <span>📖 漫畫腳本來源</span>
+              <span id="manga-src-count" class="muted-xs">0</span>
+            </div>
+            <div id="manga-source-list" class="source-list"></div>
+          </div>
+
+          <!-- Novel Script Sources Section -->
+          <div class="section-block">
+            <div class="section-header">
+              <span>📚 輕小說腳本來源</span>
+              <span id="novel-src-count" class="muted-xs">0</span>
+            </div>
+            <div id="novel-source-list" class="source-list"></div>
+          </div>
+        </main>
+      </div>
+
+      <!-- 2B. Inside Cloud Drive Source Browser -->
+      <div id="drive-browser" class="hidden">
+        <header class="page-header">
+          <div class="nav-bar">
+            <button id="btn-drive-back" class="back-btn" type="button">‹ 來源</button>
+            <div class="nav-title">Google Drive 書庫</div>
+            <div class="header-actions">
+              <button id="btn-drive-view-mode" class="pill-btn" type="button">📚 合併書庫</button>
+              <button id="btn-drive-scan" class="icon-circle" type="button" title="重新掃描 Drive">↻</button>
+            </div>
+          </div>
+          <div class="search-wrap">
+            <svg class="search-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+            <input id="drive-search" type="search" placeholder="搜尋雲端檔案或資料夾..." autocomplete="off" />
+          </div>
+          <div class="type-seg">
+            <button class="type-seg-btn active" data-dtype="all" type="button">全部</button>
+            <button class="type-seg-btn" data-dtype="manga" type="button">漫畫</button>
+            <button class="type-seg-btn" data-dtype="novel" type="button">輕小說</button>
+          </div>
+          <div id="drive-breadcrumbs" class="breadcrumbs hidden"></div>
+        </header>
+
+        <main class="page-body">
+          <div id="drive-setup-banner" class="setup-card hidden"></div>
+          <div id="drive-folder-grid" class="folder-grid hidden"></div>
+          <div id="drive-book-grid" class="book-grid"></div>
+          <div id="drive-empty" class="empty-card hidden">
+            <div class="empty-icon">☁️</div>
+            <h3>雲端資料夾尚無檔案</h3>
+            <p class="muted">上傳 .cbz 漫畫、圖夾、.epub 輕小說到你的 Google Drive 資料夾後點重新掃描</p>
+            <button id="btn-drive-empty-scan" class="btn-primary" type="button">立即掃描 Google Drive</button>
+          </div>
+        </main>
+      </div>
+
+      <!-- 2C. Inside Online Script Source Browser -->
+      <div id="online-browser" class="hidden">
+        <header class="page-header">
+          <div class="nav-bar">
+            <button id="btn-online-back" class="back-btn" type="button">‹ 來源</button>
+            <div id="online-source-title" class="nav-title">來源</div>
+            <button id="btn-online-prefs" class="pill-btn" type="button">⚙ 設定</button>
+          </div>
+          <form id="online-search-form" class="search-form">
+            <div class="search-wrap" style="flex:1;margin-top:0">
+              <svg class="search-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+              <input id="online-search-input" type="search" placeholder="在此來源搜尋書名..." autocomplete="off" />
+            </div>
+            <button class="btn-primary btn-compact" type="submit">搜尋</button>
+          </form>
+          <div class="type-seg">
+            <button class="type-seg-btn active" data-omode="popular" type="button">🔥 熱門排行</button>
+            <button class="type-seg-btn" data-omode="latest" type="button">🆕 最近更新</button>
+          </div>
+        </header>
+
+        <main class="page-body">
+          <div id="online-status" class="status-line"></div>
+          <div id="online-grid" class="book-grid"></div>
+          <div style="text-align:center;margin-top:20px">
+            <button id="btn-online-more" class="btn-secondary hidden" type="button">載入下一頁</button>
+          </div>
+        </main>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 3: 設定與效能監控 ==================== -->
+    <section id="tab-settings" class="tab-view hidden">
+      <header class="page-header">
+        <div class="header-top">
+          <div>
+            <h1 class="page-title">設定</h1>
+            <div class="page-sub">伺服器狀態、iPhone 描述檔與個人書單</div>
+          </div>
+          <button id="btn-settings-refresh" class="icon-circle" type="button" title="重新整理狀態">↻</button>
+        </div>
+      </header>
+      <main id="settings-body" class="page-body"></main>
+    </section>
+
+    <!-- Bottom Tab Bar -->
+    <nav class="tabbar" aria-label="主要導覽">
+      <button class="tabbar-btn active" data-tab="shelf" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>
+        <span>收藏</span>
+      </button>
+      <button class="tabbar-btn" data-tab="sources" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88z"/></svg>
+        <span>來源</span>
+      </button>
+      <button class="tabbar-btn" data-tab="settings" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        <span>設定</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- Online Series Detail Overlay -->
+  <div id="online-detail" class="reader-overlay detail-overlay hidden">
+    <div class="hud hud-top">
+      <button id="detail-close" class="hud-btn" type="button">‹ 返回</button>
+      <div id="detail-topbar-title" class="hud-title">作品詳情</div>
+      <button id="detail-fav-btn" class="hud-btn accent-btn" type="button">♡ 收藏</button>
+    </div>
+    <div id="detail-body" class="detail-body"></div>
+  </div>
+
+  <!-- Manga Reader -->
+  <div id="manga-reader" class="reader-overlay hidden">
+    <div id="manga-hud-top" class="hud hud-top">
+      <button id="manga-close" class="hud-btn" type="button">‹ 返回</button>
+      <div id="manga-title" class="hud-title"></div>
+      <button id="manga-mode-btn" class="hud-btn" type="button">長條</button>
+    </div>
+
+    <div id="manga-stage" class="manga-stage"></div>
+
+    <div id="manga-hud-bottom" class="hud hud-bottom">
+      <div class="hud-row">
+        <span id="manga-page-label" class="page-label">1 / 1</span>
+        <input id="manga-slider" type="range" min="0" max="0" value="0" />
+      </div>
+      <div class="hud-row hud-nav">
+        <button id="manga-prev-book" class="hud-btn small" type="button">← 上一章</button>
+        <button id="manga-fit-btn" class="hud-btn small" type="button">寬度適應</button>
+        <button id="manga-next-book" class="hud-btn small" type="button">下一章 →</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Light Novel Reader -->
+  <div id="novel-reader" class="reader-overlay novel-theme-dark hidden">
+    <div id="novel-hud-top" class="hud hud-top">
+      <button id="novel-close" class="hud-btn" type="button">‹ 返回</button>
+      <div id="novel-title" class="hud-title"></div>
+      <div class="hud-group">
+        <button id="novel-vol-btn" class="hud-btn" type="button">卷次</button>
+        <button id="novel-settings-btn" class="hud-btn" type="button">Aa</button>
+      </div>
+    </div>
+
+    <div id="novel-scroll" class="novel-scroll">
+      <article id="novel-content" class="novel-content"></article>
+      <div class="novel-chapter-nav">
+        <button id="novel-prev-ch" class="btn-secondary" type="button">← 上一章</button>
+        <button id="novel-next-ch" class="btn-primary" type="button">下一章 →</button>
+      </div>
+    </div>
+
+    <!-- Bottom HUD Bar (toggled by tapping middle of screen) -->
+    <div id="novel-hud-bottom" class="hud hud-bottom novel-hud-bottom">
+      <div class="hud-row novel-hud-meta">
+        <span id="novel-hud-ch-info" class="novel-hud-ch-info">第 1 / 1 章</span>
+        <span id="novel-hud-pct" class="page-label">0%</span>
+      </div>
+      <div class="hud-row" style="margin-top:6px">
+        <input id="novel-ch-slider" type="range" min="0" max="0" value="0" aria-label="快速切換章節" />
+      </div>
+      <div class="hud-row hud-nav">
+        <button id="novel-hud-prev" class="hud-btn novel-nav-btn" type="button">← 上一章</button>
+        <button id="novel-hud-toc" class="hud-btn small" type="button">📑 目錄</button>
+        <button id="novel-hud-next" class="hud-btn novel-nav-btn" type="button">下一章 →</button>
+      </div>
+    </div>
+
+    <!-- TOC Drawer -->
+    <div id="novel-toc-drawer" class="drawer hidden">
+      <div class="drawer-backdrop"></div>
+      <div class="drawer-panel">
+        <div class="drawer-header">
+          <strong>章節目錄</strong>
+          <button id="novel-toc-close" class="hud-btn small" type="button">✕</button>
+        </div>
+        <div id="novel-toc-list" class="toc-list"></div>
+      </div>
+    </div>
+
+    <!-- Volume Selector Drawer -->
+    <div id="novel-vol-drawer" class="drawer drawer-right hidden">
+      <div class="drawer-backdrop"></div>
+      <div class="drawer-panel">
+        <div class="drawer-header">
+          <strong>選擇卷次</strong>
+          <button id="novel-vol-close" class="hud-btn small" type="button">✕</button>
+        </div>
+        <div id="novel-vol-list" class="toc-list"></div>
+      </div>
+    </div>
+
+    <!-- Novel Settings Sheet -->
+    <div id="novel-settings-sheet" class="sheet hidden">
+      <div class="sheet-row">
+        <span>排版方向</span>
+        <div class="seg-group">
+          <button class="seg-btn" data-writing="horizontal">橫排</button>
+          <button class="seg-btn" data-writing="vertical">直排</button>
+        </div>
+      </div>
+      <div class="sheet-row">
+        <span>主題配色</span>
+        <div class="theme-dots">
+          <button class="theme-dot" data-theme="dark" style="background:#121318" title="深夜黑"></button>
+          <button class="theme-dot" data-theme="sepia" style="background:#f4ecd8" title="羊皮紙"></button>
+          <button class="theme-dot" data-theme="light" style="background:#fafafa" title="暖米白"></button>
+          <button class="theme-dot" data-theme="green" style="background:#cce8cf" title="護眼綠"></button>
+        </div>
+      </div>
+      <div class="sheet-row">
+        <span>字體大小 <strong id="font-size-val">18px</strong></span>
+        <div class="seg-group">
+          <button id="font-dec" class="seg-btn" type="button">A-</button>
+          <button id="font-inc" class="seg-btn" type="button">A+</button>
+        </div>
+      </div>
+      <div class="sheet-row">
+        <span>字型風格</span>
+        <div class="seg-group">
+          <button class="seg-btn" data-font="sans">黑體</button>
+          <button class="seg-btn" data-font="serif">明體</button>
+        </div>
+      </div>
+      <div class="sheet-row">
+        <span>行距 <strong id="line-height-val">1.9</strong></span>
+        <input id="line-height-slider" type="range" min="1.5" max="2.4" step="0.1" value="1.9" />
+      </div>
+      <div class="sheet-row">
+        <span>簡轉繁（OpenCC 台灣用詞）</span>
+        <div class="seg-group">
+          <button class="seg-btn" data-opencc="off" type="button">原文</button>
+          <button class="seg-btn" data-opencc="twp" type="button">繁體</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Illustration Lightbox -->
+  <div id="lightbox" class="lightbox hidden">
+    <button id="lightbox-close" class="lightbox-close" type="button">✕</button>
+    <img id="lightbox-img" src="" alt="插圖放大" />
+  </div>
+
+  <!-- Shared Modal (Collection Editor / Category Manager / Source Prefs / Repos) -->
+  <div id="modal-overlay" class="overlay hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <strong id="modal-title"></strong>
+        <button id="modal-close" class="hud-btn small" type="button">✕</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <input id="backup-file-input" type="file" accept="application/json,.json" class="hidden" />
+  <div id="toast" class="toast hidden"></div>
+  <script src="/app.js?v=25"></script>
+</body>
+</html>
