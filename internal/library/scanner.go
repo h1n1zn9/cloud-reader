@@ -27,6 +27,67 @@ func IsImageExt(name string) bool {
 	return false
 }
 
+func IsAudioExt(name string) bool {
+	ext := strings.ToLower(path.Ext(name))
+	switch ext {
+	case ".m4a", ".mp3", ".aac", ".wav", ".m4b":
+		return true
+	}
+	return false
+}
+
+type gdriveLister interface {
+	ListChildren(ctx context.Context, folderID string) ([]gdrive.FileMeta, error)
+}
+
+func parentFolderPath(p string) string {
+	if idx := strings.LastIndex(p, "/"); idx >= 0 {
+		return p[:idx]
+	}
+	return ""
+}
+
+func pickCoverImage(images []ImageRef) (ImageRef, bool) {
+	if len(images) == 0 {
+		return ImageRef{}, false
+	}
+	sorted := make([]ImageRef, len(images))
+	copy(sorted, images)
+	sort.Slice(sorted, func(i, j int) bool { return NaturalLess(sorted[i].Name, sorted[j].Name) })
+	for _, kw := range []string{"cover", "folder"} {
+		for _, im := range sorted {
+			if strings.Contains(strings.ToLower(trimExt(im.Name)), kw) {
+				return im, true
+			}
+		}
+	}
+	return sorted[0], true
+}
+
+func buildAudioFolderBook(source, sourceID, folderName, parentPath, modTime string, audioFiles, images []ImageRef, metadataRef string) Book {
+	sort.Slice(audioFiles, func(i, j int) bool { return NaturalLess(audioFiles[i].Name, audioFiles[j].Name) })
+	var totalSize int64
+	for _, af := range audioFiles {
+		totalSize += af.Size
+	}
+	var assets map[string]string
+	if cover, ok := pickCoverImage(images); ok {
+		assets = map[string]string{"cover": cover.ID}
+	}
+	if metadataRef != "" {
+		if assets == nil {
+			assets = make(map[string]string, 1)
+		}
+		assets["metadata.json"] = metadataRef
+	}
+	return Book{
+		ID: MakeBookID(source+"-audio-folder", sourceID), Title: folderName,
+		FolderPath: parentFolderPath(parentPath), Type: "audiobook", Format: "audio-folder",
+		Source: source, SourceID: sourceID, Size: totalSize, ModifiedTime: modTime,
+		PageCount: len(audioFiles), AudioFiles: audioFiles, AssetFiles: assets,
+	}
+}
+
 func MakeBookID(source, sourceID string) string {
 	h := sha1.Sum([]byte(source + ":" + sourceID))
 	return hex.EncodeToString(h[:8])
@@ -106,6 +167,10 @@ func trimExt(name string) string {
 }
 
 func ScanGDrive(ctx context.Context, client *gdrive.Client, rootFolderID string) ([]Book, error) {
+	return scanGDrive(ctx, client, rootFolderID)
+}
+
+func scanGDrive(ctx context.Context, client gdriveLister, rootFolderID string) ([]Book, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -161,6 +226,8 @@ func ScanGDrive(ctx context.Context, client *gdrive.Client, rootFolderID string)
 		var localBooks []Book
 		var images []ImageRef
 		var mdFiles []ImageRef
+		var audioFiles []ImageRef
+		var metadataID string
 		var subfolders []gdrive.FileMeta
 		var modTime string
 
@@ -231,6 +298,13 @@ func ScanGDrive(ctx context.Context, client *gdrive.Client, rootFolderID string)
 				if f.ModifiedTime > modTime {
 					modTime = f.ModifiedTime
 				}
+			case IsAudioExt(f.Name):
+				audioFiles = append(audioFiles, ImageRef{ID: targetID, Name: f.Name, Size: f.Size})
+				if f.ModifiedTime > modTime {
+					modTime = f.ModifiedTime
+				}
+			case strings.EqualFold(f.Name, "metadata.json"):
+				metadataID = targetID
 			case IsImageExt(f.Name):
 				images = append(images, ImageRef{
 					ID:   targetID,
@@ -321,6 +395,11 @@ func ScanGDrive(ctx context.Context, client *gdrive.Client, rootFolderID string)
 			}
 		}
 
+		if len(audioFiles) > 0 && depth > 0 {
+			localBooks = append(localBooks, buildAudioFolderBook("gdrive", folderID, folderName, parentPath, modTime, audioFiles, images, metadataID))
+			images = nil // cover belongs to audiobook, don't also create a manga book
+		}
+
 		// If this folder contains images directly, register it as a folder-manga book.
 		if len(images) > 0 && depth > 0 {
 			sort.Slice(images, func(i, j int) bool {
@@ -399,6 +478,8 @@ func ScanLocal(rootDir string) ([]Book, error) {
 
 		var images []ImageRef
 		var mdFiles []ImageRef
+		var audioFiles []ImageRef
+		var metadataPath string
 		var subdirs []os.DirEntry
 		var newest time.Time
 
@@ -465,6 +546,13 @@ func ScanLocal(rootDir string) ([]Book, error) {
 				if info.ModTime().After(newest) {
 					newest = info.ModTime()
 				}
+			case IsAudioExt(e.Name()):
+				audioFiles = append(audioFiles, ImageRef{ID: full, Name: e.Name(), Size: info.Size()})
+				if info.ModTime().After(newest) {
+					newest = info.ModTime()
+				}
+			case strings.EqualFold(e.Name(), "metadata.json"):
+				metadataPath = full
 			case IsImageExt(e.Name()):
 				images = append(images, ImageRef{
 					ID:   full,
@@ -545,6 +633,11 @@ func ScanLocal(rootDir string) ([]Book, error) {
 					})
 				}
 			}
+		}
+
+		if len(audioFiles) > 0 && depth > 0 {
+			books = append(books, buildAudioFolderBook("local", dir, folderName, parentPath, newest.UTC().Format(time.RFC3339), audioFiles, images, metadataPath))
+			images = nil
 		}
 
 		if len(images) > 0 && depth > 0 {

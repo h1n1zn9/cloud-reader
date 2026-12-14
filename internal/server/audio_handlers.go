@@ -1,0 +1,193 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/url"
+	"os"
+	"path"
+	"regexp"
+	"strconv"
+	"strings"
+
+	"cloud-reader/internal/library"
+)
+
+type audioTrackMeta struct {
+	Index     int    `json:"index"`
+	Name      string `json:"name"`
+	Title     string `json:"title"`
+	Size      int64  `json:"size"`
+	MIME      string `json:"mime"`
+	StreamURL string `json:"streamUrl"`
+}
+
+type audioMetaResponse struct {
+	BookID   string           `json:"bookId"`
+	Title    string           `json:"title"`
+	CoverURL string           `json:"coverUrl"`
+	Tracks   []audioTrackMeta `json:"tracks"`
+}
+
+var audioPrefixRe = regexp.MustCompile(`(?i)^(?:(?:(?:v|vol\.?|c|ch\.?|ep\.?)\d+|\d+)[_\s.-]+)+`)
+
+func audioMimeByExt(name string) string {
+	switch strings.ToLower(path.Ext(name)) {
+	case ".m4a", ".m4b":
+		return "audio/mp4"
+	case ".mp3":
+		return "audio/mpeg"
+	case ".aac":
+		return "audio/aac"
+	case ".wav":
+		return "audio/wav"
+	default:
+		return "application/octet-stream"
+	}
+}
+
+func cleanAudioTrackTitle(name string) string {
+	base := strings.TrimSpace(strings.TrimSuffix(name, path.Ext(name)))
+	if base == "" {
+		return name
+	}
+	if cleaned := strings.TrimSpace(audioPrefixRe.ReplaceAllString(base, "")); cleaned != "" {
+		return cleaned
+	}
+	return base
+}
+
+func (s *Server) handleAudioMeta(w http.ResponseWriter, r *http.Request, book library.Book) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if book.Type != "audiobook" {
+		http.NotFound(w, r)
+		return
+	}
+	escapedID := url.PathEscape(book.ID)
+	tracks := make([]audioTrackMeta, 0, len(book.AudioFiles))
+	for i, af := range book.AudioFiles {
+		tracks = append(tracks, audioTrackMeta{
+			Index: i, Name: af.Name, Title: cleanAudioTrackTitle(af.Name), Size: af.Size,
+			MIME: audioMimeByExt(af.Name), StreamURL: fmt.Sprintf("/api/books/%s/audio/stream/%d", escapedID, i),
+		})
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "private, max-age=60")
+	if r.Method == http.MethodHead {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	_ = json.NewEncoder(w).Encode(audioMetaResponse{
+		BookID: book.ID, Title: book.Title,
+		CoverURL: fmt.Sprintf("/api/books/%s/cover", escapedID), Tracks: tracks,
+	})
+}
+
+func (s *Server) handleAudioStream(w http.ResponseWriter, r *http.Request, book library.Book, idxStr string) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if book.Type != "audiobook" {
+		http.NotFound(w, r)
+		return
+	}
+	idx, err := strconv.Atoi(idxStr)
+	if err != nil || idx < 0 || idx >= len(book.AudioFiles) {
+		http.NotFound(w, r)
+		return
+	}
+	track := book.AudioFiles[idx]
+	mimeType := audioMimeByExt(track.Name)
+	switch book.Source {
+	case "local":
+		f, err := os.Open(track.ID)
+		if err != nil {
+			if os.IsNotExist(err) {
+				http.NotFound(w, r)
+			} else {
+				http.Error(w, "failed to open audio file", http.StatusInternalServerError)
+			}
+			return
+		}
+		defer f.Close()
+		stat, err := f.Stat()
+		if err != nil || stat.IsDir() {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", mimeType)
+		w.Header().Set("Accept-Ranges", "bytes")
+		w.Header().Set("Cache-Control", "private, max-age=3600")
+		http.ServeContent(w, r, track.Name, stat.ModTime(), f)
+	case "gdrive":
+		s.serveGDriveAudioStream(w, r, track, mimeType)
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func (s *Server) serveGDriveAudioStream(w http.ResponseWriter, r *http.Request, track library.ImageRef, mimeType string) {
+	if s.drive == nil {
+		http.Error(w, "gdrive client unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	resp, err := s.drive.OpenRangeStream(r.Context(), track.ID, r.Header.Get("Range"))
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(r.Context().Err(), context.Canceled) {
+			return
+		}
+		log.Printf("audio stream open failed (file=%s): %v", track.ID, err)
+		http.Error(w, "failed to open upstream audio stream", http.StatusBadGateway)
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
+		if cr := resp.Header.Get("Content-Range"); cr != "" {
+			w.Header().Set("Content-Range", cr)
+		}
+		w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+		return
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		http.NotFound(w, r)
+		return
+	}
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		log.Printf("audio stream upstream status %d (file=%s)", resp.StatusCode, track.ID)
+		http.Error(w, "upstream audio stream error", http.StatusBadGateway)
+		return
+	}
+	w.Header().Set("Content-Type", mimeType)
+	w.Header().Set("Accept-Ranges", "bytes")
+	w.Header().Set("Cache-Control", "private, max-age=3600")
+	if cr := resp.Header.Get("Content-Range"); cr != "" {
+		w.Header().Set("Content-Range", cr)
+	}
+	if cl := resp.Header.Get("Content-Length"); cl != "" {
+		w.Header().Set("Content-Length", cl)
+	} else if resp.StatusCode == http.StatusOK && track.Size > 0 {
+		w.Header().Set("Content-Length", strconv.FormatInt(track.Size, 10))
+	}
+	w.WriteHeader(resp.StatusCode)
+	if r.Method == http.MethodHead {
+		return
+	}
+	if _, err := io.Copy(w, resp.Body); err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(r.Context().Err(), context.Canceled) {
+			return
+		}
+		log.Printf("audio stream copy interrupted (file=%s): %v", track.ID, err)
+	}
+}

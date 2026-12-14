@@ -184,7 +184,7 @@
     return data;
   }
 
-  const APP_ASSET_VERSION = '25';
+  const APP_ASSET_VERSION = '26';
   const SW_RELOAD_GUARD_KEY = 'cr_sw_reload_guard_v1';
   const SW_UPDATE_CHECK_COOLDOWN_MS = 15000;
   let swRegistration = null;
@@ -200,6 +200,8 @@
     };
     if (isVis('novel-reader') || isVis('manga-reader')) return false;
     if (isVis('online-detail') || isVis('modal-overlay') || isVis('lightbox') || isVis('login-view')) return false;
+    if (isVis('audio-player')) return false;
+    if (typeof isAudioActivelyPlaying === 'function' && isAudioActivelyPlaying()) return false;
     return true;
   }
 
@@ -986,6 +988,7 @@
     document.querySelectorAll('.tabbar-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
     $('tab-shelf').classList.toggle('hidden', tab !== 'shelf');
     $('tab-sources').classList.toggle('hidden', tab !== 'sources');
+    $('tab-audiobook').classList.toggle('hidden', tab !== 'audiobook');
     $('tab-settings').classList.toggle('hidden', tab !== 'settings');
     renderActiveTab();
   }
@@ -993,6 +996,7 @@
   function renderActiveTab() {
     if (state.activeTab === 'shelf') renderShelf();
     else if (state.activeTab === 'sources') renderSourcesSection();
+    else if (state.activeTab === 'audiobook') renderAudiobookTab();
     else if (state.activeTab === 'settings') renderSettings();
   }
 
@@ -1048,7 +1052,8 @@
     }
 
     if (state.shelfType === 'manga') list = list.filter((f) => f.itemType === 0);
-    if (state.shelfType === 'novel') list = list.filter((f) => f.itemType !== 0);
+    if (state.shelfType === 'novel') list = list.filter((f) => f.itemType === 2);
+    if (state.shelfType === 'audiobook') list = list.filter((f) => f.itemType === 3);
     if (q) {
       list = list.filter((f) =>
         matchBilingual(f.name, q) ||
@@ -1212,7 +1217,7 @@
         pct: p.total > 0 ? Math.min(100, Math.round((((b.type === 'manga' ? p.page : p.chapter) + 1) / p.total) * 100)) : 0,
         meta: b.type === 'manga' ? `第 ${p.page + 1}/${p.total} 頁 · 雲端` : `第 ${p.chapter + 1}/${p.total} 章 · 雲端`,
         driveBook: b,
-        open: () => (b.type === 'manga' ? openDriveManga(b) : openDriveNovel(b)),
+        open: () => (b.type === 'manga' ? openDriveManga(b) : b.type === 'audiobook' ? openAudiobook(b) : openDriveNovel(b)),
       });
     }
 
@@ -1259,6 +1264,7 @@
         return;
       }
       if (b.type === 'manga') openDriveManga(b);
+      else if (b.type === 'audiobook') openAudiobook(b);
       else openDriveNovel(b);
       return;
     }
@@ -1697,6 +1703,7 @@
       case 'txt': return '📄 TXT';
       case 'cbz': return '📖 CBZ';
       case 'folder': return '🖼️ 圖夾';
+      case 'audio-folder': return '🎧 有聲書';
       default: return String(fmt || '').toUpperCase();
     }
   }
@@ -1800,13 +1807,14 @@
     const seriesMap = new Map();
     for (const b of books) {
       const meta = extractDriveBookMeta(b);
-      const normKey = b.type + ':' + normTitle(toTrad(meta.seriesTitle));
+      const mergeGroup = b.type === 'audiobook' ? 'novel' : b.type;
+      const normKey = mergeGroup + ':' + normTitle(toTrad(meta.seriesTitle));
       let ser = seriesMap.get(normKey);
       if (!ser) {
         ser = {
           key: normKey,
           title: meta.seriesTitle,
-          type: b.type,
+          type: mergeGroup,
           coverBookId: b.id,
           variantsMap: new Map(),
           allBooks: [],
@@ -1954,7 +1962,7 @@
         </div>
         <div class="chip-strip" style="margin-bottom:14px">${variantPills}</div>
         <div class="detail-actions">
-          ${resumeBook ? `<button id="btn-drive-detail-start" class="btn-primary" style="flex:1" type="button">${resumeProg ? '▶ 繼續閱讀' : '▶ 開始閱讀'}</button>` : ''}
+          ${resumeBook ? `<button id="btn-drive-detail-start" class="btn-primary" style="flex:1" type="button">${resumeBook && resumeBook.type === 'audiobook' ? (resumeProg ? '🎧 繼續收聽' : '🎧 開始收聽') : (resumeProg ? '▶ 繼續閱讀' : '▶ 開始閱讀')}</button>` : ''}
           <button id="btn-drive-detail-fav" class="btn-secondary" type="button">${favExists ? '🏷 管理收藏' : '♡ 加入收藏'}</button>
         </div>
         <div class="section-header">
@@ -1974,6 +1982,7 @@
     const openDriveBookItem = (b) => {
       if (!b) return;
       if (b.type === 'manga') openDriveManga(b);
+      else if (b.type === 'audiobook') openAudiobook(b);
       else openDriveNovel(b);
     };
 
@@ -2019,7 +2028,7 @@
       kind: 'drive',
       bookId: b.id,
       sourceName: 'Google Drive',
-      itemType: b.type === 'manga' ? 0 : 2,
+      itemType: b.type === 'manga' ? 0 : b.type === 'audiobook' ? 3 : 2,
       name: displayName || b.title,
       categories: state.categories.length > 0 ? [state.categories[0]] : [],
     };
@@ -2054,7 +2063,8 @@
 
     let list = state.books.slice();
     if (state.driveType === 'manga') list = list.filter((b) => b.type === 'manga');
-    if (state.driveType === 'novel') list = list.filter((b) => b.type === 'novel');
+    if (state.driveType === 'novel') list = list.filter((b) => b.type === 'novel' || b.type === 'audiobook');
+    if (state.driveType === 'audiobook') list = list.filter((b) => b.type === 'audiobook');
     if (q) {
       list = list.filter((b) => matchBilingual(b.title, q) || matchBilingual(b.folderPath, q));
     }
@@ -4803,8 +4813,9 @@
     const novelOn = isVis('novel-reader');
     const mangaOn = isVis('manga-reader');
     const detailOn = isVis('online-detail');
+    const audioOn = isVis('audio-player');
 
-    const anyOverlay = lightboxOn || loginOn || modalOn || tocOn || volOn || novelOn || mangaOn || detailOn;
+    const anyOverlay = lightboxOn || loginOn || modalOn || tocOn || volOn || novelOn || mangaOn || detailOn || audioOn;
     const shell = $('app-shell');
 
     if (anyOverlay && !bodyScrollLocked) {
@@ -4833,7 +4844,7 @@
   }
 
   function installScrollLockObserver() {
-    const ids = ['online-detail', 'manga-reader', 'novel-reader', 'novel-toc-drawer', 'novel-vol-drawer', 'modal-overlay', 'lightbox', 'login-view'];
+    const ids = ['online-detail', 'manga-reader', 'novel-reader', 'novel-toc-drawer', 'novel-vol-drawer', 'modal-overlay', 'lightbox', 'login-view', 'audio-player'];
     const obs = new MutationObserver(() => syncScrollLock());
     for (const id of ids) {
       const el = $(id);
@@ -4865,5 +4876,1023 @@
   window.addEventListener('resize', syncIosStatusClearance, { passive: true });
   window.addEventListener('orientationchange', syncIosStatusClearance, { passive: true });
 
+// ==================== Audiobook Module (Tab, Player, Media Session, Progress) ====================
+
+const AUDIO_RATE_KEY = 'cr_audio_rate';
+const AUDIO_LOCAL_PROG_PREFIX = 'cr_audio_prog_';
+const AUDIO_RATES = [0.75, 1, 1.25, 1.5, 1.75, 2];
+const AUDIO_SLEEP_MODES = [0, 15, 30, 60, 'chapter']; // 0=關, 數字=分鐘, 'chapter'=本章結束
+const AUDIO_NEAR_END_SEC = 3;
+const AUDIO_LOCAL_SAVE_INTERVAL_MS = 5000;
+const AUDIO_REMOTE_DEBOUNCE_MS = 9000;
+
+const audioState = {
+  inited: false,
+  book: null,           // 當前有聲書 Book
+  meta: null,           // GET /api/books/{id}/audio/meta 回傳
+  tracks: [],
+  trackIdx: 0,
+  rate: 1,
+  sleepModeIdx: 0,
+  sleepEndAt: 0,        // 分鐘倒數結束時間戳 (ms)
+  sleepTickTimer: null,
+  isSeeking: false,
+  pendingSeekSec: null,
+  loadSeq: 0,
+  lastLocalSaveAt: 0,
+  remoteSaveTimer: null,
+  dirtyProgress: false,
+  matchedNovel: null,
+  searchQuery: '',
+};
+
+// --- [對照原碼 1] OpenCC / 搜尋字串正規化（請對照實際函式名調整） ---
+function audioNormText(s) {
+  const raw = String(s || '').trim();
+  if (!raw) return '';
+  if (typeof normTitle === 'function') return normTitle(raw);
+  if (typeof toTrad === 'function') return toTrad(raw).toLowerCase();
+  return raw.toLowerCase();
+}
+
+// --- [對照原碼 2] Toast 提示（沿用既有 showToast） ---
+function audioToast(msg) {
+  if (typeof toast === 'function') {
+    toast(msg);
+    return;
+  }
+  const el = $('toast');
+  if (!el) return;
+  el.textContent = msg;
+  el.classList.remove('hidden');
+  clearTimeout(el.__t);
+  el.__t = setTimeout(() => el.classList.add('hidden'), 2200);
+}
+
+// --- [對照原碼 3] 重新掃描書庫（請對照既有掃描函式調整） ---
+async function audioTriggerRescan() {
+  await doDriveScan();
+  renderAudiobookTab();
+}
+
+// --- [對照原碼 4] 切換閱讀對應文字版輕小說（請對照既有開書函式調整） ---
+function audioOpenMatchedNovel(novelBook) {
+  if (!novelBook) return;
+  closeAudioPlayerOverlay();
+  openDriveNovel(novelBook);
+}
+
+// --- [對照原碼 5] 全螢幕捲動鎖定（若既有 app.js 有 updateScrollLock 請改呼叫它） ---
+function audioSyncScrollLock() {
+  syncScrollLock();
+}
+
+function getAudioEl() {
+  return $('cr-audio-el');
+}
+
+function isAudioActivelyPlaying() {
+  const el = getAudioEl();
+  return Boolean(el && !el.paused && !el.ended && el.src);
+}
+
+function formatAudioTime(sec) {
+  if (!Number.isFinite(sec) || sec < 0) sec = 0;
+  const total = Math.floor(sec);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const mm = String(m).padStart(2, '0');
+  const ss = String(s).padStart(2, '0');
+  return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
+function getAudioBookCoverUrl(bookId) {
+  return `/api/books/${encodeURIComponent(bookId)}/cover`;
+}
+
+function readLocalAudioProgress(bookId) {
+  try {
+    const raw = localStorage.getItem(AUDIO_LOCAL_PROG_PREFIX + bookId);
+    return raw ? JSON.parse(raw) : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function writeLocalAudioProgress(bookId, prog) {
+  try {
+    localStorage.setItem(AUDIO_LOCAL_PROG_PREFIX + bookId, JSON.stringify(prog));
+  } catch (_) {}
+}
+
+// 取伺服器 state.progress 與 localStorage 中較新的一份
+function getMergedAudioProgress(bookId) {
+  const remote = (state.progress && state.progress[bookId]) || null;
+  const local = readLocalAudioProgress(bookId);
+  if (!remote) return local;
+  if (!local) return remote;
+  const rt = Date.parse(remote.updatedAt || '') || 0;
+  const lt = Date.parse(local.updatedAt || '') || 0;
+  return lt > rt ? local : remote;
+}
+
+function calcAudiobookOverallPct(book, prog) {
+  if (!prog) return 0;
+  const total = Math.max(1, Number(prog.total || book.pageCount || (book.audioFiles && book.audioFiles.length) || 1));
+  const ch = Math.max(0, Math.min(total - 1, Number(prog.chapter || 0)));
+  let inTrack = 0;
+  if (Number(prog.audioDuration) > 0 && Number(prog.audioSec) >= 0) {
+    inTrack = Math.min(1, Math.max(0, Number(prog.audioSec) / Number(prog.audioDuration)));
+  } else if (Number(prog.scrollPct) > 0) {
+    inTrack = Math.min(1, Math.max(0, Number(prog.scrollPct)));
+  }
+  return Math.min(100, Math.max(0, Math.round(((ch + inTrack) / total) * 100)));
+}
+
+// ==================== 1) 有聲書書庫分頁 renderAudiobookTab ====================
+
+function renderAudiobookTab() {
+  const grid = $('audio-grid');
+  const empty = $('audio-empty');
+  const subtitle = $('audio-subtitle');
+  const contSec = $('audio-continue');
+  const contStrip = $('audio-continue-strip');
+  if (!grid) return;
+
+  const allAudio = (state.books || []).filter((b) => b.type === 'audiobook');
+  const qNorm = audioNormText(audioState.searchQuery);
+  const filtered = qNorm
+    ? allAudio.filter((b) => audioNormText(b.title + ' ' + (b.folderPath || '')).includes(qNorm))
+    : allAudio;
+
+  if (subtitle) {
+    subtitle.textContent = qNorm
+      ? `符合 ${filtered.length} / 共 ${allAudio.length} 本有聲書`
+      : `共 ${allAudio.length} 本有聲書`;
+  }
+
+  // 繼續收聽橫向區塊（未搜尋時顯示最近有進度的有聲書）
+  if (contSec && contStrip) {
+    const recentList = allAudio
+      .map((b) => ({ book: b, prog: getMergedAudioProgress(b.id) }))
+      .filter((x) => x.prog && (x.prog.chapter > 0 || x.prog.audioSec > 0))
+      .sort((a, b) => (Date.parse(b.prog.updatedAt || '') || 0) - (Date.parse(a.prog.updatedAt || '') || 0))
+      .slice(0, 10);
+
+    if (!qNorm && recentList.length > 0) {
+      contSec.classList.remove('hidden');
+      contStrip.innerHTML = recentList.map(({ book, prog }) => {
+        const ch = (Number(prog.chapter) || 0) + 1;
+        const total = Number(prog.total || book.pageCount || 1);
+        const secStr = formatAudioTime(Number(prog.audioSec) || 0);
+        const pct = calcAudiobookOverallPct(book, prog);
+        const coverUrl = getAudioBookCoverUrl(book.id);
+        return `
+          <button class="continue-card" type="button" data-audio-book-id="${escapeAttr(book.id)}">
+            <img class="audio-continue-thumb" src="${escapeAttr(coverUrl)}" alt="" loading="lazy"
+                 onerror="this.style.display='none';this.nextElementSibling.style.display='flex'" />
+            <div class="audio-continue-thumb" style="display:none">🎧</div>
+            <div class="continue-info">
+              <div class="continue-title">${escapeHtml(book.title)}</div>
+              <div class="continue-meta">第 ${ch} / ${total} 章 · ${escapeHtml(secStr)}</div>
+              <div class="continue-bar"><div style="width:${pct}%"></div></div>
+            </div>
+          </button>`;
+      }).join('');
+    } else {
+      contSec.classList.add('hidden');
+      contStrip.innerHTML = '';
+    }
+  }
+
+  // 格狀有聲書清單
+  if (filtered.length === 0) {
+    grid.innerHTML = '';
+    if (empty) empty.classList.remove('hidden');
+    return;
+  }
+  if (empty) empty.classList.add('hidden');
+
+  grid.innerHTML = filtered.map((book) => {
+    const prog = getMergedAudioProgress(book.id);
+    const pct = calcAudiobookOverallPct(book, prog);
+    const total = Number(book.pageCount || (book.audioFiles && book.audioFiles.length) || 0);
+    const coverUrl = getAudioBookCoverUrl(book.id);
+    const metaText = prog && (prog.chapter > 0 || prog.audioSec > 0)
+      ? `第 ${(Number(prog.chapter) || 0) + 1}/${total} 章 · ${formatAudioTime(Number(prog.audioSec) || 0)}`
+      : `共 ${total} 章`;
+    return `
+      <div class="book-card" role="button" tabindex="0" data-audio-book-id="${escapeAttr(book.id)}">
+        <div class="cover-wrap">
+          <span class="badge audiobook">🎧 有聲</span>
+          <img src="${escapeAttr(coverUrl)}" alt="${escapeAttr(book.title)}" loading="lazy"
+               onerror="this.style.display='none';this.nextElementSibling.classList.remove('hidden')" />
+          <span class="audio-cover-emoji hidden">🎧</span>
+          ${pct > 0 ? `<div class="progress-bar"><div class="progress-fill" style="width:${pct}%"></div></div>` : ''}
+        </div>
+        <div class="book-title">${escapeHtml(book.title)}</div>
+        <div class="book-meta">${escapeHtml(metaText)}</div>
+      </div>`;
+  }).join('');
+}
+
+// ==================== 2) 播放器核心與 UI 同步 ====================
+
+function loadSavedAudioRate() {
+  try {
+    const v = parseFloat(localStorage.getItem(AUDIO_RATE_KEY));
+    if (AUDIO_RATES.includes(v)) return v;
+  } catch (_) {}
+  return 1;
+}
+
+function saveAudioRate(rate) {
+  audioState.rate = rate;
+  try {
+    localStorage.setItem(AUDIO_RATE_KEY, String(rate));
+  } catch (_) {}
+  const el = getAudioEl();
+  if (el) el.playbackRate = rate;
+  const rateBtn = $('audio-rate-btn');
+  if (rateBtn) {
+    rateBtn.textContent = `${rate.toFixed(rate % 1 === 0 ? 1 : (rate * 100) % 10 === 0 ? 1 : 2)}x`;
+    rateBtn.classList.toggle('active', rate !== 1);
+  }
+  updateMediaSessionPosition();
+}
+
+function findMatchingNovelBook(audioBook) {
+  if (!audioBook || !Array.isArray(state.books)) return null;
+  const target = audioNormText(audioBook.title);
+  if (!target) return null;
+  return state.books.find((b) =>
+    b.type === 'novel' && audioNormText(b.title) === target
+  ) || null;
+}
+
+function setAudioCoverImages(coverUrl) {
+  const pairs = [
+    [$('audio-mini-cover'), $('audio-mini-cover-fb')],
+    [$('audio-player-cover'), $('audio-player-cover-fb')],
+  ];
+  pairs.forEach(([img, fb]) => {
+    if (!img || !fb) return;
+    if (!coverUrl) {
+      img.classList.add('hidden');
+      img.removeAttribute('src');
+      fb.classList.remove('hidden');
+      return;
+    }
+    img.onload = () => {
+      img.classList.remove('hidden');
+      fb.classList.add('hidden');
+    };
+    img.onerror = () => {
+      img.classList.add('hidden');
+      fb.classList.remove('hidden');
+    };
+    img.src = coverUrl;
+  });
+}
+
+function showAudioPlayerOverlay() {
+  const player = $('audio-player');
+  const mini = $('audio-mini-bar');
+  if (player) player.classList.remove('hidden');
+  if (mini) mini.classList.add('hidden');
+  document.body.classList.remove('has-audio-mini');
+  audioSyncScrollLock();
+}
+
+function closeAudioPlayerOverlay() {
+  const player = $('audio-player');
+  const drawer = $('audio-toc-drawer');
+  if (drawer) drawer.classList.add('hidden');
+  if (player) player.classList.add('hidden');
+  audioSyncScrollLock();
+  syncMiniBarVisibility();
+}
+
+function syncMiniBarVisibility() {
+  const mini = $('audio-mini-bar');
+  const player = $('audio-player');
+  if (!mini) return;
+  const playerOpen = player && !player.classList.contains('hidden');
+  const shouldShow = Boolean(audioState.book) && !playerOpen;
+  mini.classList.toggle('hidden', !shouldShow);
+  document.body.classList.toggle('has-audio-mini', shouldShow);
+}
+
+function syncAudioPlayButtons() {
+  const el = getAudioEl();
+  const playing = Boolean(el && !el.paused && !el.ended);
+  const icon = playing ? '⏸' : '▶';
+  const playBtn = $('audio-play');
+  const miniPlayBtn = $('audio-mini-play');
+  if (playBtn) playBtn.textContent = icon;
+  if (miniPlayBtn) miniPlayBtn.textContent = icon;
+  if ('mediaSession' in navigator) {
+    try {
+      navigator.mediaSession.playbackState = playing ? 'playing' : 'paused';
+    } catch (_) {}
+  }
+}
+
+function syncAudioTrackUI() {
+  const book = audioState.book;
+  const track = audioState.tracks[audioState.trackIdx];
+  if (!book || !track) return;
+
+  const total = audioState.tracks.length;
+  const numText = `第 ${audioState.trackIdx + 1} / ${total} 章`;
+  const titleText = track.title || track.name;
+
+  if ($('audio-player-title')) $('audio-player-title').textContent = book.title;
+  if ($('audio-track-title')) $('audio-track-title').textContent = titleText;
+  if ($('audio-track-index')) $('audio-track-index').textContent = numText;
+
+  if ($('audio-mini-title')) $('audio-mini-title').textContent = book.title;
+  if ($('audio-mini-track')) $('audio-mini-track').textContent = `${numText} · ${titleText}`;
+
+  if ($('audio-prev')) $('audio-prev').disabled = audioState.trackIdx <= 0;
+  if ($('audio-next')) $('audio-next').disabled = audioState.trackIdx >= total - 1;
+
+  if ($('audio-toc-heading')) $('audio-toc-heading').textContent = `章節目錄（${total}）`;
+
+  const novelBtn = $('audio-open-novel');
+  if (novelBtn) {
+    novelBtn.classList.toggle('hidden', !audioState.matchedNovel);
+  }
+
+  updateMediaSessionMetadata();
+  if ($('audio-toc-drawer') && !$('audio-toc-drawer').classList.contains('hidden')) {
+    renderAudioTrackList();
+  }
+}
+
+function syncAudioTimeUI(curSec, durSec) {
+  const cur = Number.isFinite(curSec) && curSec >= 0 ? curSec : 0;
+  const dur = Number.isFinite(durSec) && durSec > 0 ? durSec : 0;
+
+  if ($('audio-time-cur')) $('audio-time-cur').textContent = formatAudioTime(cur);
+  if ($('audio-time-dur')) $('audio-time-dur').textContent = formatAudioTime(dur);
+
+  const seek = $('audio-seek');
+  if (seek && !audioState.isSeeking) {
+    seek.max = dur > 0 ? String(dur) : '100';
+    seek.value = dur > 0 ? String(Math.min(cur, dur)) : '0';
+  }
+
+  const pct = dur > 0 ? Math.min(100, Math.max(0, (cur / dur) * 100)) : 0;
+  const miniProg = $('audio-mini-progress');
+  if (miniProg) miniProg.style.width = `${pct.toFixed(2)}%`;
+}
+
+async function openAudiobook(book, opts = {}) {
+  if (!book || !book.id) return;
+  const seq = ++audioState.loadSeq;
+
+  // 若先前已在聽別本書，先立刻保存舊書進度
+  if (audioState.book && audioState.book.id !== book.id) {
+    saveAudioProgressNow({ beacon: false });
+  }
+
+  // 若點擊的是當前已載入的同一本書，直接展開播放器即可
+  if (audioState.book && audioState.book.id === book.id && audioState.tracks.length > 0 && opts.trackIndex == null) {
+    showAudioPlayerOverlay();
+    syncAudioTrackUI();
+    return;
+  }
+
+  showAudioPlayerOverlay();
+  if ($('audio-player-title')) $('audio-player-title').textContent = book.title || '有聲書';
+  if ($('audio-track-title')) $('audio-track-title').textContent = '載入音軌中...';
+  if ($('audio-track-index')) $('audio-track-index').textContent = '';
+
+  let meta;
+  try {
+    meta = await api(`/api/books/${encodeURIComponent(book.id)}/audio/meta`);
+  } catch (err) {
+    if (seq !== audioState.loadSeq) return;
+    audioToast('無法載入有聲書資訊：' + (err && err.message ? err.message : err));
+    closeAudioPlayerOverlay();
+    return;
+  }
+  if (seq !== audioState.loadSeq) return;
+
+  const tracks = Array.isArray(meta && meta.tracks) ? meta.tracks : [];
+  if (tracks.length === 0) {
+    audioToast('此有聲書沒有可播放的音檔');
+    closeAudioPlayerOverlay();
+    return;
+  }
+
+  audioState.book = book;
+  audioState.meta = meta;
+  audioState.tracks = tracks;
+  audioState.matchedNovel = findMatchingNovelBook(book);
+  setAudioCoverImages(meta.coverUrl || getAudioBookCoverUrl(book.id));
+
+  // 依進度恢復章節與秒數（距結尾 <= 3 秒自動跳下一章）
+  let startIdx = 0;
+  let startSec = 0;
+  if (typeof opts.trackIndex === 'number') {
+    startIdx = Math.max(0, Math.min(tracks.length - 1, opts.trackIndex));
+    startSec = Math.max(0, Number(opts.startSec) || 0);
+  } else {
+    const prog = getMergedAudioProgress(book.id);
+    if (prog) {
+      startIdx = Math.max(0, Math.min(tracks.length - 1, Number(prog.chapter) || 0));
+      const savedSec = Math.max(0, Number(prog.audioSec) || 0);
+      const savedDur = Math.max(0, Number(prog.audioDuration) || 0);
+      if (savedDur > 0 && savedDur - savedSec <= AUDIO_NEAR_END_SEC) {
+        if (startIdx + 1 < tracks.length) {
+          startIdx += 1;
+          startSec = 0;
+        } else {
+          startSec = 0;
+        }
+      } else {
+        startSec = savedSec;
+      }
+    }
+  }
+
+  loadAudioTrack(startIdx, { startSec, autoplay: opts.autoplay !== false });
+}
+
+function loadAudioTrack(idx, { startSec = 0, autoplay = true } = {}) {
+  const el = getAudioEl();
+  const track = audioState.tracks[idx];
+  if (!el || !track) return;
+
+  audioState.trackIdx = idx;
+  audioState.pendingSeekSec = startSec > 0 ? startSec : null;
+  audioState.dirtyProgress = true;
+
+  syncAudioTrackUI();
+  syncAudioTimeUI(startSec, 0);
+
+  // 同一個持久 <audio> 元素直接換 src 並 play，確保 iOS 背景連播不中斷
+  el.src = track.streamUrl;
+  el.playbackRate = audioState.rate;
+  el.load();
+
+  if (autoplay) {
+    const p = el.play();
+    if (p && typeof p.catch === 'function') {
+      p.catch(() => {
+        // 瀏覽器阻擋自動播放時退回暫停狀態，等使用者點擊
+        syncAudioPlayButtons();
+      });
+    }
+  }
+  syncAudioPlayButtons();
+}
+
+function switchAudioTrack(nextIdx, { autoplay = true } = {}) {
+  if (nextIdx < 0 || nextIdx >= audioState.tracks.length) return;
+  saveAudioProgressNow({ beacon: false });
+  const prog = audioState.book ? getMergedAudioProgress(audioState.book.id) : null;
+  const savedChPos = prog && prog.chapterPositions ? Number(prog.chapterPositions[String(nextIdx)]) : 0;
+  const startSec = Number.isFinite(savedChPos) && savedChPos > 0 ? savedChPos : 0;
+  loadAudioTrack(nextIdx, { startSec, autoplay });
+}
+
+function toggleAudioPlay() {
+  const el = getAudioEl();
+  if (!el || !audioState.book) return;
+  if (el.paused || el.ended) {
+    el.playbackRate = audioState.rate;
+    const p = el.play();
+    if (p && typeof p.catch === 'function') {
+      p.catch(() => audioToast('無法開始播放，請再試一次'));
+    }
+  } else {
+    el.pause();
+  }
+}
+
+function seekAudioBy(deltaSec) {
+  const el = getAudioEl();
+  if (!el || !audioState.book) return;
+  const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : Infinity;
+  const next = Math.max(0, Math.min(dur, (el.currentTime || 0) + deltaSec));
+  el.currentTime = next;
+  syncAudioTimeUI(next, el.duration);
+  updateMediaSessionPosition();
+  saveAudioProgressNow({ beacon: false });
+}
+
+function stopAndCloseAudio() {
+  const el = getAudioEl();
+  saveAudioProgressNow({ beacon: false });
+  clearSleepTimer();
+  if (el) {
+    el.pause();
+    el.removeAttribute('src');
+    el.load();
+  }
+  audioState.book = null;
+  audioState.meta = null;
+  audioState.tracks = [];
+  audioState.matchedNovel = null;
+  closeAudioPlayerOverlay();
+  syncMiniBarVisibility();
+  syncAudioPlayButtons();
+  if ('mediaSession' in navigator) {
+    try {
+      navigator.mediaSession.playbackState = 'none';
+      navigator.mediaSession.metadata = null;
+    } catch (_) {}
+  }
+}
+
+// --- 睡眠定時（關 / 15 / 30 / 60 / 本章結束） ---
+function clearSleepTimer() {
+  audioState.sleepModeIdx = 0;
+  audioState.sleepEndAt = 0;
+  if (audioState.sleepTickTimer) {
+    clearInterval(audioState.sleepTickTimer);
+    audioState.sleepTickTimer = null;
+  }
+  renderSleepButton();
+}
+
+function cycleSleepTimer() {
+  audioState.sleepModeIdx = (audioState.sleepModeIdx + 1) % AUDIO_SLEEP_MODES.length;
+  const mode = AUDIO_SLEEP_MODES[audioState.sleepModeIdx];
+  if (audioState.sleepTickTimer) {
+    clearInterval(audioState.sleepTickTimer);
+    audioState.sleepTickTimer = null;
+  }
+  audioState.sleepEndAt = 0;
+
+  if (typeof mode === 'number' && mode > 0) {
+    audioState.sleepEndAt = Date.now() + mode * 60 * 1000;
+    audioState.sleepTickTimer = setInterval(tickSleepTimer, 1000);
+    audioToast(`睡眠定時：${mode} 分鐘後暫停`);
+  } else if (mode === 'chapter') {
+    audioToast('睡眠定時：本章結束後暫停');
+  } else {
+    audioToast('已關閉睡眠定時');
+  }
+  renderSleepButton();
+}
+
+function tickSleepTimer() {
+  if (!audioState.sleepEndAt) return;
+  const remainMs = audioState.sleepEndAt - Date.now();
+  if (remainMs <= 0) {
+    const el = getAudioEl();
+    if (el && !el.paused) el.pause();
+    saveAudioProgressNow({ beacon: false });
+    clearSleepTimer();
+    audioToast('睡眠定時已到，已暫停播放');
+    return;
+  }
+  renderSleepButton();
+}
+
+function renderSleepButton() {
+  const btn = $('audio-sleep-btn');
+  if (!btn) return;
+  const mode = AUDIO_SLEEP_MODES[audioState.sleepModeIdx];
+  if (mode === 0) {
+    btn.textContent = '⏱ 睡眠關';
+    btn.classList.remove('active');
+  } else if (mode === 'chapter') {
+    btn.textContent = '⏱ 本章結束';
+    btn.classList.add('active');
+  } else {
+    const remainSec = Math.max(0, Math.ceil((audioState.sleepEndAt - Date.now()) / 1000));
+    btn.textContent = `⏱ ${formatAudioTime(remainSec)}`;
+    btn.classList.add('active');
+  }
+}
+
+// --- 章節目錄抽屜 ---
+function renderAudioTrackList() {
+  const list = $('audio-track-list');
+  if (!list || !audioState.book) return;
+  const prog = getMergedAudioProgress(audioState.book.id);
+  const chPos = (prog && prog.chapterPositions) || {};
+
+  list.innerHTML = audioState.tracks.map((tr, i) => {
+    const active = i === audioState.trackIdx;
+    const listenedSec = Number(chPos[String(i)]) || 0;
+    const sub = active
+      ? '播放中'
+      : (listenedSec > 0 ? `已聽 ${formatAudioTime(listenedSec)}` : '');
+    return `
+      <button class="toc-item${active ? ' active' : ''}" type="button" data-audio-track-idx="${i}">
+        <span class="audio-track-item-num">${String(i + 1).padStart(2, '0')}</span>
+        <span class="audio-track-item-name">${escapeHtml(tr.title || tr.name)}</span>
+        ${sub ? `<span class="toc-item-sub">${escapeHtml(sub)}</span>` : ''}
+      </button>`;
+  }).join('');
+
+  const activeEl = list.querySelector('.toc-item.active');
+  if (activeEl) {
+    activeEl.scrollIntoView({ block: 'center' });
+  }
+}
+
+// ==================== 3) Media Session API ====================
+
+function updateMediaSessionMetadata() {
+  if (!('mediaSession' in navigator) || typeof MediaMetadata === 'undefined') return;
+  const book = audioState.book;
+  const track = audioState.tracks[audioState.trackIdx];
+  if (!book || !track) return;
+
+  const coverRel = (audioState.meta && audioState.meta.coverUrl) || getAudioBookCoverUrl(book.id);
+  const coverAbs = new URL(coverRel, window.location.origin).href;
+
+  try {
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: track.title || track.name,
+      artist: book.title,
+      album: 'CloudReader 有聲書',
+      artwork: [
+        { src: coverAbs, sizes: '360x512', type: 'image/jpeg' },
+      ],
+    });
+  } catch (_) {}
+}
+
+function updateMediaSessionPosition() {
+  if (!('mediaSession' in navigator) || typeof navigator.mediaSession.setPositionState !== 'function') return;
+  const el = getAudioEl();
+  if (!el || !Number.isFinite(el.duration) || el.duration <= 0) return;
+  const pos = Math.max(0, Math.min(el.duration, Number(el.currentTime) || 0));
+  const rate = Number(el.playbackRate) || audioState.rate || 1;
+  try {
+    navigator.mediaSession.setPositionState({
+      duration: el.duration,
+      playbackRate: rate,
+      position: pos,
+    });
+  } catch (_) {}
+}
+
+function bindMediaSessionHandlers() {
+  if (!('mediaSession' in navigator)) return;
+  const setHandler = (action, fn) => {
+    try {
+      navigator.mediaSession.setActionHandler(action, fn);
+    } catch (_) {}
+  };
+
+  setHandler('play', () => {
+    const el = getAudioEl();
+    if (el && audioState.book) {
+      el.playbackRate = audioState.rate;
+      el.play().catch(() => {});
+    }
+  });
+  setHandler('pause', () => {
+    const el = getAudioEl();
+    if (el) el.pause();
+  });
+  setHandler('seekbackward', (details) => {
+    seekAudioBy(-(details && details.seekOffset ? details.seekOffset : 15));
+  });
+  setHandler('seekforward', (details) => {
+    seekAudioBy(details && details.seekOffset ? details.seekOffset : 15);
+  });
+  setHandler('previoustrack', () => {
+    if (audioState.trackIdx > 0) switchAudioTrack(audioState.trackIdx - 1);
+  });
+  setHandler('nexttrack', () => {
+    if (audioState.trackIdx + 1 < audioState.tracks.length) switchAudioTrack(audioState.trackIdx + 1);
+  });
+  setHandler('seekto', (details) => {
+    const el = getAudioEl();
+    if (!el || !details || !Number.isFinite(details.seekTime)) return;
+    if (details.fastSeek && typeof el.fastSeek === 'function') {
+      el.fastSeek(details.seekTime);
+    } else {
+      el.currentTime = details.seekTime;
+    }
+    syncAudioTimeUI(el.currentTime, el.duration);
+    updateMediaSessionPosition();
+    saveAudioProgressNow({ beacon: false });
+  });
+}
+
+// ==================== 4) 進度儲存（localStorage 5s + 防抖 9s + sendBeacon 兜底） ====================
+
+function buildAudioProgressPayload() {
+  const book = audioState.book;
+  const el = getAudioEl();
+  if (!book || !el) return null;
+
+  const total = Math.max(1, audioState.tracks.length || Number(book.pageCount) || 1);
+  const chapter = audioState.trackIdx;
+  const sec = Number.isFinite(el.currentTime) && el.currentTime >= 0 ? Math.round(el.currentTime * 10) / 10 : 0;
+  const dur = Number.isFinite(el.duration) && el.duration > 0 ? Math.round(el.duration * 10) / 10 : 0;
+  const scrollPct = dur > 0 ? Math.min(1, Math.max(0, sec / dur)) : 0;
+
+  const prev = getMergedAudioProgress(book.id);
+  const chapterPositions = Object.assign({}, (prev && prev.chapterPositions) || {});
+  chapterPositions[String(chapter)] = Math.floor(sec);
+
+  return {
+    bookId: book.id,
+    chapter,
+    page: 0,
+    total,
+    scrollPct,
+    audioSec: sec,
+    audioDuration: dur,
+    chapterPositions,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+function sendAudioProgressRemote(payload, { beacon = false } = {}) {
+  if (!payload) return;
+
+  if (beacon && typeof navigator.sendBeacon === 'function') {
+    try {
+      const blob = new Blob([JSON.stringify(payload)], { type: 'application/json' });
+      if (navigator.sendBeacon('/api/progress', blob)) return;
+    } catch (_) {}
+  }
+
+  // [對照原碼] 若既有 app.js 已有統一進度儲存函式（如 postProgress / saveProgress），可改呼叫它
+  if (typeof postProgress === 'function') {
+    postProgress(payload);
+    return;
+  }
+
+  fetch('/api/progress', {
+    method: 'POST',
+    credentials: 'same-origin',
+    keepalive: Boolean(beacon),
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  }).catch(() => {});
+}
+
+function scheduleAudioProgressSave() {
+  if (!audioState.book) return;
+  const now = Date.now();
+  const payload = buildAudioProgressPayload();
+  if (!payload) return;
+
+  if (!state.progress) state.progress = {};
+  state.progress[payload.bookId] = payload;
+  audioState.dirtyProgress = true;
+
+  // 播放中每 5 秒寫入 localStorage
+  if (now - audioState.lastLocalSaveAt >= AUDIO_LOCAL_SAVE_INTERVAL_MS) {
+    audioState.lastLocalSaveAt = now;
+    writeLocalAudioProgress(payload.bookId, payload);
+  }
+
+  // 防抖 9 秒（8–10 秒區間）批次 POST /api/progress
+  if (!audioState.remoteSaveTimer) {
+    audioState.remoteSaveTimer = setTimeout(() => {
+      audioState.remoteSaveTimer = null;
+      const latest = buildAudioProgressPayload();
+      if (!latest) return;
+      state.progress[latest.bookId] = latest;
+      writeLocalAudioProgress(latest.bookId, latest);
+      audioState.lastLocalSaveAt = Date.now();
+      audioState.dirtyProgress = false;
+      sendAudioProgressRemote(latest, { beacon: false });
+    }, AUDIO_REMOTE_DEBOUNCE_MS);
+  }
+}
+
+function saveAudioProgressNow({ beacon = false } = {}) {
+  if (audioState.remoteSaveTimer) {
+    clearTimeout(audioState.remoteSaveTimer);
+    audioState.remoteSaveTimer = null;
+  }
+  const payload = buildAudioProgressPayload();
+  if (!payload) return;
+
+  if (!state.progress) state.progress = {};
+  state.progress[payload.bookId] = payload;
+  writeLocalAudioProgress(payload.bookId, payload);
+  audioState.lastLocalSaveAt = Date.now();
+  audioState.dirtyProgress = false;
+
+  sendAudioProgressRemote(payload, { beacon });
+  if (state.activeTab === 'audiobook') {
+    renderAudiobookTab();
+  }
+}
+
+// ==================== 5) 事件綁定 initAudioModule ====================
+
+function initAudioModule() {
+  if (audioState.inited) return;
+  audioState.inited = true;
+
+  const el = getAudioEl();
+  if (!el) return;
+
+  saveAudioRate(loadSavedAudioRate());
+  bindMediaSessionHandlers();
+
+  // 書庫頁：搜尋、重掃與點擊開書
+  const searchInput = $('audio-search');
+  if (searchInput) {
+    searchInput.addEventListener('input', (e) => {
+      audioState.searchQuery = e.target.value || '';
+      renderAudiobookTab();
+    });
+  }
+  if ($('audio-rescan')) $('audio-rescan').addEventListener('click', audioTriggerRescan);
+  if ($('audio-empty-rescan')) $('audio-empty-rescan').addEventListener('click', audioTriggerRescan);
+
+  const handleBookGridClick = (e) => {
+    const card = e.target.closest('[data-audio-book-id]');
+    if (!card) return;
+    const id = card.getAttribute('data-audio-book-id');
+    const book = (state.books || []).find((b) => b.id === id);
+    if (book) openAudiobook(book);
+  };
+  if ($('audio-grid')) $('audio-grid').addEventListener('click', handleBookGridClick);
+  if ($('audio-continue-strip')) $('audio-continue-strip').addEventListener('click', handleBookGridClick);
+
+  // 迷你播放條控制
+  if ($('audio-mini-expand')) $('audio-mini-expand').addEventListener('click', showAudioPlayerOverlay);
+  if ($('audio-mini-play')) $('audio-mini-play').addEventListener('click', toggleAudioPlay);
+  if ($('audio-mini-rw15')) $('audio-mini-rw15').addEventListener('click', () => seekAudioBy(-15));
+  if ($('audio-mini-close')) $('audio-mini-close').addEventListener('click', stopAndCloseAudio);
+
+  // 全螢幕播放器控制
+  if ($('audio-player-close')) $('audio-player-close').addEventListener('click', closeAudioPlayerOverlay);
+  if ($('audio-play')) $('audio-play').addEventListener('click', toggleAudioPlay);
+  if ($('audio-rw15')) $('audio-rw15').addEventListener('click', () => seekAudioBy(-15));
+  if ($('audio-ff15')) $('audio-ff15').addEventListener('click', () => seekAudioBy(15));
+  if ($('audio-prev')) {
+    $('audio-prev').addEventListener('click', () => {
+      if (audioState.trackIdx > 0) switchAudioTrack(audioState.trackIdx - 1);
+    });
+  }
+  if ($('audio-next')) {
+    $('audio-next').addEventListener('click', () => {
+      if (audioState.trackIdx + 1 < audioState.tracks.length) switchAudioTrack(audioState.trackIdx + 1);
+    });
+  }
+  if ($('audio-rate-btn')) {
+    $('audio-rate-btn').addEventListener('click', () => {
+      const idx = AUDIO_RATES.indexOf(audioState.rate);
+      const nextRate = AUDIO_RATES[(idx + 1) % AUDIO_RATES.length];
+      saveAudioRate(nextRate);
+      audioToast(`播放速度：${nextRate}x`);
+    });
+  }
+  if ($('audio-sleep-btn')) $('audio-sleep-btn').addEventListener('click', cycleSleepTimer);
+  if ($('audio-open-novel')) {
+    $('audio-open-novel').addEventListener('click', () => {
+      if (audioState.matchedNovel) audioOpenMatchedNovel(audioState.matchedNovel);
+    });
+  }
+
+  // Seek 拖曳預覽，放開（change）才真正跳轉
+  const seek = $('audio-seek');
+  if (seek) {
+    seek.addEventListener('pointerdown', () => { audioState.isSeeking = true; });
+    seek.addEventListener('touchstart', () => { audioState.isSeeking = true; }, { passive: true });
+    seek.addEventListener('input', (e) => {
+      audioState.isSeeking = true;
+      const previewSec = parseFloat(e.target.value) || 0;
+      const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : parseFloat(seek.max) || 0;
+      if ($('audio-time-cur')) $('audio-time-cur').textContent = formatAudioTime(previewSec);
+      const miniProg = $('audio-mini-progress');
+      if (miniProg && dur > 0) miniProg.style.width = `${Math.min(100, (previewSec / dur) * 100).toFixed(2)}%`;
+    });
+    const commitSeek = (e) => {
+      if (!audioState.isSeeking) return;
+      audioState.isSeeking = false;
+      const targetSec = parseFloat(e.target.value) || 0;
+      if (Number.isFinite(el.duration) && el.duration > 0) {
+        el.currentTime = Math.max(0, Math.min(el.duration, targetSec));
+      } else {
+        audioState.pendingSeekSec = targetSec;
+      }
+      syncAudioTimeUI(el.currentTime, el.duration);
+      updateMediaSessionPosition();
+      saveAudioProgressNow({ beacon: false });
+    };
+    seek.addEventListener('change', commitSeek);
+    seek.addEventListener('pointercancel', () => { audioState.isSeeking = false; });
+  }
+
+  // 章節目錄抽屜
+  const openToc = () => {
+    renderAudioTrackList();
+    if ($('audio-toc-drawer')) $('audio-toc-drawer').classList.remove('hidden');
+  };
+  const closeToc = () => {
+    if ($('audio-toc-drawer')) $('audio-toc-drawer').classList.add('hidden');
+  };
+  if ($('audio-toc-btn')) $('audio-toc-btn').addEventListener('click', openToc);
+  if ($('audio-toc-close')) $('audio-toc-close').addEventListener('click', closeToc);
+  if ($('audio-toc-backdrop')) $('audio-toc-backdrop').addEventListener('click', closeToc);
+  if ($('audio-track-list')) {
+    $('audio-track-list').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-audio-track-idx]');
+      if (!btn) return;
+      const idx = parseInt(btn.getAttribute('data-audio-track-idx'), 10);
+      closeToc();
+      if (Number.isFinite(idx)) switchAudioTrack(idx, { autoplay: true });
+    });
+  }
+
+  // <audio> 生命週期事件
+  el.addEventListener('loadedmetadata', () => {
+    el.playbackRate = audioState.rate;
+    if (audioState.pendingSeekSec != null && Number.isFinite(el.duration) && el.duration > 0) {
+      const target = Math.max(0, Math.min(Math.max(0, el.duration - 0.5), audioState.pendingSeekSec));
+      audioState.pendingSeekSec = null;
+      el.currentTime = target;
+    }
+    syncAudioTimeUI(el.currentTime, el.duration);
+    updateMediaSessionPosition();
+  });
+
+  el.addEventListener('play', () => {
+    el.playbackRate = audioState.rate; // iOS Safari 切軌後有時會重設倍速，播放時再保險套用一次
+    syncAudioPlayButtons();
+    updateMediaSessionPosition();
+  });
+
+  el.addEventListener('pause', () => {
+    syncAudioPlayButtons();
+    updateMediaSessionPosition();
+    if (audioState.book) saveAudioProgressNow({ beacon: false });
+  });
+
+  el.addEventListener('timeupdate', () => {
+    if (!audioState.book) return;
+    if (!audioState.isSeeking) {
+      syncAudioTimeUI(el.currentTime, el.duration);
+    }
+    if (!el.paused && !el.ended) {
+      scheduleAudioProgressSave();
+    }
+  });
+
+  el.addEventListener('ended', () => {
+    if (!audioState.book) return;
+    // 先記錄本章已完聽
+    saveAudioProgressNow({ beacon: false });
+
+    const sleepMode = AUDIO_SLEEP_MODES[audioState.sleepModeIdx];
+    if (sleepMode === 'chapter') {
+      clearSleepTimer();
+      syncAudioPlayButtons();
+      audioToast('本章結束，已依睡眠定時暫停');
+      return;
+    }
+
+    // 同一持久 <audio> 元素直接換 src 並同步呼叫 play()，確保 iOS 鎖屏自動連播下一章
+    if (audioState.trackIdx + 1 < audioState.tracks.length) {
+      const nextIdx = audioState.trackIdx + 1;
+      const nextTrack = audioState.tracks[nextIdx];
+      audioState.trackIdx = nextIdx;
+      audioState.pendingSeekSec = null;
+      syncAudioTrackUI();
+      syncAudioTimeUI(0, 0);
+      el.src = nextTrack.streamUrl;
+      el.playbackRate = audioState.rate;
+      const p = el.play();
+      if (p && typeof p.catch === 'function') p.catch(() => syncAudioPlayButtons());
+      saveAudioProgressNow({ beacon: false });
+    } else {
+      syncAudioPlayButtons();
+      audioToast('已播放至最後一章');
+    }
+  });
+
+  el.addEventListener('error', () => {
+    if (!audioState.book || !el.src) return;
+    syncAudioPlayButtons();
+    audioToast('音訊載入失敗，請檢查網路或重試');
+  });
+
+  // 頁面切入背景 / 關閉時立即存檔（pagehide 使用 sendBeacon 兜底）
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden' && audioState.book) {
+      saveAudioProgressNow({ beacon: false });
+    }
+  });
+  window.addEventListener('pagehide', () => {
+    if (audioState.book) {
+      saveAudioProgressNow({ beacon: true });
+    }
+  });
+}
+
+  initAudioModule();
   init();
 })();

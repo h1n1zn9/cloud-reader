@@ -30,8 +30,9 @@ type FileMeta struct {
 }
 
 type Client struct {
-	tokens     *TokenProvider
-	httpClient *http.Client
+	tokens       *TokenProvider
+	httpClient   *http.Client
+	streamClient *http.Client
 
 	apiCalls   atomic.Int64
 	rangeCalls atomic.Int64
@@ -44,6 +45,7 @@ func NewClient(tokens *TokenProvider) *Client {
 		MaxIdleConnsPerHost:   16,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 20 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 		ForceAttemptHTTP2:     true,
 	}
@@ -52,6 +54,10 @@ func NewClient(tokens *TokenProvider) *Client {
 		httpClient: &http.Client{
 			Transport: transport,
 			Timeout:   60 * time.Second,
+		},
+		streamClient: &http.Client{
+			Transport: transport,
+			Timeout:   0, // long audio streams must not be cut by a total timeout
 		},
 	}
 }
@@ -64,14 +70,18 @@ func (c *Client) ClientEmail() string {
 	return c.tokens.ClientEmail()
 }
 
-func (c *Client) doAuthed(ctx context.Context, req *http.Request) (*http.Response, error) {
+func (c *Client) doAuthedWith(ctx context.Context, hc *http.Client, req *http.Request) (*http.Response, error) {
 	tok, err := c.tokens.Token(ctx)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+tok)
 	c.apiCalls.Add(1)
-	return c.httpClient.Do(req)
+	return hc.Do(req)
+}
+
+func (c *Client) doAuthed(ctx context.Context, req *http.Request) (*http.Response, error) {
+	return c.doAuthedWith(ctx, c.httpClient, req)
 }
 
 func isRetryableStatus(code int) bool {
@@ -82,14 +92,14 @@ func isRetryableStatus(code int) bool {
 		code == http.StatusGatewayTimeout
 }
 
-func (c *Client) doAuthedRetry(ctx context.Context, buildReq func() (*http.Request, error)) (*http.Response, error) {
+func (c *Client) doAuthedRetryWith(ctx context.Context, hc *http.Client, buildReq func() (*http.Request, error)) (*http.Response, error) {
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
 		req, err := buildReq()
 		if err != nil {
 			return nil, err
 		}
-		resp, err := c.doAuthed(ctx, req)
+		resp, err := c.doAuthedWith(ctx, hc, req)
 		if err == nil {
 			if !isRetryableStatus(resp.StatusCode) || attempt == 2 {
 				return resp, nil
@@ -110,6 +120,10 @@ func (c *Client) doAuthedRetry(ctx context.Context, buildReq func() (*http.Reque
 		}
 	}
 	return nil, lastErr
+}
+
+func (c *Client) doAuthedRetry(ctx context.Context, buildReq func() (*http.Request, error)) (*http.Response, error) {
+	return c.doAuthedRetryWith(ctx, c.httpClient, buildReq)
 }
 
 func (c *Client) GetFileMeta(ctx context.Context, fileID string) (*FileMeta, error) {
@@ -245,6 +259,30 @@ func (c *Client) OpenStream(ctx context.Context, fileID string) (io.ReadCloser, 
 		return nil, "", 0, fmt.Errorf("drive stream error (%d): %s", resp.StatusCode, string(errBody))
 	}
 	return resp.Body, resp.Header.Get("Content-Type"), resp.ContentLength, nil
+}
+
+// OpenRangeStream opens a streaming response for a Drive file with an optional Range header.
+// Uses streamClient (Timeout=0); retries 429/5xx only while establishing the connection.
+// Caller must close resp.Body.
+func (c *Client) OpenRangeStream(ctx context.Context, fileID, rangeHeader string) (*http.Response, error) {
+	u := fmt.Sprintf("https://www.googleapis.com/drive/v3/files/%s?alt=media&supportsAllDrives=true", url.PathEscape(fileID))
+	resp, err := c.doAuthedRetryWith(ctx, c.streamClient, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if err != nil {
+			return nil, err
+		}
+		if rangeHeader != "" {
+			req.Header.Set("Range", rangeHeader)
+		}
+		return req, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if rangeHeader != "" {
+		c.rangeCalls.Add(1)
+	}
+	return resp, nil
 }
 
 // CreateFolder creates a subfolder inside parentID (uses 0 storage quota).

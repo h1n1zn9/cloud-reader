@@ -66,12 +66,12 @@ type Server struct {
 	coverFlight map[string]*coverFlightCall
 
 	// Small bounded in-memory caches for parsed EPUB metadata, rendered chapters, TXT & MD chapters
-	metaMu       sync.Mutex
-	epubMetas    map[string]*reader.EPUBMeta
-	epubChCache  map[string]string
-	epubChOrder  []string
-	txtCache     map[string][]reader.TXTChapter
-	mdCache      map[string][]reader.MDChapter
+	metaMu      sync.Mutex
+	epubMetas   map[string]*reader.EPUBMeta
+	epubChCache map[string]string
+	epubChOrder []string
+	txtCache    map[string][]reader.TXTChapter
+	mdCache     map[string][]reader.MDChapter
 }
 
 func New(cfg *config.Config, drive *gdrive.Client, store *library.Store, srcMgr *sources.Manager, tun *tunnel.Manager) *Server {
@@ -760,6 +760,10 @@ func (s *Server) handleBookSubroutes(w http.ResponseWriter, r *http.Request) {
 			assetPath = rawAsset
 		}
 		s.serveMDAsset(w, r, book, assetPath)
+	case sub == "audio/meta":
+		s.handleAudioMeta(w, r, book)
+	case strings.HasPrefix(sub, "audio/stream/"):
+		s.handleAudioStream(w, r, book, strings.TrimPrefix(sub, "audio/stream/"))
 	default:
 		http.NotFound(w, r)
 	}
@@ -835,6 +839,10 @@ func (s *Server) loadAndCacheCover(ctx context.Context, book library.Book) ([]by
 			data, ct, err = reader.ReadEPUBAsset(s.zipCache, book, meta.CoverPath)
 		} else {
 			err = e
+		}
+	case "audio-folder":
+		if coverRef := book.AssetFiles["cover"]; coverRef != "" {
+			data, ct, err = s.readImageRefBytes(fetchCtx, book.Source, library.ImageRef{ID: coverRef, Name: "cover.jpg"})
 		}
 	case "md-folder":
 		for name, refID := range book.AssetFiles {
