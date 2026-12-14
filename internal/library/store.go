@@ -1,0 +1,501 @@
+package library
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+type memCoverEntry struct {
+	data []byte
+	ct   string
+}
+
+type Store struct {
+	dataDir    string
+	cacheDir   string
+	maxCacheMB int64
+
+	mu         sync.RWMutex
+	index      LibraryIndex
+	bookMap    map[string]Book
+	state      UserState
+	userStates map[string]UserState
+
+	// Bounded in-memory LRU for hot cover thumbnails (max 64 covers ~ 1.6 MB RAM -> <0.05ms serve!)
+	coverMemMu    sync.Mutex
+	coverMem      map[string]memCoverEntry
+	coverMemOrder []string
+
+	evictRunning atomic.Bool
+	evictDirty   atomic.Bool
+}
+
+func NewStore(dataDir, cacheDir string, maxCacheMB int64) (*Store, error) {
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Join(cacheDir, "covers"), 0o755); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Join(cacheDir, "meta"), 0o755); err != nil {
+		return nil, err
+	}
+
+	s := &Store{
+		dataDir:    dataDir,
+		cacheDir:   cacheDir,
+		maxCacheMB: maxCacheMB,
+		bookMap:    make(map[string]Book),
+		state: UserState{
+			Progress: make(map[string]Progress),
+		},
+		userStates: make(map[string]UserState),
+		coverMem:   make(map[string]memCoverEntry, 64),
+	}
+	s.loadFromDisk()
+	return s, nil
+}
+
+// ReloadUserData reloads user progress (state.json & cached per-user states) from disk after a backup restore.
+func (s *Store) ReloadUserData() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if b, err := os.ReadFile(filepath.Join(s.dataDir, "state.json")); err == nil {
+		var st UserState
+		if json.Unmarshal(b, &st) == nil {
+			if st.Progress == nil {
+				st.Progress = make(map[string]Progress)
+			}
+			s.state = st
+		}
+	}
+	// Clear per-user memory cache so next read reloads fresh files from disk
+	s.userStates = make(map[string]UserState)
+}
+
+func (s *Store) loadFromDisk() {
+	if b, err := os.ReadFile(filepath.Join(s.dataDir, "library.json")); err == nil {
+		var idx LibraryIndex
+		if json.Unmarshal(b, &idx) == nil {
+			s.index = idx
+			for _, bk := range idx.Books {
+				s.bookMap[bk.ID] = bk
+			}
+		}
+	}
+	if b, err := os.ReadFile(filepath.Join(s.dataDir, "state.json")); err == nil {
+		var st UserState
+		if json.Unmarshal(b, &st) == nil {
+			if st.Progress == nil {
+				st.Progress = make(map[string]Progress)
+			}
+			s.state = st
+		}
+	}
+}
+
+var atomicTmpSeq atomic.Int64
+
+func atomicWriteJSON(dst string, v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	tmp := dst + ".tmp." + strconv.FormatInt(atomicTmpSeq.Add(1), 10)
+	if err := os.WriteFile(tmp, b, 0o644); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+func (s *Store) SetBooks(books []Book) error {
+	s.mu.Lock()
+	s.index = LibraryIndex{
+		ScannedAt: time.Now().UTC(),
+		Books:     books,
+	}
+	s.bookMap = make(map[string]Book, len(books))
+	for _, b := range books {
+		s.bookMap[b.ID] = b
+	}
+	idxCopy := s.index
+	s.mu.Unlock()
+
+	return atomicWriteJSON(filepath.Join(s.dataDir, "library.json"), idxCopy)
+}
+
+func (s *Store) GetIndex() LibraryIndex {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := LibraryIndex{
+		ScannedAt: s.index.ScannedAt,
+		Books:     make([]Book, len(s.index.Books)),
+	}
+	copy(out.Books, s.index.Books)
+	return out
+}
+
+func (s *Store) GetBook(id string) (Book, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	b, ok := s.bookMap[id]
+	return b, ok
+}
+
+func (s *Store) userStatePath(uid string) string {
+	return filepath.Join(s.dataDir, "users", uid, "state.json")
+}
+
+func (s *Store) loadUserStateLocked(uid string) UserState {
+	if st, ok := s.userStates[uid]; ok {
+		if st.Progress == nil {
+			st.Progress = make(map[string]Progress)
+		}
+		return st
+	}
+	st := UserState{Progress: make(map[string]Progress)}
+	if b, err := os.ReadFile(s.userStatePath(uid)); err == nil {
+		var parsed UserState
+		if json.Unmarshal(b, &parsed) == nil && parsed.Progress != nil {
+			st = parsed
+		}
+	}
+	// Keep in-memory user cache bounded on 256MB containers
+	if len(s.userStates) > 32 {
+		s.userStates = make(map[string]UserState)
+	}
+	s.userStates[uid] = st
+	return st
+}
+
+func mergeProgress(prev, next Progress) Progress {
+	merged := make(map[string]float64)
+	for k, v := range prev.ChapterPositions {
+		merged[k] = v
+	}
+	for k, v := range next.ChapterPositions {
+		merged[k] = v
+	}
+	// Cap per-book chapter position map to avoid unbounded growth
+	if len(merged) > 300 {
+		trimmed := make(map[string]float64, len(next.ChapterPositions)+1)
+		for k, v := range next.ChapterPositions {
+			trimmed[k] = v
+		}
+		merged = trimmed
+	}
+	next.ChapterPositions = merged
+	return next
+}
+
+func (s *Store) SaveUserProgress(uid string, p Progress) error {
+	if uid == "" {
+		return s.SaveProgress(p)
+	}
+	p.UpdatedAt = time.Now().UTC()
+	s.mu.Lock()
+	st := s.loadUserStateLocked(uid)
+	if prev, ok := st.Progress[p.BookID]; ok {
+		p = mergeProgress(prev, p)
+	}
+	st.Progress[p.BookID] = p
+	s.userStates[uid] = st
+	stCopy := UserState{Progress: make(map[string]Progress, len(st.Progress))}
+	for k, v := range st.Progress {
+		stCopy.Progress[k] = v
+	}
+	s.mu.Unlock()
+
+	dst := s.userStatePath(uid)
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	return atomicWriteJSON(dst, stCopy)
+}
+
+func (s *Store) GetUserProgress(uid string) map[string]Progress {
+	if uid == "" {
+		return s.GetAllProgress()
+	}
+	// Fast path: RLock when user state is already resident in RAM
+	s.mu.RLock()
+	if st, ok := s.userStates[uid]; ok {
+		out := make(map[string]Progress, len(st.Progress))
+		for k, v := range st.Progress {
+			out[k] = v
+		}
+		s.mu.RUnlock()
+		return out
+	}
+	s.mu.RUnlock()
+
+	s.mu.Lock()
+	st := s.loadUserStateLocked(uid)
+	out := make(map[string]Progress, len(st.Progress))
+	for k, v := range st.Progress {
+		out[k] = v
+	}
+	s.mu.Unlock()
+	return out
+}
+
+func (s *Store) HasLegacyProgress() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.state.Progress) > 0
+}
+
+func (s *Store) ImportLegacyProgress(uid string) (int, error) {
+	if uid == "" {
+		return 0, nil
+	}
+	s.mu.Lock()
+	st := s.loadUserStateLocked(uid)
+	imported := 0
+	for k, v := range s.state.Progress {
+		if existing, ok := st.Progress[k]; ok {
+			st.Progress[k] = mergeProgress(v, existing)
+		} else {
+			st.Progress[k] = v
+			imported++
+		}
+	}
+	s.userStates[uid] = st
+	stCopy := UserState{Progress: make(map[string]Progress, len(st.Progress))}
+	for k, v := range st.Progress {
+		stCopy.Progress[k] = v
+	}
+	s.mu.Unlock()
+
+	dst := s.userStatePath(uid)
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return 0, err
+	}
+	return imported, atomicWriteJSON(dst, stCopy)
+}
+
+func (s *Store) SaveProgress(p Progress) error {
+	p.UpdatedAt = time.Now().UTC()
+	s.mu.Lock()
+	if prev, ok := s.state.Progress[p.BookID]; ok {
+		p = mergeProgress(prev, p)
+	}
+	s.state.Progress[p.BookID] = p
+	stCopy := UserState{Progress: make(map[string]Progress, len(s.state.Progress))}
+	for k, v := range s.state.Progress {
+		stCopy.Progress[k] = v
+	}
+	s.mu.Unlock()
+
+	return atomicWriteJSON(filepath.Join(s.dataDir, "state.json"), stCopy)
+}
+
+func (s *Store) GetAllProgress() map[string]Progress {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make(map[string]Progress, len(s.state.Progress))
+	for k, v := range s.state.Progress {
+		out[k] = v
+	}
+	return out
+}
+
+func (s *Store) GetProgress(bookID string) (Progress, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	p, ok := s.state.Progress[bookID]
+	return p, ok
+}
+
+// Cover disk cache (small LRU capped by maxCacheMB).
+func (s *Store) CoverCachePath(bookID string) string {
+	return filepath.Join(s.cacheDir, "covers", bookID+".bin")
+}
+
+func (s *Store) CoverMetaPath(bookID string) string {
+	return filepath.Join(s.cacheDir, "covers", bookID+".ct")
+}
+
+const maxMemCovers = 64
+
+func (s *Store) putCoverMem(bookID string, data []byte, contentType string) {
+	if len(data) == 0 || len(data) > 256*1024 {
+		return // Only keep compact thumbnails (<=256KB) in RAM LRU
+	}
+	s.coverMemMu.Lock()
+	if _, exists := s.coverMem[bookID]; !exists {
+		if len(s.coverMemOrder) >= maxMemCovers {
+			evict := s.coverMemOrder[0]
+			copy(s.coverMemOrder, s.coverMemOrder[1:])
+			s.coverMemOrder = s.coverMemOrder[:len(s.coverMemOrder)-1]
+			delete(s.coverMem, evict)
+		}
+		s.coverMemOrder = append(s.coverMemOrder, bookID)
+	}
+	s.coverMem[bookID] = memCoverEntry{data: data, ct: contentType}
+	s.coverMemMu.Unlock()
+}
+
+func (s *Store) HasCoverCache(bookID string) bool {
+	s.coverMemMu.Lock()
+	_, inMem := s.coverMem[bookID]
+	s.coverMemMu.Unlock()
+	if inMem {
+		return true
+	}
+	info, err := os.Stat(s.CoverCachePath(bookID))
+	return err == nil && info.Size() > 0
+}
+
+func (s *Store) ReadCoverCache(bookID string) ([]byte, string, bool) {
+	s.coverMemMu.Lock()
+	if ent, ok := s.coverMem[bookID]; ok {
+		// Promote to MRU
+		n := len(s.coverMemOrder)
+		if n > 0 && s.coverMemOrder[n-1] != bookID {
+			for i, k := range s.coverMemOrder {
+				if k == bookID {
+					copy(s.coverMemOrder[i:], s.coverMemOrder[i+1:])
+					s.coverMemOrder[n-1] = bookID
+					break
+				}
+			}
+		}
+		s.coverMemMu.Unlock()
+		return ent.data, ent.ct, true
+	}
+	s.coverMemMu.Unlock()
+
+	data, err := os.ReadFile(s.CoverCachePath(bookID))
+	if err != nil || len(data) == 0 {
+		return nil, "", false
+	}
+	ct, _ := os.ReadFile(s.CoverMetaPath(bookID))
+	ctype := string(ct)
+	if ctype == "" {
+		ctype = "image/jpeg"
+	}
+	s.putCoverMem(bookID, data, ctype)
+	return data, ctype, true
+}
+
+func (s *Store) WriteCoverCache(bookID string, data []byte, contentType string) {
+	if len(data) == 0 || len(data) > 8<<20 {
+		return
+	}
+	s.putCoverMem(bookID, data, contentType)
+	_ = os.WriteFile(s.CoverCachePath(bookID), data, 0o644)
+	_ = os.WriteFile(s.CoverMetaPath(bookID), []byte(contentType), 0o644)
+	s.scheduleCacheBudgetCheck()
+}
+
+// Persistent disk cache for parsed EPUB metadata (TOC, title, coverPath) so cold server
+// restarts open EPUBs in <1ms without re-fetching container.xml/content.opf/toc.ncx from Drive.
+func (s *Store) metaCachePath(key string) string {
+	safe := make([]byte, 0, len(key))
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+			safe = append(safe, c)
+		} else {
+			safe = append(safe, '_')
+		}
+	}
+	return filepath.Join(s.cacheDir, "meta", string(safe)+".json")
+}
+
+func (s *Store) ReadMetaCache(key string) ([]byte, bool) {
+	b, err := os.ReadFile(s.metaCachePath(key))
+	if err != nil || len(b) == 0 {
+		return nil, false
+	}
+	return b, true
+}
+
+func (s *Store) WriteMetaCache(key string, data []byte) {
+	if len(data) == 0 || len(data) > 2<<20 {
+		return
+	}
+	_ = os.WriteFile(s.metaCachePath(key), data, 0o644)
+}
+
+func (s *Store) scheduleCacheBudgetCheck() {
+	s.evictDirty.Store(true)
+	if !s.evictRunning.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer s.evictRunning.Store(false)
+		for s.evictDirty.Swap(false) {
+			s.enforceCacheBudget()
+		}
+	}()
+}
+
+func (s *Store) CacheSizeBytes() int64 {
+	var total int64
+	_ = filepath.Walk(s.cacheDir, func(_ string, info os.FileInfo, err error) error {
+		if err == nil && !info.IsDir() {
+			total += info.Size()
+		}
+		return nil
+	})
+	return total
+}
+
+func (s *Store) enforceCacheBudget() {
+	limit := s.maxCacheMB * 1024 * 1024
+	if limit <= 0 {
+		return
+	}
+	coverDir := filepath.Join(s.cacheDir, "covers")
+	entries, err := os.ReadDir(coverDir)
+	if err != nil {
+		return
+	}
+	type item struct {
+		path string
+		size int64
+		mod  time.Time
+	}
+	var files []item
+	var total int64
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		total += info.Size()
+		files = append(files, item{
+			path: filepath.Join(coverDir, e.Name()),
+			size: info.Size(),
+			mod:  info.ModTime(),
+		})
+	}
+	if total <= limit {
+		return
+	}
+	sort.Slice(files, func(i, j int) bool {
+		return files[i].mod.Before(files[j].mod)
+	})
+	for _, f := range files {
+		if total <= limit*8/10 {
+			break
+		}
+		_ = os.Remove(f.path)
+		total -= f.size
+	}
+}

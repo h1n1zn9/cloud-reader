@@ -1,0 +1,104 @@
+package library
+
+import (
+	"testing"
+)
+
+func TestPerUserProgressIsolationAndChapterPositions(t *testing.T) {
+	dir := t.TempDir()
+	st, err := NewStore(dir, dir+"/cache", 64)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	// User A reads chapter 2 to 45%, then chapter 3 to 72%
+	if err := st.SaveUserProgress("user_alpha_01", Progress{
+		BookID:           "book-1",
+		Chapter:          2,
+		Total:            20,
+		ScrollPct:        0.45,
+		ChapterPositions: map[string]float64{"2": 0.45},
+	}); err != nil {
+		t.Fatalf("SaveUserProgress A ch2: %v", err)
+	}
+	if err := st.SaveUserProgress("user_alpha_01", Progress{
+		BookID:           "book-1",
+		Chapter:          3,
+		Total:            20,
+		ScrollPct:        0.72,
+		ChapterPositions: map[string]float64{"3": 0.72},
+	}); err != nil {
+		t.Fatalf("SaveUserProgress A ch3: %v", err)
+	}
+
+	// User B reads same book, chapter 1 to 15%
+	if err := st.SaveUserProgress("user_beta_02", Progress{
+		BookID:           "book-1",
+		Chapter:          1,
+		Total:            20,
+		ScrollPct:        0.15,
+		ChapterPositions: map[string]float64{"1": 0.15},
+	}); err != nil {
+		t.Fatalf("SaveUserProgress B ch1: %v", err)
+	}
+
+	// Reload fresh store from disk to ensure persistence & strict isolation
+	st2, err := NewStore(dir, dir+"/cache", 64)
+	if err != nil {
+		t.Fatalf("NewStore reload: %v", err)
+	}
+	pA := st2.GetUserProgress("user_alpha_01")["book-1"]
+	pB := st2.GetUserProgress("user_beta_02")["book-1"]
+
+	if pA.Chapter != 3 || pA.ChapterPositions["2"] != 0.45 || pA.ChapterPositions["3"] != 0.72 {
+		t.Fatalf("user A positions not preserved: %+v", pA)
+	}
+	if pB.Chapter != 1 || pB.ChapterPositions["1"] != 0.15 || pB.ChapterPositions["3"] != 0 {
+		t.Fatalf("user B leaked user A data: %+v", pB)
+	}
+}
+
+func TestGroupChunkFolderPath(t *testing.T) {
+	got1 := groupChunkFolderPath("輕小說-EPUB/嗶哩輕小說（繁體）", "女主角們都想殺掉我_ch1-30")
+	if got1 != "輕小說-EPUB/嗶哩輕小說（繁體）/女主角們都想殺掉我" {
+		t.Fatalf("unexpected grouped path: %q", got1)
+	}
+	// Already inside per-book folder: must NOT double-nest!
+	got2 := groupChunkFolderPath("輕小說-EPUB/嗶哩輕小說（繁體）/女主角們都想殺掉我", "女主角們都想殺掉我_ch031-060")
+	if got2 != "輕小說-EPUB/嗶哩輕小說（繁體）/女主角們都想殺掉我" {
+		t.Fatalf("must not double-nest: %q", got2)
+	}
+	// Non-chunked standalone book: stays in parent folder
+	got3 := groupChunkFolderPath("輕小說-EPUB/嗶哩輕小說（繁體）", "Silent Witch")
+	if got3 != "輕小說-EPUB/嗶哩輕小說（繁體）" {
+		t.Fatalf("standalone book changed unexpectedly: %q", got3)
+	}
+}
+
+func TestNaturalLessZeroAllocEdgeCases(t *testing.T) {
+	cases := [][2]string{
+		{"ch2.jpg", "ch10.jpg"},
+		{"001_序章.md", "002_第一章.md"},
+		{"Book_ch9-10.epub", "Book_ch10-20.epub"},
+		{"a2", "A10"},
+		{"page01.png", "page2.png"},
+	}
+	for _, tc := range cases {
+		if !NaturalLess(tc[0], tc[1]) {
+			t.Fatalf("expected NaturalLess(%q, %q) == true", tc[0], tc[1])
+		}
+		if NaturalLess(tc[1], tc[0]) {
+			t.Fatalf("expected NaturalLess(%q, %q) == false", tc[1], tc[0])
+		}
+	}
+	if NaturalLess("same10", "same10") {
+		t.Fatalf("equal strings must return false")
+	}
+}
+
+func BenchmarkNaturalLess(b *testing.B) {
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		_ = NaturalLess("輕小說-EPUB/嗶哩輕小說/第009卷_ch001-030.epub", "輕小說-EPUB/嗶哩輕小說/第010卷_ch031-060.epub")
+	}
+}

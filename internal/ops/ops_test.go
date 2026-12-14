@@ -1,0 +1,76 @@
+package ops
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"cloud-reader/internal/config"
+)
+
+func TestBackupExportExcludesSecretsAndRestoresCleanly(t *testing.T) {
+	dir := t.TempDir()
+	// Write both safe user files (including per-user cookie progress) and sensitive files that MUST NEVER be exported
+	_ = os.WriteFile(filepath.Join(dir, "favorites.json"), []byte(`{"1:a":{"name":"Book A"}}`), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "categories.json"), []byte(`["追更中","神作"]`), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "state.json"), []byte(`{"progress":{"b1":{"chapter":3}}}`), 0o644)
+	_ = os.MkdirAll(filepath.Join(dir, "users", "alice_001"), 0o755)
+	_ = os.WriteFile(filepath.Join(dir, "users", "alice_001", "state.json"), []byte(`{"progress":{"b1":{"chapter":5,"chapterPositions":{"5":0.66}}}}`), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "source_prefs.json"), []byte(`{"1":{"_cookie":"SECRET_COOKIE"}}`), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, ".env"), []byte(`APP_PASSWORD=supersecret`), 0o644)
+
+	cfg := &config.Config{DataDir: dir, AppVersion: "2.0.0"}
+	restoredCalled := false
+	mgr := NewManager(cfg, func() { restoredCalled = true })
+	defer mgr.Close()
+
+	blob, count, err := mgr.ExportSnapshot()
+	if err != nil {
+		t.Fatalf("ExportSnapshot: %v", err)
+	}
+	if count != 4 {
+		t.Fatalf("expected 4 exported files (including per-user state), got %d", count)
+	}
+
+	var snap Snapshot
+	if err := json.Unmarshal(blob, &snap); err != nil {
+		t.Fatalf("unmarshal snapshot: %v", err)
+	}
+	if _, ok := snap.Files["users/alice_001/state.json"]; !ok {
+		t.Fatalf("per-user cookie progress users/alice_001/state.json missing from snapshot")
+	}
+	if _, leaked := snap.Files["source_prefs.json"]; leaked {
+		t.Fatalf("SECURITY: source_prefs.json leaked into backup!")
+	}
+	if _, leaked := snap.Files[".env"]; leaked {
+		t.Fatalf("SECURITY: .env leaked into backup!")
+	}
+
+	// Restore into a fresh directory and verify malicious filenames are ignored
+	dir2 := t.TempDir()
+	snap.Files["../evil.txt"] = json.RawMessage(`"nope"`)
+	snap.Files["users/../../evil/state.json"] = json.RawMessage(`{}`)
+	snap.Files["source_prefs.json"] = json.RawMessage(`{"1":{"_cookie":"injected"}}`)
+	tampered, _ := json.Marshal(snap)
+
+	mgr2 := NewManager(&config.Config{DataDir: dir2, AppVersion: "2.0.0"}, func() { restoredCalled = true })
+	defer mgr2.Close()
+
+	n, err := mgr2.RestoreSnapshot(tampered)
+	if err != nil {
+		t.Fatalf("RestoreSnapshot: %v", err)
+	}
+	if n != 4 || !restoredCalled {
+		t.Fatalf("expected 4 restored files & callback fired, got n=%d called=%v", n, restoredCalled)
+	}
+	if _, err := os.Stat(filepath.Join(dir2, "source_prefs.json")); !os.IsNotExist(err) {
+		t.Fatalf("SECURITY: unallowed file source_prefs.json was written during restore")
+	}
+	if _, err := os.Stat(filepath.Join(dir2, "users", "alice_001", "state.json")); err != nil {
+		t.Fatalf("per-user state.json missing after restore: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir2, "favorites.json")); err != nil {
+		t.Fatalf("favorites.json missing after restore: %v", err)
+	}
+}

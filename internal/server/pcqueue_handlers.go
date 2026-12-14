@@ -1,0 +1,198 @@
+package server
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"cloud-reader/internal/pcqueue"
+)
+
+func (s *Server) isWorkerAuthorized(r *http.Request) bool {
+	if s.isAuthed(r) {
+		return true
+	}
+	want := strings.TrimSpace(s.cfg.PCWorkerSecret)
+	if want == "" {
+		return s.cfg.AppPassword == ""
+	}
+	got := strings.TrimSpace(r.Header.Get("X-Worker-Secret"))
+	if got == "" {
+		got = strings.TrimSpace(r.URL.Query().Get("secret"))
+	}
+	if got == "" {
+		auth := strings.TrimSpace(r.Header.Get("Authorization"))
+		if strings.HasPrefix(strings.ToLower(auth), "bearer ") {
+			got = strings.TrimSpace(auth[7:])
+		}
+	}
+	return subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1
+}
+
+func (s *Server) requireAuthOrWorker(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.isWorkerAuthorized(r) {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (s *Server) handlePCQueueEnqueue(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.pcQueue == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "pc queue not initialized"})
+		return
+	}
+	var req pcqueue.EnqueueRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json"})
+		return
+	}
+	task, err := s.pcQueue.Enqueue(req)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	online, workerName, _ := s.pcQueue.WorkerStatus()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"task":         task,
+		"workerOnline": online,
+		"workerName":   workerName,
+	})
+}
+
+func (s *Server) handlePCQueueList(w http.ResponseWriter, r *http.Request) {
+	if s.pcQueue == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"workerOnline": false, "tasks": []any{}})
+		return
+	}
+	online, workerName, lastSeen := s.pcQueue.WorkerStatus()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"workerOnline": online,
+		"workerName":   workerName,
+		"lastSeen":     lastSeen,
+		"tasks":        s.pcQueue.ListSlim(),
+	})
+}
+
+func (s *Server) handlePCQueueClaim(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.pcQueue == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"task": nil})
+		return
+	}
+	var req struct {
+		WorkerName string `json:"workerName"`
+	}
+	_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req)
+	task := s.pcQueue.ClaimNext(req.WorkerName)
+	writeJSON(w, http.StatusOK, map[string]any{"task": task})
+}
+
+func (s *Server) handlePCQueueReport(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.pcQueue == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "pc queue not initialized"})
+		return
+	}
+	var req struct {
+		ID       string `json:"id"`
+		Status   string `json:"status"`
+		Done     int    `json:"done"`
+		Total    int    `json:"total"`
+		Cursor   int    `json:"cursor"`
+		Message  string `json:"message"`
+		Error    string `json:"error"`
+		BookName string `json:"bookName"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 32768)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json"})
+		return
+	}
+	task, err := s.pcQueue.Report(req.ID, req.Status, req.Done, req.Total, req.Cursor, req.Message, req.Error, req.BookName)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+		return
+	}
+	// When PC finishes uploading to Google Drive, automatically rescan Drive so iPhone sees the book immediately!
+	if req.Status == "done" {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
+			_, _ = s.ScanLibrary(ctx)
+		}()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "task": task})
+}
+
+func (s *Server) handlePCQueueDelete(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodDelete && r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.pcQueue == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false})
+		return
+	}
+	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	ok := s.pcQueue.Delete(id)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": ok})
+}
+
+// handlePCQueueShortcut accepts ultra-simple iOS Shortcuts Share-Sheet requests (JSON, form, or query params).
+func (s *Server) handlePCQueueShortcut(w http.ResponseWriter, r *http.Request) {
+	if s.pcQueue == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "pc queue not initialized"})
+		return
+	}
+	var req pcqueue.EnqueueRequest
+	ct := strings.ToLower(r.Header.Get("Content-Type"))
+	if r.Method == http.MethodPost && strings.Contains(ct, "application/json") {
+		_ = json.NewDecoder(io.LimitReader(r.Body, 65536)).Decode(&req)
+	} else {
+		_ = r.ParseForm()
+		req.URL = strings.TrimSpace(r.FormValue("url"))
+		req.Format = strings.TrimSpace(r.FormValue("format"))
+		req.BookName = strings.TrimSpace(r.FormValue("bookName"))
+	}
+	if req.URL == "" && req.BookLink == "" {
+		req.URL = strings.TrimSpace(r.URL.Query().Get("url"))
+	}
+	if req.Format == "" {
+		req.Format = strings.TrimSpace(r.URL.Query().Get("format"))
+	}
+	task, err := s.pcQueue.Enqueue(req)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	online, _, _ := s.pcQueue.WorkerStatus()
+	statusText := "已排進家用電腦佇列（開機即自動下載）"
+	if online {
+		statusText = "家裡電腦已在線上，5 秒內開始下載！"
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"message":      "✅ " + statusText,
+		"taskId":       task.ID,
+		"url":          task.BookLink,
+		"format":       task.Format,
+		"workerOnline": online,
+	})
+}
