@@ -13,7 +13,7 @@
     window.__crBootT0 = performance.now();
     window.__crBootPromise = fetch('/api/bootstrap', { credentials: 'same-origin' }).catch(function () { return null; });
   </script>
-  <link rel="stylesheet" href="/app.css?v=25" />
+  <link rel="stylesheet" href="/app.css?v=26" />
 </head>
 <body>
   <!-- Persistent Opaque Top Status Bar Shield (prevents iOS 26 top blur bleed) -->
@@ -72,6 +72,7 @@
           <button class="type-seg-btn active" data-stype="all" type="button">全部</button>
           <button class="type-seg-btn" data-stype="manga" type="button">漫畫</button>
           <button class="type-seg-btn" data-stype="novel" type="button">輕小說</button>
+          <button class="type-seg-btn" data-stype="audiobook" type="button">有聲書</button>
         </div>
       </header>
 
@@ -184,6 +185,7 @@
             <button class="type-seg-btn active" data-dtype="all" type="button">全部</button>
             <button class="type-seg-btn" data-dtype="manga" type="button">漫畫</button>
             <button class="type-seg-btn" data-dtype="novel" type="button">輕小說</button>
+            <button class="type-seg-btn" data-dtype="audiobook" type="button">有聲書</button>
           </div>
           <div id="drive-breadcrumbs" class="breadcrumbs hidden"></div>
         </header>
@@ -233,6 +235,45 @@
     </section>
 
     <!-- ==================== TAB 3: 設定與效能監控 ==================== -->
+        <!-- ==================== TAB 3: 有聲書 ==================== -->
+    <section id="tab-audiobook" class="tab-view hidden">
+      <header class="page-header">
+        <div class="header-top">
+          <div>
+            <h1 class="page-title">有聲書</h1>
+            <div id="audio-subtitle" class="page-sub">載入有聲書中...</div>
+          </div>
+          <div class="header-actions">
+            <button id="audio-rescan" class="icon-circle" type="button" title="重新掃描書庫">↻</button>
+          </div>
+        </div>
+        <div class="search-wrap">
+          <svg class="search-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          <input id="audio-search" type="search" placeholder="搜尋有聲書書名..." autocomplete="off" />
+        </div>
+      </header>
+
+      <main class="page-body">
+        <!-- Continue Listening Horizontal Carousel -->
+        <div id="audio-continue" class="section-block hidden">
+          <div class="section-header">
+            <span>繼續收聽</span>
+          </div>
+          <div id="audio-continue-strip" class="continue-strip"></div>
+        </div>
+
+        <!-- Audiobook Grid -->
+        <div id="audio-grid" class="book-grid audio-grid"></div>
+
+        <div id="audio-empty" class="empty-card hidden">
+          <div class="empty-icon">🎧</div>
+          <h3>尚無有聲書</h3>
+          <p class="muted">將包含 .m4a / .mp3 / .m4b 音檔的資料夾放入書庫後，點右上角重新掃描即可開始收聽</p>
+          <button id="audio-empty-rescan" class="btn-primary" type="button">立即掃描書庫</button>
+        </div>
+      </main>
+    </section>
+
     <section id="tab-settings" class="tab-view hidden">
       <header class="page-header">
         <div class="header-top">
@@ -255,6 +296,10 @@
       <button class="tabbar-btn" data-tab="sources" type="button">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88z"/></svg>
         <span>來源</span>
+      </button>
+            <button class="tabbar-btn" data-tab="audiobook" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 18v-6a9 9 0 0 1 18 0v6"/><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"/></svg>
+        <span>有聲書</span>
       </button>
       <button class="tabbar-btn" data-tab="settings" type="button">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
@@ -401,6 +446,90 @@
     </div>
   </div>
 
+    <!-- Persistent Global Audio Element -->
+  <audio id="cr-audio-el" preload="metadata" playsinline></audio>
+
+  <!-- Floating Mini Audio Bar (above tabbar) -->
+  <div id="audio-mini-bar" class="audio-mini-bar hidden" role="region" aria-label="迷你播放條">
+    <div class="audio-mini-progress-track" aria-hidden="true">
+      <div id="audio-mini-progress" class="audio-mini-progress-fill" style="width:0%"></div>
+    </div>
+    <div class="audio-mini-inner">
+      <button id="audio-mini-expand" class="audio-mini-main" type="button" aria-label="展開有聲書播放器">
+        <div class="audio-mini-cover-wrap">
+          <img id="audio-mini-cover" class="audio-mini-cover hidden" src="" alt="" />
+          <span id="audio-mini-cover-fb" class="audio-mini-cover-fb">🎧</span>
+        </div>
+        <div class="audio-mini-info">
+          <div id="audio-mini-title" class="audio-mini-title">尚未播放</div>
+          <div id="audio-mini-track" class="audio-mini-track">選擇章節開始收聽</div>
+        </div>
+      </button>
+      <div class="audio-mini-actions">
+        <button id="audio-mini-rw15" class="audio-mini-btn" type="button" title="快退 15 秒" aria-label="快退 15 秒">-15</button>
+        <button id="audio-mini-play" class="audio-mini-btn primary" type="button" title="播放或暫停" aria-label="播放或暫停">▶</button>
+        <button id="audio-mini-close" class="audio-mini-btn close" type="button" title="關閉播放器" aria-label="關閉播放器">✕</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Fullscreen Audiobook Player Overlay -->
+  <div id="audio-player" class="reader-overlay audio-player hidden" role="dialog" aria-label="有聲書播放器">
+    <div class="audio-player-top">
+      <button id="audio-player-close" class="hud-btn" type="button" aria-label="收合播放器">⌄ 收合</button>
+      <div id="audio-player-title" class="hud-title">有聲書</div>
+      <button id="audio-toc-btn" class="hud-btn" type="button" aria-label="章節目錄">📑 目錄</button>
+    </div>
+
+    <div class="audio-player-body">
+      <div class="audio-cover-stage">
+        <div class="audio-cover-box">
+          <img id="audio-player-cover" class="audio-player-cover hidden" src="" alt="有聲書封面" />
+          <div id="audio-player-cover-fb" class="audio-player-cover-fb">🎧</div>
+        </div>
+      </div>
+
+      <div class="audio-meta-block">
+        <div id="audio-track-title" class="audio-track-title">載入章節中...</div>
+        <div id="audio-track-index" class="audio-track-index">第 0 / 0 章</div>
+      </div>
+
+      <div class="audio-seek-block">
+        <input id="audio-seek" class="audio-seek-range" type="range" min="0" max="100" step="0.5" value="0" aria-label="播放進度" />
+        <div class="audio-time-row">
+          <span id="audio-time-cur">00:00</span>
+          <span id="audio-time-dur">00:00</span>
+        </div>
+      </div>
+
+      <div class="audio-controls-main">
+        <button id="audio-prev" class="audio-ctrl-btn" type="button" title="上一章" aria-label="上一章">⏮</button>
+        <button id="audio-rw15" class="audio-ctrl-btn skip" type="button" title="快退 15 秒" aria-label="快退 15 秒">-15s</button>
+        <button id="audio-play" class="audio-play-btn" type="button" title="播放或暫停" aria-label="播放或暫停">▶</button>
+        <button id="audio-ff15" class="audio-ctrl-btn skip" type="button" title="快進 15 秒" aria-label="快進 15 秒">+15s</button>
+        <button id="audio-next" class="audio-ctrl-btn" type="button" title="下一章" aria-label="下一章">⏭</button>
+      </div>
+
+      <div class="audio-controls-extra">
+        <button id="audio-rate-btn" class="audio-pill-ctrl" type="button">1.0x</button>
+        <button id="audio-sleep-btn" class="audio-pill-ctrl" type="button">⏱ 睡眠關</button>
+        <button id="audio-open-novel" class="audio-pill-ctrl accent hidden" type="button">📖 看文字版</button>
+      </div>
+    </div>
+
+    <!-- Track List Drawer -->
+    <div id="audio-toc-drawer" class="drawer drawer-right hidden">
+      <div id="audio-toc-backdrop" class="drawer-backdrop"></div>
+      <div class="drawer-panel audio-toc-panel">
+        <div class="drawer-header">
+          <strong id="audio-toc-heading">章節目錄</strong>
+          <button id="audio-toc-close" class="hud-btn small" type="button">✕</button>
+        </div>
+        <div id="audio-track-list" class="toc-list"></div>
+      </div>
+    </div>
+  </div>
+
   <!-- Illustration Lightbox -->
   <div id="lightbox" class="lightbox hidden">
     <button id="lightbox-close" class="lightbox-close" type="button">✕</button>
@@ -420,6 +549,6 @@
 
   <input id="backup-file-input" type="file" accept="application/json,.json" class="hidden" />
   <div id="toast" class="toast hidden"></div>
-  <script src="/app.js?v=25"></script>
+  <script src="/app.js?v=26"></script>
 </body>
 </html>

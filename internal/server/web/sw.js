@@ -1,5 +1,5 @@
-const SHELL_CACHE = 'cr-shell-v12';
-const APP_VERSION = '25';
+const SHELL_CACHE = 'cr-shell-v13';
+const APP_VERSION = '26';
 const MEDIA_CACHE = 'cr-media-v1';
 const OFFLINE_CACHE = 'cr-offline-v1';
 const SHELL_NET_TIMEOUT_MS = 1500;
@@ -103,10 +103,12 @@ async function trimMediaCacheIfNeeded(cache) {
 
 self.addEventListener('fetch', (event) => {
   const req = event.request;
+  if (req.headers.has('range')) return; // audio/video Range streaming: native handling, never SW cache
   if (req.method !== 'GET') return;
 
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
+  if (url.pathname.includes('/audio/stream/')) return;
 
   // 1. Versioned JS/CSS & Vendor bundles: Instant Cache-First (<3ms, 0 network RTT!)
   if (isImmutableStatic(url)) {

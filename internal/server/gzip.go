@@ -69,7 +69,7 @@ func (g *gzipResponseWriter) decide() {
 
 func (g *gzipResponseWriter) WriteHeader(code int) {
 	if !g.wroteHeader {
-		if code == http.StatusNoContent || code == http.StatusNotModified {
+		if code == http.StatusNoContent || code == http.StatusNotModified || code == http.StatusPartialContent {
 			g.wroteHeader = true
 			g.ResponseWriter.WriteHeader(code)
 			return
