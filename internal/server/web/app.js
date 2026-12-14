@@ -184,7 +184,7 @@
     return data;
   }
 
-  const APP_ASSET_VERSION = '26';
+  const APP_ASSET_VERSION = '27';
   const SW_RELOAD_GUARD_KEY = 'cr_sw_reload_guard_v1';
   const SW_UPDATE_CHECK_COOLDOWN_MS = 15000;
   let swRegistration = null;
@@ -3346,6 +3346,9 @@
     let chParam = 'auto';
     if (startOverride === 'first') chParam = 'first';
     else if (startOverride === 'last') chParam = 'last';
+    else if (startOverride && typeof startOverride === 'object' && Number.isFinite(Number(startOverride.chapterIdx))) {
+      chParam = String(Math.max(0, Math.floor(Number(startOverride.chapterIdx))));
+    }
     else {
       const saved = state.progress[book.id];
       if (saved && typeof saved.chapter === 'number' && saved.chapter >= 0) {
@@ -3380,6 +3383,7 @@
     if ($('novel-toc-drawer')) $('novel-toc-drawer').classList.add('hidden');
     if ($('novel-vol-drawer')) $('novel-vol-drawer').classList.add('hidden');
     updateNovelHudVisibility();
+    syncNovelAudioButton();
 
     // 0ms instant path: if book meta + target chapter are already warm in memory!
     const metaKey = `${book.id}:${book.modifiedTime || ''}`;
@@ -3395,6 +3399,11 @@
       let startScroll = getSavedChapterPosition(book.id, startCh);
       if (startOverride === 'first') { startCh = 0; startScroll = 0; }
       else if (startOverride === 'last') { startCh = state.novelChapters.length - 1; startScroll = 0; }
+      else if (startOverride && typeof startOverride === 'object') {
+        const r = resolveAudioNovelStart(startOverride, state.novelChapters);
+        if (r.chapterIdx >= 0) startCh = r.chapterIdx;
+        if (r.scrollPct != null) startScroll = r.scrollPct;
+      }
       const chURL = novelChapterRequestURL(startCh);
       if (chURL && novelMemCache.has(chURL)) {
         renderNovelTOC();
@@ -3430,11 +3439,21 @@
         $('novel-content').innerHTML = '<div class="manga-loading">找不到可讀章節</div>';
         return;
       }
-      const startCh = opened.chapter && typeof opened.chapter.index === 'number'
+      let startCh = opened.chapter && typeof opened.chapter.index === 'number'
         ? Math.max(0, Math.min(opened.chapter.index, state.novelChapters.length - 1))
         : 0;
+      if (startOverride && typeof startOverride === 'object') {
+        const r = resolveAudioNovelStart(startOverride, state.novelChapters);
+        if (r.chapterIdx >= 0 && r.chapterIdx !== startCh) {
+          startCh = r.chapterIdx;
+          if (opened.chapter) opened.chapter.html = null;
+        }
+      }
       let startScroll = getSavedChapterPosition(book.id, startCh);
       if (startOverride === 'first' || startOverride === 'last') startScroll = 0;
+      if (startOverride && typeof startOverride === 'object' && startOverride.scrollPct != null) {
+        startScroll = Math.max(0, Math.min(1, Number(startOverride.scrollPct) || 0));
+      }
 
       // Prime chapter memory cache directly from the 1-RTT payload -> ZERO extra chapter HTTP request!
       if (opened.chapter && typeof opened.chapter.html === 'string') {
@@ -4898,6 +4917,7 @@ const audioState = {
   sleepTickTimer: null,
   isSeeking: false,
   pendingSeekSec: null,
+  pendingStartPct: null,
   loadSeq: 0,
   lastLocalSaveAt: 0,
   remoteSaveTimer: null,
@@ -4939,7 +4959,15 @@ async function audioTriggerRescan() {
 function audioOpenMatchedNovel(novelBook) {
   if (!novelBook) return;
   closeAudioPlayerOverlay();
-  openDriveNovel(novelBook);
+  const el = getAudioEl();
+  const track = audioState.tracks[audioState.trackIdx] || null;
+  const dur = el && Number.isFinite(el.duration) && el.duration > 0 ? el.duration : 0;
+  const pct = dur > 0 ? Math.max(0, Math.min(1, el.currentTime / dur)) : 0;
+  openDriveNovel(novelBook, {
+    chapterIdx: audioState.trackIdx,
+    chapterTitle: track ? track.title : '',
+    scrollPct: pct,
+  });
 }
 
 // --- [對照原碼 5] 全螢幕捲動鎖定（若既有 app.js 有 updateScrollLock 請改呼叫它） ---
@@ -5319,16 +5347,17 @@ async function openAudiobook(book, opts = {}) {
     }
   }
 
-  loadAudioTrack(startIdx, { startSec, autoplay: opts.autoplay !== false });
+  loadAudioTrack(startIdx, { startSec, startPct: opts.startPct, autoplay: opts.autoplay !== false });
 }
 
-function loadAudioTrack(idx, { startSec = 0, autoplay = true } = {}) {
+function loadAudioTrack(idx, { startSec = 0, startPct = null, autoplay = true } = {}) {
   const el = getAudioEl();
   const track = audioState.tracks[idx];
   if (!el || !track) return;
 
   audioState.trackIdx = idx;
   audioState.pendingSeekSec = startSec > 0 ? startSec : null;
+  audioState.pendingStartPct = (startSec > 0 || startPct == null) ? null : Math.max(0, Math.min(1, Number(startPct) || 0));
   audioState.dirtyProgress = true;
 
   syncAudioTrackUI();
@@ -5690,12 +5719,94 @@ function saveAudioProgressNow({ beacon = false } = {}) {
 
 // ==================== 5) 事件綁定 initAudioModule ====================
 
+
+// --- 閱讀↔有聲書位置同步（Gemini 規劃，Muse 對照現有程式調整） ---
+function audioChapterNorm(v) {
+  let t = String(v || '').trim();
+  t = t.replace(/^(?:(?:(?:v|vol\.?|c|ch\.?|ep\.?)\s*\d+|\d+)[_\s.\-、:：]*){1,3}/i, '');
+  t = t.replace(/^(?:第\s*[\d一二三四五六七八九十百零〇]+\s*[章節回話卷幕部篇集])\s*[_\s.\-、:：]*/, '');
+  return audioNormText(t);
+}
+
+function findMatchingAudiobookForNovel() {
+  const norm = (v) => audioNormText(String(v || '')).replace(/(有聲書|有声书|audiobook)$/i, '');
+  const wanted = [state.novelBook && state.novelBook.title, state.novelRawTitle].map(norm).filter(Boolean);
+  if (!wanted.length) return null;
+  const candidates = (state.books || []).filter((b) => b && b.type === 'audiobook');
+  for (const b of candidates) { const t = norm(b.title); if (t && wanted.includes(t)) return b; }
+  for (const b of candidates) {
+    const t = norm(b.title);
+    if (t && wanted.some((w) => t.includes(w) || w.includes(t))) return b;
+  }
+  return null;
+}
+
+function syncNovelAudioButton() {
+  const btn = $('novel-audiobook');
+  if (!btn) return;
+  const matched = state.novelKind === 'drive' ? findMatchingAudiobookForNovel() : null;
+  state.novelAudiobook = matched;
+  btn.classList.toggle('hidden', !matched);
+}
+
+function matchChapterToTrack(chapterTitle, chapterIdx, tracks) {
+  const wanted = audioChapterNorm(chapterTitle);
+  if (wanted) {
+    for (let i = 0; i < tracks.length; i++) if (audioChapterNorm(tracks[i].title) === wanted) return i;
+    for (let i = 0; i < tracks.length; i++) {
+      const t = audioChapterNorm(tracks[i].title);
+      if (t && (t.includes(wanted) || wanted.includes(t))) return i;
+    }
+  }
+  return Math.max(0, Math.min(tracks.length - 1, chapterIdx || 0));
+}
+
+function resolveAudioNovelStart(override, chapters) {
+  let chapterIdx = -1;
+  const wanted = audioChapterNorm(override.chapterTitle);
+  if (wanted) {
+    for (let i = 0; i < chapters.length; i++) if (audioChapterNorm(chapters[i].title) === wanted) { chapterIdx = i; break; }
+    if (chapterIdx < 0) {
+      for (let i = 0; i < chapters.length; i++) {
+        const t = audioChapterNorm(chapters[i].title);
+        if (t && (t.includes(wanted) || wanted.includes(t))) { chapterIdx = i; break; }
+      }
+    }
+  }
+  if (chapterIdx < 0 && Number.isFinite(Number(override.chapterIdx))) {
+    chapterIdx = Math.max(0, Math.min(chapters.length - 1, Math.floor(Number(override.chapterIdx))));
+  }
+  return {
+    chapterIdx,
+    scrollPct: override.scrollPct != null ? Math.max(0, Math.min(1, Number(override.scrollPct) || 0)) : null,
+  };
+}
+
+async function openAudiobookFromNovel() {
+  const audioBook = state.novelAudiobook || findMatchingAudiobookForNovel();
+  if (!audioBook) { toast('找不到對應的有聲書'); syncNovelAudioButton(); return; }
+  const sc = $('novel-scroll');
+  const max = sc ? sc.scrollHeight - sc.clientHeight : 0;
+  const scrollPct = sc && max > 0 ? Math.max(0, Math.min(1, sc.scrollTop / max)) : 0;
+  const chapter = state.novelChapters[state.novelChapterIdx] || null;
+  try {
+    const meta = await api(`/api/books/${encodeURIComponent(audioBook.id)}/audio/meta`);
+    const tracks = (meta && meta.tracks) || [];
+    if (!tracks.length) { toast('有聲書沒有可播放的音軌'); return; }
+    const trackIndex = matchChapterToTrack(chapter ? chapter.title : '', state.novelChapterIdx, tracks);
+    await openAudiobook(audioBook, { trackIndex, startPct: scrollPct, autoplay: true });
+  } catch (err) {
+    toast('開啟有聲書失敗：' + ((err && err.message) || err));
+  }
+}
+
 function initAudioModule() {
   if (audioState.inited) return;
   audioState.inited = true;
 
   const el = getAudioEl();
   if (!el) return;
+  if ($('novel-audiobook')) $('novel-audiobook').addEventListener('click', openAudiobookFromNovel);
 
   saveAudioRate(loadSavedAudioRate());
   bindMediaSessionHandlers();
@@ -5815,6 +5926,9 @@ function initAudioModule() {
       const target = Math.max(0, Math.min(Math.max(0, el.duration - 0.5), audioState.pendingSeekSec));
       audioState.pendingSeekSec = null;
       el.currentTime = target;
+    } else if (audioState.pendingStartPct != null && Number.isFinite(el.duration) && el.duration > 0) {
+      el.currentTime = Math.max(0, Math.min(el.duration - 0.25, audioState.pendingStartPct * el.duration));
+      audioState.pendingStartPct = null;
     }
     syncAudioTimeUI(el.currentTime, el.duration);
     updateMediaSessionPosition();
