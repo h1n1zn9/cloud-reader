@@ -359,8 +359,8 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	if s.sources != nil {
 		srcList = s.sources.ListSources()
 		repos = s.sources.GetRepoURLs()
-		favorites = s.sources.ListFavorites()
-		categories = s.sources.GetCategories()
+		favorites = s.sources.ListUserFavorites(uid)
+		categories = s.sources.GetUserCategories(uid)
 		runnerActive = s.sources.RunnerActive()
 	} else {
 		srcList = []sources.SourceMeta{}
@@ -387,7 +387,8 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		"profile": map[string]any{
 			"userId":        uid,
 			"progressCount": len(progress),
-			"hasLegacy":     s.store.HasLegacyProgress(),
+			"favoriteCount": len(favorites),
+			"hasLegacy":     s.hasLegacyUserData(),
 		},
 		"scannedAt":        idx.ScannedAt,
 		"books":            slim,
@@ -412,7 +413,8 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	sum := sha256.Sum256(raw)
 	etag := `"` + hex.EncodeToString(sum[:8]) + `"`
 	w.Header().Set("ETag", etag)
-	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Vary", "Cookie")
+	w.Header().Set("Cache-Control", "private, no-cache")
 	if checkETagMatch(r.Header.Get("If-None-Match"), etag) {
 		w.WriteHeader(http.StatusNotModified)
 		return
@@ -555,13 +557,25 @@ func (s *Server) ensureUserID(w http.ResponseWriter, r *http.Request) string {
 	return uid
 }
 
+func (s *Server) hasLegacyUserData() bool {
+	if s.store.HasLegacyProgress() {
+		return true
+	}
+	return s.sources != nil && s.sources.HasLegacyFavorites()
+}
+
 func (s *Server) handleProfile(w http.ResponseWriter, r *http.Request) {
 	uid := s.ensureUserID(w, r)
 	prog := s.store.GetUserProgress(uid)
+	favCount := 0
+	if s.sources != nil {
+		favCount = len(s.sources.ListUserFavorites(uid))
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"userId":        uid,
 		"progressCount": len(prog),
-		"hasLegacy":     s.store.HasLegacyProgress(),
+		"favoriteCount": favCount,
+		"hasLegacy":     s.hasLegacyUserData(),
 	})
 }
 
@@ -587,11 +601,20 @@ func (s *Server) handleProfileSwitch(w http.ResponseWriter, r *http.Request) {
 	}
 	s.setUserIDCookie(w, uid)
 	prog := s.store.GetUserProgress(uid)
+	favs := []sources.Favorite{}
+	cats := append([]string(nil), sources.DefaultCategories...)
+	if s.sources != nil {
+		favs = s.sources.ListUserFavorites(uid)
+		cats = s.sources.GetUserCategories(uid)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":            true,
 		"userId":        uid,
 		"progressCount": len(prog),
+		"favoriteCount": len(favs),
 		"progress":      prog,
+		"favorites":     favs,
+		"categories":    cats,
 	})
 }
 
@@ -606,10 +629,26 @@ func (s *Server) handleProfileImportLegacy(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
+	nFav, nCat := 0, 0
+	favs := []sources.Favorite{}
+	cats := append([]string(nil), sources.DefaultCategories...)
+	if s.sources != nil {
+		nFav, nCat, err = s.sources.ImportLegacyShelf(uid)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		favs = s.sources.ListUserFavorites(uid)
+		cats = s.sources.GetUserCategories(uid)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":       true,
-		"imported": n,
-		"progress": s.store.GetUserProgress(uid),
+		"ok":                 true,
+		"imported":           n,
+		"importedFavorites":  nFav,
+		"importedCategories": nCat,
+		"progress":           s.store.GetUserProgress(uid),
+		"favorites":          favs,
+		"categories":         cats,
 	})
 }
 
@@ -1513,6 +1552,9 @@ func (s *Server) serveEPUBAsset(w http.ResponseWriter, r *http.Request, book lib
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
+	if w.Header().Get("Cache-Control") == "" {
+		w.Header().Set("Cache-Control", "no-store")
+	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)

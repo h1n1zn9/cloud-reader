@@ -13,7 +13,7 @@
     window.__crBootT0 = performance.now();
     window.__crBootPromise = fetch('/api/bootstrap', { credentials: 'same-origin' }).catch(function () { return null; });
   </script>
-  <link rel="stylesheet" href="/app.css?v=31" />
+  <link rel="stylesheet" href="/app.css?v=32" />
 </head>
 <body>
   <!-- Persistent Opaque Top Status Bar Shield (prevents iOS 26 top blur bleed) -->
@@ -96,6 +96,7 @@
           <h3 id="shelf-empty-title">書櫃還是空的</h3>
           <p id="shelf-empty-desc" class="muted">前往下方「來源」開啟 Google Drive 或線上腳本，把喜歡的作品點 ❤️ 加入個人化收藏吧！</p>
           <button id="btn-go-sources" class="btn-primary" type="button">前往探索來源</button>
+          <button id="btn-empty-import-legacy" class="btn-secondary hidden" style="margin-top:8px" type="button">📥 匯入舊版共用書架</button>
         </div>
       </main>
     </section>
@@ -452,6 +453,6 @@
 
   <input id="backup-file-input" type="file" accept="application/json,.json" class="hidden" />
   <div id="toast" class="toast hidden"></div>
-  <script src="/app.js?v=31"></script>
+  <script src="/app.js?v=32"></script>
 </body>
 </html>
