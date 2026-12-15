@@ -184,7 +184,7 @@
     return data;
   }
 
-  const APP_ASSET_VERSION = '30';
+  const APP_ASSET_VERSION = '31';
   const SW_RELOAD_GUARD_KEY = 'cr_sw_reload_guard_v1';
   const SW_UPDATE_CHECK_COOLDOWN_MS = 15000;
   let swRegistration = null;
@@ -6044,6 +6044,7 @@ function initAudioModule() {
       syncAudioTimeUI(el.currentTime, el.duration);
     }
     if (!el.paused && !el.ended) {
+      syncNovelAudioSentenceHighlight({ forceScroll: false });
       scheduleAudioProgressSave();
     }
   });

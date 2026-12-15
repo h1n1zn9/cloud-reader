@@ -13,7 +13,7 @@
     window.__crBootT0 = performance.now();
     window.__crBootPromise = fetch('/api/bootstrap', { credentials: 'same-origin' }).catch(function () { return null; });
   </script>
-  <link rel="stylesheet" href="/app.css?v=30" />
+  <link rel="stylesheet" href="/app.css?v=31" />
 </head>
 <body>
   <!-- Persistent Opaque Top Status Bar Shield (prevents iOS 26 top blur bleed) -->
@@ -422,8 +422,9 @@
         <div class="audio-mini-info">
           <div id="audio-mini-title" class="audio-mini-title">尚未播放</div>
           <div id="audio-mini-track" class="audio-mini-track">選擇章節開始收聽</div>
+          <div id="audio-mini-time" class="audio-mini-time">00:00 / 00:00</div>
         </div>
-      </button>
+      </div>
       <div class="audio-mini-actions">
         <button id="audio-mini-rw15" class="audio-mini-btn" type="button" title="快退 15 秒" aria-label="快退 15 秒">-15</button>
         <button id="audio-mini-play" class="audio-mini-btn primary" type="button" title="播放或暫停" aria-label="播放或暫停">▶</button>
@@ -451,6 +452,6 @@
 
   <input id="backup-file-input" type="file" accept="application/json,.json" class="hidden" />
   <div id="toast" class="toast hidden"></div>
-  <script src="/app.js?v=30"></script>
+  <script src="/app.js?v=31"></script>
 </body>
 </html>
