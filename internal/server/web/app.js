@@ -184,7 +184,7 @@
     return data;
   }
 
-  const APP_ASSET_VERSION = '28';
+  const APP_ASSET_VERSION = '29';
   const SW_RELOAD_GUARD_KEY = 'cr_sw_reload_guard_v1';
   const SW_UPDATE_CHECK_COOLDOWN_MS = 15000;
   let swRegistration = null;
@@ -5785,9 +5785,16 @@ function resolveAudioNovelStart(override, chapters) {
   };
 }
 
+function showAudioLoadingMini() {
+  const mini = $('audio-mini-bar');
+  if (mini) mini.classList.remove('hidden');
+  document.body.classList.add('has-audio-mini');
+  if ($('audio-mini-track')) $('audio-mini-track').textContent = '載入有聲書中...';
+}
 async function openAudiobookFromNovel() {
+  showAudioLoadingMini();
   const audioBook = state.novelAudiobook || findMatchingAudiobookForNovel();
-  if (!audioBook) { toast('找不到對應的有聲書'); syncNovelAudioButton(); return; }
+  if (!audioBook) { toast('找不到對應的有聲書'); syncMiniBarVisibility(); syncNovelAudioButton(); return; }
   const sc = $('novel-scroll');
   const max = sc ? sc.scrollHeight - sc.clientHeight : 0;
   const scrollPct = sc && max > 0 ? Math.max(0, Math.min(1, sc.scrollTop / max)) : 0;
@@ -5795,11 +5802,11 @@ async function openAudiobookFromNovel() {
   try {
     const meta = await api(`/api/books/${encodeURIComponent(audioBook.id)}/audio/meta`);
     const tracks = (meta && meta.tracks) || [];
-    if (!tracks.length) { toast('有聲書沒有可播放的音軌'); return; }
+    if (!tracks.length) { toast('有聲書沒有可播放的音軌'); syncMiniBarVisibility(); return; }
     const trackIndex = matchChapterToTrack(chapter ? chapter.title : '', state.novelChapterIdx, tracks);
     await openAudiobook(audioBook, { trackIndex, startPct: scrollPct, autoplay: true });
   } catch (err) {
-    toast('開啟有聲書失敗：' + ((err && err.message) || err));
+    toast('開啟有聲書失敗：' + ((err && err.message) || err)); syncMiniBarVisibility();
   }
 }
 
@@ -5884,6 +5891,7 @@ function syncNovelAudioSentenceHighlight({ forceScroll = false } = {}) {
   }
 }
 async function handleNovelSentenceClick(sentEl) {
+  showAudioLoadingMini();
   const total = novelSentenceState.totalChars;
   const pct = total > 0 ? Math.max(0, Math.min(0.995, Number(sentEl.dataset.charStart) / total)) : 0;
   novelSentenceState.manualScrollUntil = 0;
@@ -5895,11 +5903,11 @@ async function handleNovelSentenceClick(sentEl) {
     if (!audioState.book || audioState.book.id !== audioBook.id || !tracks.length) {
       const meta = await api(`/api/books/${encodeURIComponent(audioBook.id)}/audio/meta`);
       tracks = (meta && meta.tracks) || [];
-      if (!tracks.length) { toast('有聲書沒有可播放的音軌'); return; }
+      if (!tracks.length) { toast('有聲書沒有可播放的音軌'); syncMiniBarVisibility(); return; }
     }
     const trackIndex = matchChapterToTrack(chapter ? chapter.title : '', state.novelChapterIdx, tracks);
     await openAudiobook(audioBook, { trackIndex, startPct: pct, autoplay: true });
-  } catch (err) { toast('開啟有聲書失敗：' + ((err && err.message) || err)); }
+  } catch (err) { toast('開啟有聲書失敗：' + ((err && err.message) || err)); syncMiniBarVisibility(); }
 }
 function stopAndCloseAudio() {
   const el = getAudioEl();
