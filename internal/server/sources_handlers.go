@@ -28,11 +28,13 @@ func (s *Server) handleSourcesList(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"sources": []any{}, "repos": []string{}, "favorites": []any{}})
 		return
 	}
+	uid := s.ensureUserID(w, r)
 	writeJSON(w, http.StatusOK, map[string]any{
+		"userId":       uid,
 		"sources":      s.sources.ListSources(),
 		"repos":        s.sources.GetRepoURLs(),
-		"favorites":    s.sources.ListFavorites(),
-		"categories":   s.sources.GetCategories(),
+		"favorites":    s.sources.ListUserFavorites(uid),
+		"categories":   s.sources.GetUserCategories(uid),
 		"runnerActive": s.sources.RunnerActive(),
 	})
 }
@@ -79,11 +81,13 @@ func (s *Server) handleSourcesRepos(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleFavorites(w http.ResponseWriter, r *http.Request) {
+	uid := s.ensureUserID(w, r)
 	switch r.Method {
 	case http.MethodGet:
 		writeJSON(w, http.StatusOK, map[string]any{
-			"favorites":  s.sources.ListFavorites(),
-			"categories": s.sources.GetCategories(),
+			"userId":     uid,
+			"favorites":  s.sources.ListUserFavorites(uid),
+			"categories": s.sources.GetUserCategories(uid),
 		})
 	case http.MethodPost, http.MethodPatch:
 		var fav sources.Favorite
@@ -91,31 +95,32 @@ func (s *Server) handleFavorites(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json"})
 			return
 		}
-		if err := s.sources.SaveFavorite(fav); err != nil {
+		if err := s.sources.SaveUserFavorite(uid, fav); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "favorites": s.sources.ListFavorites()})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "userId": uid, "favorites": s.sources.ListUserFavorites(uid)})
 	case http.MethodDelete:
 		key := r.URL.Query().Get("key")
 		if key == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing key"})
 			return
 		}
-		if err := s.sources.DeleteFavorite(key); err != nil {
+		if err := s.sources.DeleteUserFavorite(uid, key); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "favorites": s.sources.ListFavorites()})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "userId": uid, "favorites": s.sources.ListUserFavorites(uid)})
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
 }
 
 func (s *Server) handleCategories(w http.ResponseWriter, r *http.Request) {
+	uid := s.ensureUserID(w, r)
 	switch r.Method {
 	case http.MethodGet:
-		writeJSON(w, http.StatusOK, map[string]any{"categories": s.sources.GetCategories()})
+		writeJSON(w, http.StatusOK, map[string]any{"userId": uid, "categories": s.sources.GetUserCategories(uid)})
 	case http.MethodPost:
 		var req struct {
 			Categories []string `json:"categories"`
@@ -124,11 +129,11 @@ func (s *Server) handleCategories(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json"})
 			return
 		}
-		if err := s.sources.SaveCategories(req.Categories); err != nil {
+		if err := s.sources.SaveUserCategories(uid, req.Categories); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "categories": s.sources.GetCategories()})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "userId": uid, "categories": s.sources.GetUserCategories(uid)})
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
@@ -383,6 +388,7 @@ func (s *Server) handleFavoriteSeen(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	uid := s.ensureUserID(w, r)
 	var req struct {
 		Key           string `json:"key"`
 		TotalChapters int    `json:"totalChapters"`
@@ -396,11 +402,11 @@ func (s *Server) handleFavoriteSeen(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing key"})
 		return
 	}
-	if err := s.sources.MarkFavoriteSeen(req.Key, req.TotalChapters, req.LatestChapter); err != nil {
+	if err := s.sources.MarkUserFavoriteSeen(uid, req.Key, req.TotalChapters, req.LatestChapter); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "favorites": s.sources.ListFavorites()})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "userId": uid, "favorites": s.sources.ListUserFavorites(uid)})
 }
 
 func (s *Server) handleUpdatesStatus(w http.ResponseWriter, r *http.Request) {
@@ -420,11 +426,12 @@ func (s *Server) handleUpdatesCheck(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "update checker not initialized"})
 		return
 	}
+	uid := s.ensureUserID(w, r)
 	var req struct {
 		Category string `json:"category"`
 	}
 	_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req)
-	started := s.updater.Trigger(req.Category)
+	started := s.updater.TriggerForUser(uid, req.Category)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":      true,
 		"started": started,
@@ -514,10 +521,11 @@ func (s *Server) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
+	uid := s.ensureUserID(w, r)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":            true,
 		"restoredFiles": count,
-		"favorites":     s.sources.ListFavorites(),
-		"categories":    s.sources.GetCategories(),
+		"favorites":     s.sources.ListUserFavorites(uid),
+		"categories":    s.sources.GetUserCategories(uid),
 	})
 }

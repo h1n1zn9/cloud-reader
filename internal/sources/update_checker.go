@@ -103,9 +103,37 @@ func (uc *UpdateChecker) schedulerLoop() {
 	}
 }
 
-// Trigger starts a gentle sequential update check (2s polite delay per book to avoid 429).
+type updateTarget struct {
+	fav  Favorite
+	uids []string // empty string "" means legacy global favorites
+}
+
+func matchesUpdateCategory(f Favorite, category string) bool {
+	if f.Kind != "" && f.Kind != "online" {
+		return false
+	}
+	if f.SourceID == 0 || f.Link == "" {
+		return false
+	}
+	if category == "__all__" {
+		return true
+	}
+	for _, c := range f.Categories {
+		if c == category {
+			return true
+		}
+	}
+	return false
+}
+
+// Trigger starts a gentle sequential update check across all user shelves (deduplicated by book key).
 // category == "" or "__all__" checks all online favorites; default "追更中" checks only tracking favorites.
 func (uc *UpdateChecker) Trigger(category string) bool {
+	return uc.TriggerForUser("", category)
+}
+
+// TriggerForUser starts a gentle sequential update check for a specific user (or all users if uid == "").
+func (uc *UpdateChecker) TriggerForUser(uid, category string) bool {
 	uc.mu.Lock()
 	if uc.status.Running {
 		uc.mu.Unlock()
@@ -114,28 +142,38 @@ func (uc *UpdateChecker) Trigger(category string) bool {
 	if category == "" {
 		category = "追更中"
 	}
-	allFavs := uc.srcMgr.ListFavorites()
-	var targets []Favorite
-	for _, f := range allFavs {
-		if f.Kind != "" && f.Kind != "online" {
-			continue
+
+	var targets []updateTarget
+	byKey := make(map[string]int)
+	addFav := func(ownerUID string, f Favorite) {
+		if !matchesUpdateCategory(f, category) {
+			return
 		}
-		if f.SourceID == 0 || f.Link == "" {
-			continue
+		if idx, exists := byKey[f.Key]; exists {
+			targets[idx].uids = append(targets[idx].uids, ownerUID)
+			return
 		}
-		if category != "__all__" {
-			matched := false
-			for _, c := range f.Categories {
-				if c == category {
-					matched = true
-					break
+		byKey[f.Key] = len(targets)
+		targets = append(targets, updateTarget{fav: f, uids: []string{ownerUID}})
+	}
+
+	if uid != "" {
+		for _, f := range uc.srcMgr.ListUserFavorites(uid) {
+			addFav(uid, f)
+		}
+	} else {
+		uids := uc.srcMgr.ListAllUserIDs()
+		if len(uids) > 0 {
+			for _, u := range uids {
+				for _, f := range uc.srcMgr.ListUserFavorites(u) {
+					addFav(u, f)
 				}
 			}
-			if !matched {
-				continue
+		} else {
+			for _, f := range uc.srcMgr.ListFavorites() {
+				addFav("", f)
 			}
 		}
-		targets = append(targets, f)
 	}
 
 	uc.status.Running = true
@@ -151,7 +189,7 @@ func (uc *UpdateChecker) Trigger(category string) bool {
 	return true
 }
 
-func (uc *UpdateChecker) runCheck(targets []Favorite) {
+func (uc *UpdateChecker) runCheck(targets []updateTarget) {
 	defer func() {
 		uc.mu.Lock()
 		uc.status.Running = false
@@ -169,7 +207,8 @@ func (uc *UpdateChecker) runCheck(targets []Favorite) {
 	uc.srcMgr.ClearCache()
 
 	newCount := 0
-	for i, fav := range targets {
+	for i, tgt := range targets {
+		fav := tgt.fav
 		select {
 		case <-uc.stopCh:
 			return
@@ -203,8 +242,14 @@ func (uc *UpdateChecker) runCheck(targets []Favorite) {
 			}
 			if json.Unmarshal(raw, &det) == nil && len(det.Chapters) > 0 {
 				latestName := det.Chapters[0].Name
-				unread, _ := uc.srcMgr.UpdateFavoriteCheckResult(fav.Key, len(det.Chapters), latestName)
-				if unread > 0 {
+				bookHasUnread := false
+				for _, ownerUID := range tgt.uids {
+					unread, _ := uc.srcMgr.UpdateUserFavoriteCheckResult(ownerUID, fav.Key, len(det.Chapters), latestName)
+					if unread > 0 {
+						bookHasUnread = true
+					}
+				}
+				if bookHasUnread {
 					newCount++
 				}
 			}

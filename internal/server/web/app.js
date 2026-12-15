@@ -614,12 +614,23 @@
   }
 
   // --- Instant 0ms Boot Snapshot & Single-RTT Bootstrap ---
+  function readCookieValue(name) {
+    try {
+      const m = document.cookie.match(new RegExp('(?:^|;\\s*)' + name + '=([^;]*)'));
+      return m ? decodeURIComponent(m[1]) : '';
+    } catch (_) {
+      return '';
+    }
+  }
+
   function hydrateBootSnapshot() {
     try {
       const raw = localStorage.getItem(BOOT_SNAPSHOT_KEY);
       if (!raw) return false;
       const snap = JSON.parse(raw);
       if (!snap || typeof snap !== 'object') return false;
+      const cookieUid = readCookieValue('cr_uid');
+      if (cookieUid && snap.userId && cookieUid !== snap.userId) return false;
       if (snap.appTitle) {
         if ($('login-title')) $('login-title').textContent = snap.appTitle;
         document.title = snap.appTitle;
@@ -656,7 +667,7 @@
   function saveBootSnapshot(data) {
     try {
       const snap = {
-        appTitle: data.appTitle || document.title,
+        appTitle: (data && data.appTitle) || document.title,
         userId: state.userId,
         profile: state.profile,
         books: state.books,
@@ -664,13 +675,17 @@
         repos: state.repos,
         favorites: state.favorites,
         categories: state.categories,
-        driveConfigured: Boolean(data.driveConfigured),
-        driveUploadReady: Boolean(data.driveUploadReady),
-        localConfigured: Boolean(data.localConfigured),
+        driveConfigured: Boolean(data ? data.driveConfigured : (state.stats && state.stats.driveConfigured)),
+        driveUploadReady: Boolean(data ? data.driveUploadReady : (state.stats && state.stats.driveUploadReady)),
+        localConfigured: Boolean(data ? data.localConfigured : (state.stats && state.stats.localConfigured)),
         ts: Date.now(),
       };
       localStorage.setItem(BOOT_SNAPSHOT_KEY, JSON.stringify(snap));
     } catch (_) {}
+  }
+
+  function syncBootSnapshotFromState() {
+    saveBootSnapshot(null);
   }
 
   function applyBootstrapData(data) {
@@ -869,6 +884,30 @@
     } catch (_) {}
   }
 
+  async function importLegacyProfileData() {
+    try {
+      const res = await api('/api/profile/import-legacy', { method: 'POST' });
+      state.progress = mergeLocalAndServerProgress(res.progress || {}, state.progress);
+      if (Array.isArray(res.favorites)) {
+        state.favorites = res.favorites;
+        rebuildFavIndex();
+      }
+      if (Array.isArray(res.categories) && res.categories.length > 0) {
+        state.categories = res.categories;
+      }
+      saveLocalProgressMirror(true);
+      syncBootSnapshotFromState();
+      await refreshProfile();
+      renderActiveTab();
+      const parts = [];
+      if (res.importedFavorites) parts.push(`${res.importedFavorites} 部書架收藏`);
+      if (res.imported) parts.push(`${res.imported} 本閱讀紀錄`);
+      toast(parts.length ? `已匯入 ${parts.join('、')} 📥` : '舊版資料皆已存在於此身分 ✅');
+    } catch (e) {
+      toast('匯入失敗：' + e.message);
+    }
+  }
+
   async function refreshUpdateStatus() {
     try {
       state.updateStatus = await api('/api/updates/status');
@@ -978,6 +1017,7 @@
       if (Array.isArray(data.categories) && data.categories.length > 0) {
         state.categories = data.categories;
       }
+      syncBootSnapshotFromState();
     } catch (_) {}
   }
 
@@ -1089,6 +1129,10 @@
         state.favorites.length === 0
           ? '前往下方「來源」開啟 Google Drive 或線上腳本，把喜歡的作品點 ❤️ 收進個人化書櫃！'
           : '試試切換其他分類或清除搜尋條件。';
+      const legEmptyBtn = $('btn-empty-import-legacy');
+      if (legEmptyBtn) {
+        legEmptyBtn.classList.toggle('hidden', !(state.favorites.length === 0 && state.profile && state.profile.hasLegacy));
+      }
       return;
     }
 
@@ -1345,6 +1389,7 @@
           });
           state.favorites = res.favorites || [];
           rebuildFavIndex();
+          syncBootSnapshotFromState();
           $('modal-overlay').classList.add('hidden');
           renderShelf();
           if (!$('online-detail').classList.contains('hidden')) updateDetailFavButton();
@@ -1359,6 +1404,7 @@
           const res = await api(`/api/favorites?key=${encodeURIComponent(working.key)}`, { method: 'DELETE' });
           state.favorites = res.favorites || [];
           rebuildFavIndex();
+          syncBootSnapshotFromState();
           $('modal-overlay').classList.add('hidden');
           renderActiveTab();
           if (!$('online-detail').classList.contains('hidden')) updateDetailFavButton();
@@ -1419,6 +1465,7 @@
             body: JSON.stringify({ categories: cats }),
           });
           state.categories = res.categories || cats;
+          syncBootSnapshotFromState();
           $('modal-overlay').classList.add('hidden');
           renderShelf();
           toast('書單分類已更新 🏷');
@@ -2037,6 +2084,7 @@
       });
       state.favorites = res.favorites || [];
       rebuildFavIndex();
+      syncBootSnapshotFromState();
       if (state.driveDetailSeries && !$('online-detail').classList.contains('hidden')) {
         renderDriveSeriesDetail();
       } else {
@@ -2499,11 +2547,11 @@
 
       <div class="settings-card">
         <div class="settings-card-head">
-          <div style="font-weight:700">👤 個人閱讀紀錄（Cookie 獨立不共用）</div>
-          <span class="status-tag ok">${Object.keys(state.progress || {}).length} 本紀錄</span>
+          <div style="font-weight:700">👤 個人化書架與閱讀紀錄（Cookie 獨立不共用）</div>
+          <span class="status-tag ok">${state.favorites.length} 部收藏 · ${Object.keys(state.progress || {}).length} 本紀錄</span>
         </div>
         <div class="muted" style="font-size:0.8rem">
-          每個瀏覽器與裝置都有專屬 Cookie 識別碼（<code>cr_uid</code>），互不覆蓋閱讀進度與章節位置；想在自己的 iPhone 與電腦同步時，輸入同一組同步碼即可。
+          每個瀏覽器與裝置都有專屬 Cookie 識別碼（<code>cr_uid</code>），各自的收藏書架、書單分類與閱讀進度完全獨立互不覆蓋；想在自己的 iPhone 與電腦同步時，輸入同一組同步碼即可。
         </div>
         <div class="profile-code-box">
           <span id="profile-uid-text">${escapeHtml(state.userId || '載入中...')}</span>
@@ -2514,7 +2562,7 @@
           <button id="btn-new-uid" class="btn-secondary btn-compact" type="button">✨ 產生全新身分</button>
         </div>
         ${state.profile && state.profile.hasLegacy ? `
-          <button id="btn-import-legacy" class="btn-primary btn-compact" style="width:100%;margin-top:8px" type="button">📥 匯入舊版共用閱讀紀錄到此身分</button>` : ''}
+          <button id="btn-import-legacy" class="btn-primary btn-compact" style="width:100%;margin-top:8px" type="button">📥 匯入舊版共用書架與閱讀紀錄到此身分</button>` : ''}
       </div>
 
       <div class="settings-card">
@@ -2649,17 +2697,25 @@
           });
           state.userId = res.userId;
           state.progress = mergeLocalAndServerProgress(res.progress || {}, loadLocalProgressMirror(state.userId));
-          saveLocalProgressMirror();
+          if (Array.isArray(res.favorites)) {
+            state.favorites = res.favorites;
+            rebuildFavIndex();
+          }
+          if (Array.isArray(res.categories) && res.categories.length > 0) {
+            state.categories = res.categories;
+          }
+          saveLocalProgressMirror(true);
+          syncBootSnapshotFromState();
           await refreshProfile();
           renderActiveTab();
-          toast(`已切換至個人同步碼：${res.userId} ✅`);
+          toast(`已切換至個人同步碼：${res.userId}（${state.favorites.length} 部收藏）✅`);
         } catch (e) { toast('切換失敗：' + e.message); }
       };
     }
     const newUidBtn = $('btn-new-uid');
     if (newUidBtn) {
       newUidBtn.onclick = async () => {
-        if (!confirm('確定要產生一組全新的個人閱讀識別碼嗎？（舊同步碼仍可隨時輸入切回）')) return;
+        if (!confirm('確定要產生一組全新的個人閱讀與書架識別碼嗎？（舊同步碼仍可隨時輸入切回）')) return;
         try {
           const res = await api('/api/profile/switch', {
             method: 'POST',
@@ -2668,7 +2724,13 @@
           });
           state.userId = res.userId;
           state.progress = res.progress || {};
-          saveLocalProgressMirror();
+          state.favorites = Array.isArray(res.favorites) ? res.favorites : [];
+          rebuildFavIndex();
+          state.categories = (Array.isArray(res.categories) && res.categories.length > 0)
+            ? res.categories
+            : ['追更中', '待看清單', '已看完'];
+          saveLocalProgressMirror(true);
+          syncBootSnapshotFromState();
           await refreshProfile();
           renderActiveTab();
           toast(`已建立全新獨立身分：${res.userId} ✨`);
@@ -2677,16 +2739,7 @@
     }
     const impLegBtn = $('btn-import-legacy');
     if (impLegBtn) {
-      impLegBtn.onclick = async () => {
-        try {
-          const res = await api('/api/profile/import-legacy', { method: 'POST' });
-          state.progress = mergeLocalAndServerProgress(res.progress || {}, state.progress);
-          saveLocalProgressMirror();
-          await refreshProfile();
-          renderActiveTab();
-          toast(`已匯入 ${res.imported} 本舊版閱讀紀錄 📥`);
-        } catch (e) { toast('匯入失敗：' + e.message); }
-      };
+      impLegBtn.onclick = importLegacyProfileData;
     }
     $('btn-toggle-autocheck').onclick = async () => {
       const cur = Boolean(state.updateStatus && state.updateStatus.autoEnabled);
@@ -2784,7 +2837,7 @@
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ key: favKey, totalChapters: chList.length, latestChapter: chList[0].name || '' }),
-        }).then((r) => { if (r && r.favorites) { state.favorites = r.favorites; rebuildFavIndex(); } }).catch(() => {});
+        }).then((r) => { if (r && r.favorites) { state.favorites = r.favorites; rebuildFavIndex(); syncBootSnapshotFromState(); } }).catch(() => {});
       }
       renderOnlineDetail();
     } catch (e) {
@@ -2938,6 +2991,7 @@
       });
       state.favorites = res.favorites || [];
       rebuildFavIndex();
+      syncBootSnapshotFromState();
       updateDetailFavButton();
       renderOnlineDetail();
       toast('已加入「我的收藏」❤️');
@@ -4439,6 +4493,7 @@
     on('btn-check-updates', 'onclick', () => triggerUpdateCheck());
     on('btn-manage-cats', 'onclick', openCategoryManager);
     on('btn-go-sources', 'onclick', () => switchTab('sources'));
+    on('btn-empty-import-legacy', 'onclick', importLegacyProfileData);
 
     // Backup restore file input
     on('backup-file-input', 'onchange', async (e) => {
@@ -5015,9 +5070,14 @@ function getAudioBookCoverUrl(bookId) {
   return `/api/books/${encodeURIComponent(bookId)}/cover`;
 }
 
+function audioLocalProgressKey(bookId) {
+  const uid = (state && state.userId) ? state.userId + '_' : '';
+  return AUDIO_LOCAL_PROG_PREFIX + uid + bookId;
+}
+
 function readLocalAudioProgress(bookId) {
   try {
-    const raw = localStorage.getItem(AUDIO_LOCAL_PROG_PREFIX + bookId);
+    const raw = localStorage.getItem(audioLocalProgressKey(bookId));
     return raw ? JSON.parse(raw) : null;
   } catch (_) {
     return null;
@@ -5026,7 +5086,7 @@ function readLocalAudioProgress(bookId) {
 
 function writeLocalAudioProgress(bookId, prog) {
   try {
-    localStorage.setItem(AUDIO_LOCAL_PROG_PREFIX + bookId, JSON.stringify(prog));
+    localStorage.setItem(audioLocalProgressKey(bookId), JSON.stringify(prog));
   } catch (_) {}
 }
 

@@ -36,7 +36,8 @@ var backupAllowSet = map[string]bool{
 	"archive_history.json": true,
 }
 
-var validUserStateRelRe = regexp.MustCompile(`^users/[a-zA-Z0-9_-]{6,36}/state\.json$`)
+var validUserDataFiles = []string{"state.json", "favorites.json", "categories.json"}
+var validUserFileRelRe = regexp.MustCompile(`^users/[a-zA-Z0-9_-]{6,36}/(state|favorites|categories)\.json$`)
 var validUserDirNameRe = regexp.MustCompile(`^[a-zA-Z0-9_-]{6,36}$`)
 
 type Snapshot struct {
@@ -145,19 +146,21 @@ func (m *Manager) ExportSnapshot() ([]byte, int, error) {
 		}
 		snap.Files[name] = json.RawMessage(b)
 	}
-	// Also include all per-user Cookie reading progress files (data/users/<uid>/state.json)
+	// Also include all per-user Cookie data files (data/users/<uid>/{state,favorites,categories}.json)
 	usersDir := filepath.Join(m.cfg.DataDir, "users")
 	if entries, err := os.ReadDir(usersDir); err == nil {
 		for _, e := range entries {
 			if !e.IsDir() || !validUserDirNameRe.MatchString(e.Name()) {
 				continue
 			}
-			p := filepath.Join(usersDir, e.Name(), "state.json")
-			b, err := os.ReadFile(p)
-			if err != nil || len(bytes.TrimSpace(b)) == 0 || !json.Valid(b) {
-				continue
+			for _, fname := range validUserDataFiles {
+				p := filepath.Join(usersDir, e.Name(), fname)
+				b, err := os.ReadFile(p)
+				if err != nil || len(bytes.TrimSpace(b)) == 0 || !json.Valid(b) {
+					continue
+				}
+				snap.Files["users/"+e.Name()+"/"+fname] = json.RawMessage(b)
 			}
-			snap.Files["users/"+e.Name()+"/state.json"] = json.RawMessage(b)
 		}
 	}
 	out, err := json.MarshalIndent(snap, "", "  ")
@@ -186,7 +189,7 @@ func (m *Manager) RestoreSnapshot(data []byte) (int, error) {
 	restored := 0
 	for name, raw := range snap.Files {
 		norm := filepath.ToSlash(name)
-		isAllowed := backupAllowSet[norm] || validUserStateRelRe.MatchString(norm)
+		isAllowed := backupAllowSet[norm] || validUserFileRelRe.MatchString(norm)
 		if !isAllowed {
 			continue
 		}
