@@ -1,5 +1,5 @@
-const SHELL_CACHE = 'cr-shell-v19';
-const APP_VERSION = '32';
+const SHELL_CACHE = 'cr-shell-v22';
+const APP_VERSION = '35';
 const MEDIA_CACHE = 'cr-media-v1';
 const OFFLINE_CACHE = 'cr-offline-v1';
 const SHELL_NET_TIMEOUT_MS = 1500;
