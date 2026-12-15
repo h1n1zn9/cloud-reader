@@ -184,7 +184,7 @@
     return data;
   }
 
-  const APP_ASSET_VERSION = '29';
+  const APP_ASSET_VERSION = '30';
   const SW_RELOAD_GUARD_KEY = 'cr_sw_reload_guard_v1';
   const SW_UPDATE_CHECK_COOLDOWN_MS = 15000;
   let swRegistration = null;
@@ -4701,8 +4701,13 @@
     on('novel-scroll', 'onclick', (e) => {
       if (e.target.closest('button') || e.target.closest('a') || e.target.closest('img')) return;
       const sel = window.getSelection ? window.getSelection() : null;
-      if (sel && String(sel.toString() || '').trim().length > 0) return;
-      const sentEl = e.target.closest('.audio-sent[data-char-start]');
+      if (sel && !sel.isCollapsed && String(sel.toString() || '').trim().length > 2) return;
+      let sentEl = e.target.closest('.audio-sent[data-char-start]');
+      if (!sentEl && state.novelAudiobook && typeof wrapNovelSentencesForAudio === 'function') {
+        wrapNovelSentencesForAudio($('novel-content'));
+        const elAt = document.elementFromPoint(e.clientX, e.clientY);
+        sentEl = elAt && elAt.closest ? elAt.closest('.audio-sent[data-char-start]') : null;
+      }
       if (sentEl && state.novelAudiobook && typeof handleNovelSentenceClick === 'function') {
         handleNovelSentenceClick(sentEl);
         return;
