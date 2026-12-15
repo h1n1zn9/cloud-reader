@@ -184,7 +184,7 @@
     return data;
   }
 
-  const APP_ASSET_VERSION = '27';
+  const APP_ASSET_VERSION = '28';
   const SW_RELOAD_GUARD_KEY = 'cr_sw_reload_guard_v1';
   const SW_UPDATE_CHECK_COOLDOWN_MS = 15000;
   let swRegistration = null;
@@ -200,7 +200,6 @@
     };
     if (isVis('novel-reader') || isVis('manga-reader')) return false;
     if (isVis('online-detail') || isVis('modal-overlay') || isVis('lightbox') || isVis('login-view')) return false;
-    if (isVis('audio-player')) return false;
     if (typeof isAudioActivelyPlaying === 'function' && isAudioActivelyPlaying()) return false;
     return true;
   }
@@ -988,7 +987,6 @@
     document.querySelectorAll('.tabbar-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
     $('tab-shelf').classList.toggle('hidden', tab !== 'shelf');
     $('tab-sources').classList.toggle('hidden', tab !== 'sources');
-    $('tab-audiobook').classList.toggle('hidden', tab !== 'audiobook');
     $('tab-settings').classList.toggle('hidden', tab !== 'settings');
     renderActiveTab();
   }
@@ -996,7 +994,6 @@
   function renderActiveTab() {
     if (state.activeTab === 'shelf') renderShelf();
     else if (state.activeTab === 'sources') renderSourcesSection();
-    else if (state.activeTab === 'audiobook') renderAudiobookTab();
     else if (state.activeTab === 'settings') renderSettings();
   }
 
@@ -3817,6 +3814,10 @@
       }
     }
 
+    if (state.novelAudiobook && typeof wrapNovelSentencesForAudio === 'function') {
+      wrapNovelSentencesForAudio(contentEl);
+      syncNovelAudioSentenceHighlight({ forceScroll: false });
+    }
     contentEl.querySelectorAll('img').forEach((img) => {
       img.loading = 'eager';
       img.onclick = (ev) => { ev.stopPropagation(); openLightbox(img.src); };
@@ -3852,6 +3853,7 @@
   }
 
   function updateNovelHudVisibility() {
+    document.body.classList.toggle('novel-hud-open', Boolean(state.novelHudVisible));
     $('novel-hud-top').classList.toggle('hud-hidden-top', !state.novelHudVisible);
     const bot = $('novel-hud-bottom');
     if (bot) bot.classList.toggle('hud-hidden-bottom', !state.novelHudVisible);
@@ -4698,6 +4700,13 @@
     on('novel-settings-btn', 'onclick', () => $('novel-settings-sheet').classList.toggle('hidden'));
     on('novel-scroll', 'onclick', (e) => {
       if (e.target.closest('button') || e.target.closest('a') || e.target.closest('img')) return;
+      const sel = window.getSelection ? window.getSelection() : null;
+      if (sel && String(sel.toString() || '').trim().length > 0) return;
+      const sentEl = e.target.closest('.audio-sent[data-char-start]');
+      if (sentEl && state.novelAudiobook && typeof handleNovelSentenceClick === 'function') {
+        handleNovelSentenceClick(sentEl);
+        return;
+      }
       if (!$('novel-settings-sheet').classList.contains('hidden')) { $('novel-settings-sheet').classList.add('hidden'); return; }
       // Tap middle area toggles both top HUD & bottom prev/next chapter bar
       const rect = $('novel-scroll').getBoundingClientRect();
@@ -4708,6 +4717,10 @@
       }
     });
     let novelScrollTick = false;
+    if ($('novel-scroll')) {
+      $('novel-scroll').addEventListener('wheel', () => { if (typeof markNovelManualScroll === 'function') markNovelManualScroll(); }, { passive: true });
+      $('novel-scroll').addEventListener('touchmove', () => { if (typeof markNovelManualScroll === 'function') markNovelManualScroll(); }, { passive: true });
+    }
     if ($('novel-scroll')) $('novel-scroll').addEventListener('scroll', () => {
       if (novelScrollTick || state.novelRestoring || state.novelChapters.length === 0 || (!state.novelBook && !state.novelOnlineCtx)) return;
       novelScrollTick = true;
@@ -4832,9 +4845,9 @@
     const novelOn = isVis('novel-reader');
     const mangaOn = isVis('manga-reader');
     const detailOn = isVis('online-detail');
-    const audioOn = isVis('audio-player');
+    document.body.classList.toggle('novel-reader-open', isVis('novel-reader'));
 
-    const anyOverlay = lightboxOn || loginOn || modalOn || tocOn || volOn || novelOn || mangaOn || detailOn || audioOn;
+    const anyOverlay = lightboxOn || loginOn || modalOn || tocOn || volOn || novelOn || mangaOn || detailOn;
     const shell = $('app-shell');
 
     if (anyOverlay && !bodyScrollLocked) {
@@ -4863,7 +4876,7 @@
   }
 
   function installScrollLockObserver() {
-    const ids = ['online-detail', 'manga-reader', 'novel-reader', 'novel-toc-drawer', 'novel-vol-drawer', 'modal-overlay', 'lightbox', 'login-view', 'audio-player'];
+    const ids = ['online-detail', 'manga-reader', 'novel-reader', 'novel-toc-drawer', 'novel-vol-drawer', 'modal-overlay', 'lightbox', 'login-view'];
     const obs = new MutationObserver(() => syncScrollLock());
     for (const id of ids) {
       const el = $(id);
@@ -4952,13 +4965,11 @@ function audioToast(msg) {
 // --- [對照原碼 3] 重新掃描書庫（請對照既有掃描函式調整） ---
 async function audioTriggerRescan() {
   await doDriveScan();
-  renderAudiobookTab();
 }
 
 // --- [對照原碼 4] 切換閱讀對應文字版輕小說（請對照既有開書函式調整） ---
 function audioOpenMatchedNovel(novelBook) {
   if (!novelBook) return;
-  closeAudioPlayerOverlay();
   const el = getAudioEl();
   const track = audioState.tracks[audioState.trackIdx] || null;
   const dur = el && Number.isFinite(el.duration) && el.duration > 0 ? el.duration : 0;
@@ -5243,8 +5254,6 @@ function syncAudioTrackUI() {
   if ($('audio-mini-title')) $('audio-mini-title').textContent = book.title;
   if ($('audio-mini-track')) $('audio-mini-track').textContent = `${numText} · ${titleText}`;
 
-  if ($('audio-prev')) $('audio-prev').disabled = audioState.trackIdx <= 0;
-  if ($('audio-next')) $('audio-next').disabled = audioState.trackIdx >= total - 1;
 
   if ($('audio-toc-heading')) $('audio-toc-heading').textContent = `章節目錄（${total}）`;
 
@@ -5263,7 +5272,7 @@ function syncAudioTimeUI(curSec, durSec) {
   const cur = Number.isFinite(curSec) && curSec >= 0 ? curSec : 0;
   const dur = Number.isFinite(durSec) && durSec > 0 ? durSec : 0;
 
-  if ($('audio-time-cur')) $('audio-time-cur').textContent = formatAudioTime(cur);
+  if ($('audio-mini-time')) $('audio-mini-time').textContent = `${formatAudioTime(cur)} / ${formatAudioTime(dur)}`;
   if ($('audio-time-dur')) $('audio-time-dur').textContent = formatAudioTime(dur);
 
   const seek = $('audio-seek');
@@ -5288,12 +5297,10 @@ async function openAudiobook(book, opts = {}) {
 
   // 若點擊的是當前已載入的同一本書，直接展開播放器即可
   if (audioState.book && audioState.book.id === book.id && audioState.tracks.length > 0 && opts.trackIndex == null) {
-    showAudioPlayerOverlay();
     syncAudioTrackUI();
     return;
   }
 
-  showAudioPlayerOverlay();
   if ($('audio-player-title')) $('audio-player-title').textContent = book.title || '有聲書';
   if ($('audio-track-title')) $('audio-track-title').textContent = '載入音軌中...';
   if ($('audio-track-index')) $('audio-track-index').textContent = '';
@@ -5304,7 +5311,6 @@ async function openAudiobook(book, opts = {}) {
   } catch (err) {
     if (seq !== audioState.loadSeq) return;
     audioToast('無法載入有聲書資訊：' + (err && err.message ? err.message : err));
-    closeAudioPlayerOverlay();
     return;
   }
   if (seq !== audioState.loadSeq) return;
@@ -5312,7 +5318,6 @@ async function openAudiobook(book, opts = {}) {
   const tracks = Array.isArray(meta && meta.tracks) ? meta.tracks : [];
   if (tracks.length === 0) {
     audioToast('此有聲書沒有可播放的音檔');
-    closeAudioPlayerOverlay();
     return;
   }
 
@@ -5427,7 +5432,6 @@ function stopAndCloseAudio() {
   audioState.meta = null;
   audioState.tracks = [];
   audioState.matchedNovel = null;
-  closeAudioPlayerOverlay();
   syncMiniBarVisibility();
   syncAudioPlayButtons();
   if ('mediaSession' in navigator) {
@@ -5713,8 +5717,7 @@ function saveAudioProgressNow({ beacon = false } = {}) {
 
   sendAudioProgressRemote(payload, { beacon });
   if (state.activeTab === 'audiobook') {
-    renderAudiobookTab();
-  }
+    }
 }
 
 // ==================== 5) 事件綁定 initAudioModule ====================
@@ -5800,6 +5803,117 @@ async function openAudiobookFromNovel() {
   }
 }
 
+
+// --- v28 點句跳轉 + 跟讀高亮（Gemini 規劃，Muse 調整） ---
+const novelSentenceState = { spans: [], totalChars: 0, activeIdx: -1, lastAutoScrollAt: 0, manualScrollUntil: 0 };
+const SENTENCE_SPLIT_RE = /[^。！？!?…\n]+(?:[。！？!?…]+[」』”’）】》"'\])]*|\n|$)|[。！？!?…]+[」』”’）】》"'\])]*/g;
+function markNovelManualScroll() { novelSentenceState.manualScrollUntil = Date.now() + 10000; }
+function clearNovelAudioHighlight() {
+  const prev = novelSentenceState.spans[novelSentenceState.activeIdx];
+  if (prev) prev.el.classList.remove('audio-sent-active');
+  novelSentenceState.activeIdx = -1;
+}
+function wrapNovelSentencesForAudio(rootEl) {
+  clearNovelAudioHighlight();
+  novelSentenceState.spans = []; novelSentenceState.totalChars = 0;
+  const skip = new Set(['SCRIPT','STYLE','NOSCRIPT','SVG','AUDIO','VIDEO','BUTTON','A','CODE','PRE']);
+  const nodes = [];
+  const walker = document.createTreeWalker(rootEl, NodeFilter.SHOW_TEXT, {
+    acceptNode(node) {
+      if (!node.nodeValue || !node.nodeValue.trim()) return NodeFilter.FILTER_REJECT;
+      let cur = node.parentElement;
+      while (cur && cur !== rootEl) {
+        if (skip.has(cur.tagName) || cur.classList.contains('audio-sent')) return NodeFilter.FILTER_REJECT;
+        cur = cur.parentElement;
+      }
+      return NodeFilter.FILTER_ACCEPT;
+    },
+  });
+  let tn; while ((tn = walker.nextNode())) nodes.push(tn);
+  let offset = 0; const spans = [];
+  for (const node of nodes) {
+    const matches = (node.nodeValue || '').match(SENTENCE_SPLIT_RE);
+    if (!matches) continue;
+    const frag = document.createDocumentFragment();
+    for (const seg of matches) {
+      const len = seg.replace(/\s+/g, '').length;
+      if (!len) { frag.appendChild(document.createTextNode(seg)); continue; }
+      const sp = document.createElement('span');
+      sp.className = 'audio-sent';
+      sp.dataset.charStart = String(offset);
+      sp.dataset.charEnd = String(offset + len);
+      sp.textContent = seg;
+      frag.appendChild(sp);
+      spans.push({ el: sp, start: offset, end: offset + len });
+      offset += len;
+    }
+    if (node.parentNode) node.parentNode.replaceChild(frag, node);
+  }
+  novelSentenceState.spans = spans;
+  novelSentenceState.totalChars = offset;
+}
+function syncNovelAudioSentenceHighlight({ forceScroll = false } = {}) {
+  const el = getAudioEl();
+  const reader = $('novel-reader');
+  if (!el || !reader || reader.classList.contains('hidden') || !state.novelAudiobook || !audioState.book ||
+      audioState.book.id !== state.novelAudiobook.id || !Number.isFinite(el.duration) || el.duration <= 0 ||
+      novelSentenceState.totalChars <= 0) { clearNovelAudioHighlight(); return; }
+  const ch = state.novelChapters[state.novelChapterIdx] || null;
+  if (matchChapterToTrack(ch ? ch.title : '', state.novelChapterIdx, audioState.tracks) !== audioState.trackIdx) {
+    clearNovelAudioHighlight(); return;
+  }
+  const charPos = Math.max(0, Math.min(1, el.currentTime / el.duration)) * novelSentenceState.totalChars;
+  const spans = novelSentenceState.spans;
+  let lo = 0, hi = spans.length - 1, idx = spans.length - 1;
+  while (lo <= hi) { const mid = (lo + hi) >> 1; if (spans[mid].end > charPos) { idx = mid; hi = mid - 1; } else lo = mid + 1; }
+  if (idx < 0) return;
+  if (novelSentenceState.activeIdx !== idx) {
+    clearNovelAudioHighlight();
+    spans[idx].el.classList.add('audio-sent-active');
+    novelSentenceState.activeIdx = idx;
+  }
+  const now = Date.now();
+  if (el.paused || el.ended) return;
+  if (!forceScroll && (now < novelSentenceState.manualScrollUntil || now - novelSentenceState.lastAutoScrollAt < 900)) return;
+  const sc = $('novel-scroll'); if (!sc) return;
+  const scRect = sc.getBoundingClientRect();
+  const elRect = spans[idx].el.getBoundingClientRect();
+  if (forceScroll || elRect.top < scRect.top + scRect.height * 0.2 || elRect.bottom > scRect.bottom - scRect.height * 0.28) {
+    novelSentenceState.lastAutoScrollAt = now;
+    try { spans[idx].el.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (_) {}
+  }
+}
+async function handleNovelSentenceClick(sentEl) {
+  const total = novelSentenceState.totalChars;
+  const pct = total > 0 ? Math.max(0, Math.min(0.995, Number(sentEl.dataset.charStart) / total)) : 0;
+  novelSentenceState.manualScrollUntil = 0;
+  const audioBook = state.novelAudiobook || findMatchingAudiobookForNovel();
+  if (!audioBook) return;
+  const chapter = state.novelChapters[state.novelChapterIdx] || null;
+  try {
+    let tracks = audioState.tracks;
+    if (!audioState.book || audioState.book.id !== audioBook.id || !tracks.length) {
+      const meta = await api(`/api/books/${encodeURIComponent(audioBook.id)}/audio/meta`);
+      tracks = (meta && meta.tracks) || [];
+      if (!tracks.length) { toast('有聲書沒有可播放的音軌'); return; }
+    }
+    const trackIndex = matchChapterToTrack(chapter ? chapter.title : '', state.novelChapterIdx, tracks);
+    await openAudiobook(audioBook, { trackIndex, startPct: pct, autoplay: true });
+  } catch (err) { toast('開啟有聲書失敗：' + ((err && err.message) || err)); }
+}
+function stopAndCloseAudio() {
+  const el = getAudioEl();
+  saveAudioProgressNow({ beacon: false });
+  clearNovelAudioHighlight();
+  if (el) { el.pause(); el.removeAttribute('src'); el.load(); }
+  audioState.book = null; audioState.meta = null; audioState.tracks = [];
+  audioState.pendingSeekSec = null; audioState.pendingStartPct = null;
+  syncMiniBarVisibility(); syncAudioPlayButtons();
+  if ('mediaSession' in navigator) {
+    try { navigator.mediaSession.playbackState = 'none'; navigator.mediaSession.metadata = null; } catch (_) {}
+  }
+}
+
 function initAudioModule() {
   if (audioState.inited) return;
   audioState.inited = true;
@@ -5816,8 +5930,7 @@ function initAudioModule() {
   if (searchInput) {
     searchInput.addEventListener('input', (e) => {
       audioState.searchQuery = e.target.value || '';
-      renderAudiobookTab();
-    });
+        });
   }
   if ($('audio-rescan')) $('audio-rescan').addEventListener('click', audioTriggerRescan);
   if ($('audio-empty-rescan')) $('audio-empty-rescan').addEventListener('click', audioTriggerRescan);
@@ -5833,40 +5946,9 @@ function initAudioModule() {
   if ($('audio-continue-strip')) $('audio-continue-strip').addEventListener('click', handleBookGridClick);
 
   // 迷你播放條控制
-  if ($('audio-mini-expand')) $('audio-mini-expand').addEventListener('click', showAudioPlayerOverlay);
   if ($('audio-mini-play')) $('audio-mini-play').addEventListener('click', toggleAudioPlay);
   if ($('audio-mini-rw15')) $('audio-mini-rw15').addEventListener('click', () => seekAudioBy(-15));
   if ($('audio-mini-close')) $('audio-mini-close').addEventListener('click', stopAndCloseAudio);
-
-  // 全螢幕播放器控制
-  if ($('audio-player-close')) $('audio-player-close').addEventListener('click', closeAudioPlayerOverlay);
-  if ($('audio-play')) $('audio-play').addEventListener('click', toggleAudioPlay);
-  if ($('audio-rw15')) $('audio-rw15').addEventListener('click', () => seekAudioBy(-15));
-  if ($('audio-ff15')) $('audio-ff15').addEventListener('click', () => seekAudioBy(15));
-  if ($('audio-prev')) {
-    $('audio-prev').addEventListener('click', () => {
-      if (audioState.trackIdx > 0) switchAudioTrack(audioState.trackIdx - 1);
-    });
-  }
-  if ($('audio-next')) {
-    $('audio-next').addEventListener('click', () => {
-      if (audioState.trackIdx + 1 < audioState.tracks.length) switchAudioTrack(audioState.trackIdx + 1);
-    });
-  }
-  if ($('audio-rate-btn')) {
-    $('audio-rate-btn').addEventListener('click', () => {
-      const idx = AUDIO_RATES.indexOf(audioState.rate);
-      const nextRate = AUDIO_RATES[(idx + 1) % AUDIO_RATES.length];
-      saveAudioRate(nextRate);
-      audioToast(`播放速度：${nextRate}x`);
-    });
-  }
-  if ($('audio-sleep-btn')) $('audio-sleep-btn').addEventListener('click', cycleSleepTimer);
-  if ($('audio-open-novel')) {
-    $('audio-open-novel').addEventListener('click', () => {
-      if (audioState.matchedNovel) audioOpenMatchedNovel(audioState.matchedNovel);
-    });
-  }
 
   // Seek 拖曳預覽，放開（change）才真正跳轉
   const seek = $('audio-seek');
@@ -5906,9 +5988,6 @@ function initAudioModule() {
   const closeToc = () => {
     if ($('audio-toc-drawer')) $('audio-toc-drawer').classList.add('hidden');
   };
-  if ($('audio-toc-btn')) $('audio-toc-btn').addEventListener('click', openToc);
-  if ($('audio-toc-close')) $('audio-toc-close').addEventListener('click', closeToc);
-  if ($('audio-toc-backdrop')) $('audio-toc-backdrop').addEventListener('click', closeToc);
   if ($('audio-track-list')) {
     $('audio-track-list').addEventListener('click', (e) => {
       const btn = e.target.closest('[data-audio-track-idx]');
