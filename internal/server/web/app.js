@@ -184,7 +184,7 @@
     return data;
   }
 
-  const APP_ASSET_VERSION = '31';
+  const APP_ASSET_VERSION = '35';
   const SW_RELOAD_GUARD_KEY = 'cr_sw_reload_guard_v1';
   const SW_UPDATE_CHECK_COOLDOWN_MS = 15000;
   let swRegistration = null;
@@ -1896,11 +1896,20 @@
           latestBook = b;
         }
       }
+      const novelBooks = ser.allBooks.filter((b) => b.type === 'novel');
+      const hasNovel = novelBooks.length > 0;
+      const hasAudiobook = ser.allBooks.some((b) => b.type === 'audiobook');
+      const primaryNovelBook = hasNovel
+        ? (latestBook && latestBook.type === 'novel' ? latestBook : novelBooks[0])
+        : null;
       out.push({
         key: ser.key,
         title: ser.title,
         type: ser.type,
-        coverBookId: ser.coverBookId,
+        hasNovel,
+        hasAudiobook,
+        primaryNovelBook,
+        coverBookId: primaryNovelBook ? primaryNovelBook.id : ser.coverBookId,
         variants,
         totalFiles: ser.allBooks.length,
         latestProg,
@@ -2134,9 +2143,13 @@
           const fmts = Array.from(new Set(ser.variants.map((v) =>
             v.format === 'folder' ? '圖夾' : v.format === 'md-folder' ? 'MD夾' : v.format.toUpperCase()
           )));
-          const badgeLabel = fmts.slice(0, 2).join('·');
+          const badgeLabel = ser.type === 'novel' && ser.hasNovel ? '小說'
+            : ser.type === 'novel' && ser.hasAudiobook ? '🎧 有聲書'
+            : fmts.slice(0, 2).join('·');
           let pct = 0;
-          let metaText = ser.variants.length > 1
+          let metaText = ser.type === 'novel' && ser.hasNovel
+            ? ser.variants.find((v) => v.books.some((x) => x.book.type === 'novel')).source
+            : ser.variants.length > 1
             ? `${ser.variants.length} 個來源/格式 · ${ser.totalFiles} 檔`
             : ser.totalFiles > 1
               ? `${ser.variants[0].source} · ${ser.totalFiles} 卷`
@@ -2155,7 +2168,8 @@
                      onerror="this.style.display='none';this.nextElementSibling.style.display='block';" />
                 <div class="cover-fallback" style="display:none">${escapeHtml(ser.title)}</div>
                 <span class="badge ${ser.type}">${escapeHtml(badgeLabel)}</span>
-                ${ser.variants.length > 1 ? `<span class="pin-badge" style="background:rgba(52,211,153,0.92);color:#042f2e">${ser.variants.length}版</span>` : ''}
+                ${ser.type === 'novel' && ser.hasNovel && ser.hasAudiobook ? '<span class="audio-tag-badge">🎧 有聲書</span>' : ''}
+                ${ser.type === 'manga' && ser.variants.length > 1 ? `<span class="pin-badge" style="background:rgba(52,211,153,0.92);color:#042f2e">${ser.variants.length}版</span>` : ''}
                 ${pct > 0 ? `<div class="progress-bar"><div class="progress-fill" style="width:${pct}%"></div></div>` : ''}
               </div>
               <div class="book-title">${escapeHtml(ser.title)}</div>
@@ -2174,7 +2188,9 @@
         const card = e.target.closest('.drive-series-card');
         if (!card) return;
         const ser = seriesList[Number(card.dataset.sidx)];
-        if (ser) openDriveSeriesDetail(ser);
+        if (!ser) return;
+        if (ser.type === 'novel' && ser.primaryNovelBook) openDriveNovel(ser.primaryNovelBook);
+        else openDriveSeriesDetail(ser);
       };
       return;
     }
@@ -2513,6 +2529,7 @@
           : '⏳ 連線中...';
 
     $('settings-body').innerHTML = `
+      <div class="settings-version">CloudReader v${APP_ASSET_VERSION}</div>
       <div class="stat-grid">
         <div class="stat-box">
           <div class="stat-label">首屏載入 / 雲端同步</div>
@@ -5426,6 +5443,8 @@ function loadAudioTrack(idx, { startSec = 0, startPct = null, autoplay = true } 
   if (!el || !track) return;
 
   audioState.trackIdx = idx;
+  audioState.timing = null;
+  if (track.timingUrl) fetchTimingByUrl(track.timingUrl).then((d) => { if (audioState.trackIdx === idx) audioState.timing = d; });
   audioState.pendingSeekSec = startSec > 0 ? startSec : null;
   audioState.pendingStartPct = (startSec > 0 || startPct == null) ? null : Math.max(0, Math.min(1, Number(startPct) || 0));
   audioState.dirtyProgress = true;
@@ -5916,7 +5935,7 @@ function wrapNovelSentencesForAudio(rootEl) {
       sp.dataset.charEnd = String(offset + len);
       sp.textContent = seg;
       frag.appendChild(sp);
-      spans.push({ el: sp, start: offset, end: offset + len });
+      spans.push({ el: sp, start: offset, end: offset + len, text: seg.replace(/\s+/g, '') });
       offset += len;
     }
     if (node.parentNode) node.parentNode.replaceChild(frag, node);
@@ -5934,10 +5953,19 @@ function syncNovelAudioSentenceHighlight({ forceScroll = false } = {}) {
   if (matchChapterToTrack(ch ? ch.title : '', state.novelChapterIdx, audioState.tracks) !== audioState.trackIdx) {
     clearNovelAudioHighlight(); return;
   }
-  const charPos = Math.max(0, Math.min(1, el.currentTime / el.duration)) * novelSentenceState.totalChars;
   const spans = novelSentenceState.spans;
-  let lo = 0, hi = spans.length - 1, idx = spans.length - 1;
-  while (lo <= hi) { const mid = (lo + hi) >> 1; if (spans[mid].end > charPos) { idx = mid; hi = mid - 1; } else lo = mid + 1; }
+  let idx = -1;
+  if (audioState.timing) {
+    const ts = timingSentenceByTime(audioState.timing, el.currentTime);
+    const want = String(ts.text || '').replace(/\s+/g, '');
+    idx = spans.findIndex((x) => x.text === want);
+    if (idx < 0) idx = spans.findIndex((x) => want && (x.text.startsWith(want) || want.startsWith(x.text)));
+  }
+  if (idx < 0) {
+    const charPos = Math.max(0, Math.min(1, el.currentTime / el.duration)) * novelSentenceState.totalChars;
+    let lo = 0, hi = spans.length - 1; idx = spans.length - 1;
+    while (lo <= hi) { const mid = (lo + hi) >> 1; if (spans[mid].end > charPos) { idx = mid; hi = mid - 1; } else lo = mid + 1; }
+  }
   if (idx < 0) return;
   if (novelSentenceState.activeIdx !== idx) {
     clearNovelAudioHighlight();
@@ -5971,7 +5999,13 @@ async function handleNovelSentenceClick(sentEl) {
       if (!tracks.length) { toast('有聲書沒有可播放的音軌'); syncMiniBarVisibility(); return; }
     }
     const trackIndex = matchChapterToTrack(chapter ? chapter.title : '', state.novelChapterIdx, tracks);
-    await openAudiobook(audioBook, { trackIndex, startPct: pct, autoplay: true });
+    const timing = tracks[trackIndex] && tracks[trackIndex].timingUrl ? await fetchTimingByUrl(tracks[trackIndex].timingUrl) : null;
+    if (timing) {
+      const sent = timingSentenceByText(timing, sentEl.textContent) || timingSentenceByChar(timing, Number(sentEl.dataset.charStart) || 0);
+      await openAudiobook(audioBook, { trackIndex, startSec: sent.start, autoplay: true });
+    } else {
+      await openAudiobook(audioBook, { trackIndex, startPct: pct, autoplay: true });
+    }
   } catch (err) { toast('開啟有聲書失敗：' + ((err && err.message) || err)); syncMiniBarVisibility(); }
 }
 function stopAndCloseAudio() {
@@ -5985,6 +6019,36 @@ function stopAndCloseAudio() {
   if ('mediaSession' in navigator) {
     try { navigator.mediaSession.playbackState = 'none'; navigator.mediaSession.metadata = null; } catch (_) {}
   }
+}
+
+
+const audioTimingCache = new Map();
+async function fetchTimingByUrl(url) {
+  if (!url) return null;
+  if (audioTimingCache.has(url)) return audioTimingCache.get(url);
+  try {
+    const data = await api(url);
+    if (!data || !Array.isArray(data.sentences) || !data.sentences.length) return null;
+    audioTimingCache.set(url, data);
+    return data;
+  } catch (_) { return null; }
+}
+function timingSentenceByTime(timing, sec) {
+  const a = timing.sentences; let ans = a[0];
+  for (const x of a) { if (x.start <= sec) ans = x; else break; }
+  return ans;
+}
+function timingSentenceByText(timing, text) {
+  const want = String(text || '').replace(/\s+/g, '');
+  if (!want) return null;
+  return timing.sentences.find((x) => String(x.text || '').replace(/\s+/g, '') === want)
+    || timing.sentences.find((x) => { const t = String(x.text || '').replace(/\s+/g, ''); return t && (t.startsWith(want) || want.startsWith(t)); })
+    || null;
+}
+function timingSentenceByChar(timing, pos) {
+  const a = timing.sentences; let ans = a[0];
+  for (const x of a) { if (x.charStart <= pos) ans = x; else break; }
+  return ans;
 }
 
 function initAudioModule() {

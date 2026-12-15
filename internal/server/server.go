@@ -801,6 +801,8 @@ func (s *Server) handleBookSubroutes(w http.ResponseWriter, r *http.Request) {
 		s.serveMDAsset(w, r, book, assetPath)
 	case sub == "audio/meta":
 		s.handleAudioMeta(w, r, book)
+	case strings.HasPrefix(sub, "audio/timing/"):
+		s.handleAudioTiming(w, r, book, strings.TrimPrefix(sub, "audio/timing/"))
 	case strings.HasPrefix(sub, "audio/stream/"):
 		s.handleAudioStream(w, r, book, strings.TrimPrefix(sub, "audio/stream/"))
 	default:

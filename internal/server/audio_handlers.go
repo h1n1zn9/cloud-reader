@@ -25,6 +25,7 @@ type audioTrackMeta struct {
 	Size      int64  `json:"size"`
 	MIME      string `json:"mime"`
 	StreamURL string `json:"streamUrl"`
+	TimingURL string `json:"timingUrl,omitempty"`
 }
 
 type audioMetaResponse struct {
@@ -75,10 +76,14 @@ func (s *Server) handleAudioMeta(w http.ResponseWriter, r *http.Request, book li
 	escapedID := url.PathEscape(book.ID)
 	tracks := make([]audioTrackMeta, 0, len(book.AudioFiles))
 	for i, af := range book.AudioFiles {
-		tracks = append(tracks, audioTrackMeta{
+		tm := audioTrackMeta{
 			Index: i, Name: af.Name, Title: cleanAudioTrackTitle(af.Name), Size: af.Size,
 			MIME: audioMimeByExt(af.Name), StreamURL: fmt.Sprintf("/api/books/%s/audio/stream/%d", escapedID, i),
-		})
+		}
+		if _, ok := findTrackTimingAsset(book, af.Name); ok {
+			tm.TimingURL = fmt.Sprintf("/api/books/%s/audio/timing/%d", escapedID, i)
+		}
+		tracks = append(tracks, tm)
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "private, max-age=60")
@@ -190,4 +195,76 @@ func (s *Server) serveGDriveAudioStream(w http.ResponseWriter, r *http.Request, 
 		}
 		log.Printf("audio stream copy interrupted (file=%s): %v", track.ID, err)
 	}
+}
+
+const maxAudioTimingBytes = 4 << 20
+
+func findTrackTimingAsset(book library.Book, trackName string) (string, bool) {
+	if len(book.AssetFiles) == 0 {
+		return "", false
+	}
+	base := strings.TrimSuffix(trackName, path.Ext(trackName))
+	want := base + ".timing.json"
+	for k, ref := range book.AssetFiles {
+		if ref != "" && strings.EqualFold(k, want) {
+			return ref, true
+		}
+	}
+	return "", false
+}
+
+func (s *Server) handleAudioTiming(w http.ResponseWriter, r *http.Request, book library.Book, idxStr string) {
+	if book.Type != "audiobook" {
+		http.NotFound(w, r)
+		return
+	}
+	idx, err := strconv.Atoi(idxStr)
+	if err != nil || idx < 0 || idx >= len(book.AudioFiles) {
+		http.NotFound(w, r)
+		return
+	}
+	assetRef, ok := findTrackTimingAsset(book, book.AudioFiles[idx].Name)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	var data []byte
+	switch book.Source {
+	case "local":
+		data, err = os.ReadFile(assetRef)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+	case "gdrive":
+		if s.drive == nil {
+			http.Error(w, "gdrive client unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		resp, err := s.drive.OpenRangeStream(r.Context(), assetRef, "")
+		if err != nil {
+			http.Error(w, "failed to fetch timing", http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+			http.Error(w, "upstream timing error", http.StatusBadGateway)
+			return
+		}
+		data, err = io.ReadAll(io.LimitReader(resp.Body, maxAudioTimingBytes+1))
+		if err != nil {
+			http.Error(w, "failed to read timing", http.StatusBadGateway)
+			return
+		}
+	default:
+		http.NotFound(w, r)
+		return
+	}
+	if int64(len(data)) > maxAudioTimingBytes || !json.Valid(data) {
+		http.Error(w, "invalid timing", http.StatusBadGateway)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "private, max-age=3600")
+	_, _ = w.Write(data)
 }
