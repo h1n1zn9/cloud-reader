@@ -26,6 +26,7 @@
     driveViewMode: localStorage.getItem('cr_drive_view') || 'merged', // 'merged' | 'folder'
     driveDetailSeries: null,
     driveDetailVariantIdx: 0,
+    novelHomeSeries: null, novelHomeBook: null, novelHomeSeq: 0,
     // Online browser
     activeSource: null,
     onlineMode: 'popular',
@@ -58,6 +59,7 @@
     novelRawTitle: '',
     novelRawHtml: '',
     novelHudVisible: true,
+    novelAudioMode: false,
     novelRestoring: false,
     novelPrefs: JSON.parse(localStorage.getItem('cr_novel_prefs') || '{"theme":"dark","size":18,"lh":1.9,"font":"sans","writing":"horizontal","opencc":"off"}'),
     // Global multi-source search
@@ -184,7 +186,7 @@
     return data;
   }
 
-  const APP_ASSET_VERSION = '35';
+  const APP_ASSET_VERSION = '40';
   const SW_RELOAD_GUARD_KEY = 'cr_sw_reload_guard_v1';
   const SW_UPDATE_CHECK_COOLDOWN_MS = 15000;
   let swRegistration = null;
@@ -199,7 +201,7 @@
       return Boolean(el && !el.classList.contains('hidden'));
     };
     if (isVis('novel-reader') || isVis('manga-reader')) return false;
-    if (isVis('online-detail') || isVis('modal-overlay') || isVis('lightbox') || isVis('login-view')) return false;
+    if (isVis('online-detail') || isVis('novel-home') || isVis('modal-overlay') || isVis('lightbox') || isVis('login-view')) return false;
     if (typeof isAudioActivelyPlaying === 'function' && isAudioActivelyPlaying()) return false;
     return true;
   }
@@ -2189,7 +2191,7 @@
         if (!card) return;
         const ser = seriesList[Number(card.dataset.sidx)];
         if (!ser) return;
-        if (ser.type === 'novel' && ser.primaryNovelBook) openDriveNovel(ser.primaryNovelBook);
+        if (ser.type === 'novel' && ser.primaryNovelBook) openNovelHome(ser);
         else openDriveSeriesDetail(ser);
       };
       return;
@@ -3885,7 +3887,7 @@
       }
     }
 
-    if (state.novelAudiobook && typeof wrapNovelSentencesForAudio === 'function') {
+    if (state.novelAudioMode && state.novelAudiobook && typeof wrapNovelSentencesForAudio === 'function') {
       wrapNovelSentencesForAudio(contentEl);
       syncNovelAudioSentenceHighlight({ forceScroll: false });
     }
@@ -4611,6 +4613,7 @@
     };
 
     // Detail & Modal events
+    on('novel-home-close', 'onclick', closeNovelHome);
     on('detail-close', 'onclick', () => {
       state.offlineJobCancel = true;
       state.driveDetailSeries = null;
@@ -4646,7 +4649,8 @@
       $('manga-stage').innerHTML = '';
       $('manga-reader').classList.add('hidden');
       if (maybeApplyPendingSwReload()) return;
-      if (!$('online-detail').classList.contains('hidden')) {
+      if ($('novel-home') && !$('novel-home').classList.contains('hidden')) renderNovelHome();
+      else if (!$('online-detail').classList.contains('hidden')) {
         if (state.driveDetailSeries) renderDriveSeriesDetail();
         else if (state.detailData) renderOnlineDetail();
       } else renderActiveTab();
@@ -4733,6 +4737,7 @@
     // Novel controls
     on('novel-close', 'onclick', () => {
       flushPendingProgress();
+      if (state.novelAudioMode) { state.novelAudioMode = false; stopAndCloseAudio(); unwrapNovelSentencesForAudio($('novel-content')); syncNovelAudioButton(); }
       $('novel-reader').classList.add('hidden');
       $('novel-settings-sheet').classList.add('hidden');
       if ($('novel-toc-drawer')) $('novel-toc-drawer').classList.add('hidden');
@@ -4774,13 +4779,13 @@
       if (e.target.closest('button') || e.target.closest('a') || e.target.closest('img')) return;
       const sel = window.getSelection ? window.getSelection() : null;
       if (sel && !sel.isCollapsed && String(sel.toString() || '').trim().length > 2) return;
-      let sentEl = e.target.closest('.audio-sent[data-char-start]');
-      if (!sentEl && state.novelAudiobook && typeof wrapNovelSentencesForAudio === 'function') {
+      let sentEl = state.novelAudioMode ? e.target.closest('.audio-sent[data-char-start]') : null;
+      if (!sentEl && state.novelAudioMode && state.novelAudiobook && typeof wrapNovelSentencesForAudio === 'function') {
         wrapNovelSentencesForAudio($('novel-content'));
         const elAt = document.elementFromPoint(e.clientX, e.clientY);
         sentEl = elAt && elAt.closest ? elAt.closest('.audio-sent[data-char-start]') : null;
       }
-      if (sentEl && state.novelAudiobook && typeof handleNovelSentenceClick === 'function') {
+      if (sentEl && state.novelAudioMode && state.novelAudiobook && typeof handleNovelSentenceClick === 'function') {
         handleNovelSentenceClick(sentEl);
         return;
       }
@@ -4924,7 +4929,7 @@
     const detailOn = isVis('online-detail');
     document.body.classList.toggle('novel-reader-open', isVis('novel-reader'));
 
-    const anyOverlay = lightboxOn || loginOn || modalOn || tocOn || volOn || novelOn || mangaOn || detailOn;
+    const anyOverlay = lightboxOn || loginOn || modalOn || tocOn || volOn || novelOn || mangaOn || detailOn || isVis('novel-home');
     const shell = $('app-shell');
 
     if (anyOverlay && !bodyScrollLocked) {
@@ -4953,7 +4958,7 @@
   }
 
   function installScrollLockObserver() {
-    const ids = ['online-detail', 'manga-reader', 'novel-reader', 'novel-toc-drawer', 'novel-vol-drawer', 'modal-overlay', 'lightbox', 'login-view'];
+    const ids = ['online-detail', 'novel-home', 'manga-reader', 'novel-reader', 'novel-toc-drawer', 'novel-vol-drawer', 'modal-overlay', 'lightbox', 'login-view'];
     const obs = new MutationObserver(() => syncScrollLock());
     for (const id of ids) {
       const el = $(id);
@@ -5833,7 +5838,88 @@ function syncNovelAudioButton() {
   if (!btn) return;
   const matched = state.novelKind === 'drive' ? findMatchingAudiobookForNovel() : null;
   state.novelAudiobook = matched;
+  if (!matched) state.novelAudioMode = false;
   btn.classList.toggle('hidden', !matched);
+  btn.classList.toggle('active', Boolean(matched && state.novelAudioMode));
+}
+function unwrapNovelSentencesForAudio(rootEl) {
+  clearNovelAudioHighlight(); novelSentenceState.spans = []; novelSentenceState.totalChars = 0;
+  if (!rootEl) return;
+  rootEl.querySelectorAll('span.audio-sent').forEach((sp) => sp.replaceWith(document.createTextNode(sp.textContent || '')));
+  rootEl.normalize();
+}
+function toggleNovelAudioMode() {
+  const audioBook = state.novelAudiobook || findMatchingAudiobookForNovel();
+  if (!audioBook) { toast('找不到對應的有聲書'); return; }
+  state.novelAudiobook = audioBook;
+  state.novelAudioMode = !state.novelAudioMode;
+  syncNovelAudioButton();
+  if (state.novelAudioMode) {
+    wrapNovelSentencesForAudio($('novel-content'));
+    toast('🎧 有聲書模式已開啟，點擊句子即可播放');
+  } else {
+    stopAndCloseAudio();
+    unwrapNovelSentencesForAudio($('novel-content'));
+    toast('已關閉有聲書模式');
+  }
+}
+async function openNovelHome(series) {
+  if (!series || !series.primaryNovelBook) return;
+  state.novelHomeSeries = series; state.novelHomeBook = series.primaryNovelBook;
+  $('novel-home').classList.remove('hidden');
+  if ($('novel-home-body')) $('novel-home-body').scrollTop = 0;
+  await renderNovelHome();
+}
+function closeNovelHome() {
+  state.novelHomeSeq++; state.novelHomeSeries = null; state.novelHomeBook = null;
+  if ($('novel-home')) $('novel-home').classList.add('hidden');
+  if (maybeApplyPendingSwReload()) return;
+  renderActiveTab();
+}
+async function renderNovelHome() {
+  const ser = state.novelHomeSeries; const book = state.novelHomeBook;
+  const body = $('novel-home-body');
+  if (!ser || !book || !body) return;
+  const seq = ++state.novelHomeSeq;
+  const prog = state.progress[book.id] || null;
+  const hasProg = Boolean(prog && prog.total > 0);
+  if ($('novel-home-topbar-title')) $('novel-home-topbar-title').textContent = ser.title;
+  const metaKey = `${book.id}:${book.modifiedTime || ''}`;
+  const cached = novelMetaMemCache.get(metaKey);
+  let chapters = cached && Array.isArray(cached.chapters) ? cached.chapters : null;
+  const chHtml = (list) => !list ? '<div class="manga-loading">載入章節目錄中...</div>'
+    : list.map((ch, idx) => `<button class="chapter-row novel-home-ch-row ${prog && prog.chapter === idx ? 'last-read' : ''}" data-ch-idx="${idx}" type="button"><span>${escapeHtml(ch.title || `第 ${idx + 1} 章`)}</span><span class="chapter-date">${prog && prog.chapter === idx ? '上次看到' : ''}</span></button>`).join('');
+  body.innerHTML = `
+    <div class="detail-hero-wrap"><div class="detail-hero">
+      <img class="detail-cover" src="${escapeAttr(bookCoverURL(book))}" onerror="this.style.visibility='hidden'" />
+      <div class="detail-info"><div class="detail-title">${escapeHtml(ser.title)}</div>
+      <div class="detail-author">${hasProg ? `讀到第 ${(prog.chapter || 0) + 1} / ${prog.total} 章` : (chapters ? `共 ${chapters.length} 章` : '載入章節中...')}</div>
+      <div class="detail-tags"><span class="detail-tag">小說</span>${ser.hasAudiobook ? '<span class="novel-home-audio-tag">🎧 有聲書</span>' : ''}</div></div>
+    </div></div>
+    <div class="detail-inner">
+      <div class="detail-actions"><button id="btn-novel-home-continue" class="btn-primary" style="flex:1" type="button">${hasProg ? '▶ 繼續閱讀' : '▶ 開始閱讀'}</button><button id="btn-novel-home-fav" class="btn-secondary" type="button">${ser.variants.flatMap((v) => v.books.map((x) => x.book)).some((b) => b && favByKey.has(driveFavKey(b.id))) || state.favorites.some((f) => f.name === ser.title) ? '♥ 已收藏' : '♡ 收藏'}</button></div>
+      <div class="section-header"><span id="novel-home-ch-heading">章節目錄${chapters ? `（共 ${chapters.length} 章）` : ''}</span></div>
+      <div id="novel-home-ch-list" class="chapter-list">${chHtml(chapters)}</div>
+    </div>`;
+  $('btn-novel-home-continue').onclick = () => openDriveNovel(book);
+  $('btn-novel-home-fav').onclick = async () => { const fb = ser.variants.flatMap((v) => v.books.map((x) => x.book)).find((b) => b && favByKey.has(driveFavKey(b.id))) || book; await toggleDriveBookFavorite(fb, ser.title); renderNovelHome(); };
+  $('novel-home-ch-list').onclick = (e) => {
+    const row = e.target.closest('.novel-home-ch-row'); if (!row) return;
+    const idx = Number(row.dataset.chIdx);
+    openDriveNovel(book, { chapterIdx: idx, scrollPct: getSavedChapterPosition(book.id, idx) });
+  };
+  if (!chapters) {
+    try {
+      const opened = await api(novelOpenRequestURL(book));
+      if (seq !== state.novelHomeSeq) return;
+      chapters = opened.chapters || [];
+      novelMetaMemCache.set(metaKey, { title: opened.title || book.title, chapters });
+      if ($('novel-home-ch-heading')) $('novel-home-ch-heading').textContent = `章節目錄（共 ${chapters.length} 章）`;
+      if ($('novel-home-ch-list')) $('novel-home-ch-list').innerHTML = chHtml(chapters);
+    } catch (e) {
+      if (seq === state.novelHomeSeq && $('novel-home-ch-list')) $('novel-home-ch-list').innerHTML = `<div class="manga-loading">章節載入失敗：${escapeHtml(e.message)}</div>`;
+    }
+  }
 }
 
 function matchChapterToTrack(chapterTitle, chapterIdx, tracks) {
@@ -5946,7 +6032,7 @@ function wrapNovelSentencesForAudio(rootEl) {
 function syncNovelAudioSentenceHighlight({ forceScroll = false } = {}) {
   const el = getAudioEl();
   const reader = $('novel-reader');
-  if (!el || !reader || reader.classList.contains('hidden') || !state.novelAudiobook || !audioState.book ||
+  if (!state.novelAudioMode || !el || !reader || reader.classList.contains('hidden') || !state.novelAudiobook || !audioState.book ||
       audioState.book.id !== state.novelAudiobook.id || !Number.isFinite(el.duration) || el.duration <= 0 ||
       novelSentenceState.totalChars <= 0) { clearNovelAudioHighlight(); return; }
   const ch = state.novelChapters[state.novelChapterIdx] || null;
@@ -5957,9 +6043,19 @@ function syncNovelAudioSentenceHighlight({ forceScroll = false } = {}) {
   let idx = -1;
   if (audioState.timing) {
     const ts = timingSentenceByTime(audioState.timing, el.currentTime);
-    const want = String(ts.text || '').replace(/\s+/g, '');
-    idx = spans.findIndex((x) => x.text === want);
-    if (idx < 0) idx = spans.findIndex((x) => want && (x.text.startsWith(want) || want.startsWith(x.text)));
+    // v40: 用字元位置對位，不靠文字比對（OpenCC 轉換/重複句會讓文字比對失敗）。
+    // 閱讀器字數含章節標題等 timing 沒有的前綴，用總字數差估 offset。
+    const tTotal = Number(audioState.timing.totalChars) || 0;
+    if (tTotal > 0 && Number.isFinite(ts.charStart)) {
+      const offset = Math.max(0, novelSentenceState.totalChars - tTotal);
+      const target = ts.charStart + offset;
+      let lo = 0, hi = spans.length - 1; idx = 0;
+      while (lo <= hi) { const mid = (lo + hi) >> 1; if (spans[mid].start <= target) { idx = mid; lo = mid + 1; } else hi = mid - 1; }
+    } else {
+      const want = String(ts.text || '').replace(/\s+/g, '');
+      idx = spans.findIndex((x) => x.text === want);
+      if (idx < 0) idx = spans.findIndex((x) => want && (x.text.startsWith(want) || want.startsWith(x.text)));
+    }
   }
   if (idx < 0) {
     const charPos = Math.max(0, Math.min(1, el.currentTime / el.duration)) * novelSentenceState.totalChars;
@@ -6001,7 +6097,14 @@ async function handleNovelSentenceClick(sentEl) {
     const trackIndex = matchChapterToTrack(chapter ? chapter.title : '', state.novelChapterIdx, tracks);
     const timing = tracks[trackIndex] && tracks[trackIndex].timingUrl ? await fetchTimingByUrl(tracks[trackIndex].timingUrl) : null;
     if (timing) {
-      const sent = timingSentenceByText(timing, sentEl.textContent) || timingSentenceByChar(timing, Number(sentEl.dataset.charStart) || 0);
+      // v40: 優先用字元位置對位（扣掉標題等前綴 offset），文字比對作備援
+      const tTotal = Number(timing.totalChars) || 0;
+      let sent = null;
+      if (tTotal > 0 && total > 0) {
+        const offset = Math.max(0, total - tTotal);
+        sent = timingSentenceByChar(timing, Math.max(0, (Number(sentEl.dataset.charStart) || 0) - offset));
+      }
+      if (!sent) sent = timingSentenceByText(timing, sentEl.textContent) || timingSentenceByChar(timing, Number(sentEl.dataset.charStart) || 0);
       await openAudiobook(audioBook, { trackIndex, startSec: sent.start, autoplay: true });
     } else {
       await openAudiobook(audioBook, { trackIndex, startPct: pct, autoplay: true });
@@ -6057,7 +6160,7 @@ function initAudioModule() {
 
   const el = getAudioEl();
   if (!el) return;
-  if ($('novel-audiobook')) $('novel-audiobook').addEventListener('click', openAudiobookFromNovel);
+  if ($('novel-audiobook')) $('novel-audiobook').addEventListener('click', toggleNovelAudioMode);
 
   saveAudioRate(loadSavedAudioRate());
   bindMediaSessionHandlers();
