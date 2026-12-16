@@ -13,7 +13,7 @@
     window.__crBootT0 = performance.now();
     window.__crBootPromise = fetch('/api/bootstrap', { credentials: 'same-origin' }).catch(function () { return null; });
   </script>
-  <link rel="stylesheet" href="/app.css?v=35" />
+  <link rel="stylesheet" href="/app.css?v=40" />
 </head>
 <body>
   <!-- Persistent Opaque Top Status Bar Shield (prevents iOS 26 top blur bleed) -->
@@ -268,6 +268,15 @@
   </div>
 
   <!-- Online Series Detail Overlay -->
+  <div id="novel-home" class="reader-overlay detail-overlay hidden">
+    <div class="hud hud-top">
+      <button id="novel-home-close" class="hud-btn" type="button">‹ 書庫</button>
+      <div id="novel-home-topbar-title" class="hud-title">書籍首頁</div>
+      <div style="width:52px"></div>
+    </div>
+    <div id="novel-home-body" class="detail-body"></div>
+  </div>
+
   <div id="online-detail" class="reader-overlay detail-overlay hidden">
     <div class="hud hud-top">
       <button id="detail-close" class="hud-btn" type="button">‹ 返回</button>
@@ -453,6 +462,6 @@
 
   <input id="backup-file-input" type="file" accept="application/json,.json" class="hidden" />
   <div id="toast" class="toast hidden"></div>
-  <script src="/app.js?v=35"></script>
+  <script src="/app.js?v=40"></script>
 </body>
 </html>
