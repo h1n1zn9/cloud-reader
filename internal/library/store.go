@@ -1,6 +1,8 @@
 package library
 
 import (
+	"bytes"
+	"cloud-reader/internal/guard"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -129,6 +131,7 @@ func (s *Store) SetBooks(books []Book) error {
 		s.bookMap[b.ID] = b
 	}
 	idxCopy := s.index
+	defer guard.Lock(filepath.Join(s.dataDir, "library.json"))()
 	s.mu.Unlock()
 
 	return atomicWriteJSON(filepath.Join(s.dataDir, "library.json"), idxCopy)
@@ -164,11 +167,18 @@ func (s *Store) loadUserStateLocked(uid string) UserState {
 		return st
 	}
 	st := UserState{Progress: make(map[string]Progress)}
+	s.mu.Unlock()
+	unlock := guard.Lock(s.userStatePath(uid))
 	if b, err := os.ReadFile(s.userStatePath(uid)); err == nil {
 		var parsed UserState
 		if json.Unmarshal(b, &parsed) == nil && parsed.Progress != nil {
 			st = parsed
 		}
+	}
+	unlock()
+	s.mu.Lock()
+	if cur, ok := s.userStates[uid]; ok {
+		return cur
 	}
 	// Keep in-memory user cache bounded on 256MB containers
 	if len(s.userStates) > 32 {
@@ -214,6 +224,7 @@ func (s *Store) SaveUserProgress(uid string, p Progress) error {
 	for k, v := range st.Progress {
 		stCopy.Progress[k] = v
 	}
+	defer guard.Lock(s.userStatePath(uid))()
 	s.mu.Unlock()
 
 	dst := s.userStatePath(uid)
@@ -275,6 +286,7 @@ func (s *Store) ImportLegacyProgress(uid string) (int, error) {
 	for k, v := range st.Progress {
 		stCopy.Progress[k] = v
 	}
+	defer guard.Lock(s.userStatePath(uid))()
 	s.mu.Unlock()
 
 	dst := s.userStatePath(uid)
@@ -295,6 +307,7 @@ func (s *Store) SaveProgress(p Progress) error {
 	for k, v := range s.state.Progress {
 		stCopy.Progress[k] = v
 	}
+	defer guard.Lock(filepath.Join(s.dataDir, "state.json"))()
 	s.mu.Unlock()
 
 	return atomicWriteJSON(filepath.Join(s.dataDir, "state.json"), stCopy)
@@ -376,6 +389,7 @@ func (s *Store) ReadCoverCache(bookID string) ([]byte, string, bool) {
 	}
 	s.coverMemMu.Unlock()
 
+	defer guard.Lock(s.CoverCachePath(bookID))()
 	data, err := os.ReadFile(s.CoverCachePath(bookID))
 	if err != nil || len(data) == 0 {
 		return nil, "", false
@@ -393,9 +407,10 @@ func (s *Store) WriteCoverCache(bookID string, data []byte, contentType string) 
 	if len(data) == 0 || len(data) > 8<<20 {
 		return
 	}
+	defer guard.Lock(s.CoverCachePath(bookID))()
 	s.putCoverMem(bookID, data, contentType)
-	_ = os.WriteFile(s.CoverCachePath(bookID), data, 0o644)
-	_ = os.WriteFile(s.CoverMetaPath(bookID), []byte(contentType), 0o644)
+	_ = guard.Write(s.CoverCachePath(bookID), bytes.NewReader(data))
+	_ = guard.Write(s.CoverMetaPath(bookID), bytes.NewReader([]byte(contentType)))
 	s.scheduleCacheBudgetCheck()
 }
 
@@ -423,10 +438,11 @@ func (s *Store) ReadMetaCache(key string) ([]byte, bool) {
 }
 
 func (s *Store) WriteMetaCache(key string, data []byte) {
-	if len(data) == 0 || len(data) > 2<<20 {
+	if len(data) == 0 || len(data) > 4<<20 {
 		return
 	}
-	_ = os.WriteFile(s.metaCachePath(key), data, 0o644)
+	_ = guard.Write(s.metaCachePath(key), bytes.NewReader(data))
+	s.scheduleCacheBudgetCheck()
 }
 
 func (s *Store) scheduleCacheBudgetCheck() {
@@ -435,7 +451,12 @@ func (s *Store) scheduleCacheBudgetCheck() {
 		return
 	}
 	go func() {
-		defer s.evictRunning.Store(false)
+		defer func() {
+			s.evictRunning.Store(false)
+			if s.evictDirty.Load() {
+				s.scheduleCacheBudgetCheck()
+			}
+		}()
 		for s.evictDirty.Swap(false) {
 			s.enforceCacheBudget()
 		}
@@ -458,11 +479,6 @@ func (s *Store) enforceCacheBudget() {
 	if limit <= 0 {
 		return
 	}
-	coverDir := filepath.Join(s.cacheDir, "covers")
-	entries, err := os.ReadDir(coverDir)
-	if err != nil {
-		return
-	}
 	type item struct {
 		path string
 		size int64
@@ -470,20 +486,27 @@ func (s *Store) enforceCacheBudget() {
 	}
 	var files []item
 	var total int64
-	for _, e := range entries {
-		if e.IsDir() {
-			continue
+	for _, dir := range []string{"covers", "meta"} {
+		coverDir := filepath.Join(s.cacheDir, dir)
+		entries, _ := os.ReadDir(coverDir)
+		for _, e := range entries {
+			if filepath.Ext(e.Name()) == ".tmp" {
+				continue
+			}
+			if e.IsDir() {
+				continue
+			}
+			info, err := e.Info()
+			if err != nil {
+				continue
+			}
+			total += info.Size()
+			files = append(files, item{
+				path: filepath.Join(coverDir, e.Name()),
+				size: info.Size(),
+				mod:  info.ModTime(),
+			})
 		}
-		info, err := e.Info()
-		if err != nil {
-			continue
-		}
-		total += info.Size()
-		files = append(files, item{
-			path: filepath.Join(coverDir, e.Name()),
-			size: info.Size(),
-			mod:  info.ModTime(),
-		})
 	}
 	if total <= limit {
 		return
@@ -495,7 +518,16 @@ func (s *Store) enforceCacheBudget() {
 		if total <= limit*8/10 {
 			break
 		}
-		_ = os.Remove(f.path)
+		ext := filepath.Ext(f.path)
+		base := f.path[:len(f.path)-len(ext)]
+		if ext == ".ct" || ext == ".bin" {
+			unlock := guard.Lock(base + ".bin")
+			os.Remove(base + ".bin")
+			os.Remove(base + ".ct")
+			unlock()
+		} else {
+			os.Remove(f.path)
+		}
 		total -= f.size
 	}
 }

@@ -25,6 +25,10 @@ if (!env.PORT && env.SERVER_PORT) {
 
 console.log(`[Start] 啟動 ${binName} (arch=${process.arch}, PORT=${env.PORT || '3042'})...`);
 const child = spawn(binPath, [], { stdio: 'inherit', env });
+child.on('error', (err) => {
+  console.error('[Start] 啟動失敗', err.message);
+  process.exitCode = 1;
+});
 
 child.on('exit', (code, signal) => {
   console.log(`[Start] CloudReader 已結束 (code=${code}, signal=${signal})`);

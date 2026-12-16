@@ -4,6 +4,83 @@ import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import vm from 'node:vm';
+import dns from 'node:dns/promises';
+import { BlockList, isIP } from 'node:net';
+
+const undiciMod = await import('undici').catch(() => null);
+const UndiciAgent = undiciMod?.Agent || null;
+
+const blocked = new BlockList();
+for (const cidr of ['0.0.0.0/8','10.0.0.0/8','100.64.0.0/10','127.0.0.0/8',
+  '169.254.0.0/16','172.16.0.0/12','192.0.0.0/24','192.168.0.0/16',
+  '198.18.0.0/15','224.0.0.0/3','2002::/16','2001::/32']) {
+  const [addr, bits] = cidr.split('/');
+  blocked.addSubnet(addr, Number(bits), isIP(addr) === 6 ? 'ipv6' : 'ipv4');
+}
+async function publicAddresses(host) {
+  const addresses = await dns.lookup(host, {all:true});
+  for (const {address, family} of addresses) {
+    if ((family === 6 && !/^[23][0-9a-f]{3}:/i.test(address)) ||
+        blocked.check(address, family === 6 ? 'ipv6' : 'ipv4')) throw new Error('Non-public destination');
+  }
+  return addresses;
+}
+
+// Validate the addresses actually used by the socket, including after DNS changes.
+const dispatcher = UndiciAgent ? new UndiciAgent({ connect: {
+  lookup(host, opts, cb) {
+    publicAddresses(host).then(rows => opts.all ? cb(null, rows) : cb(null, rows[0].address, rows[0].family), cb);
+  }
+}}) : undefined;
+async function publicFetch(input, options) {
+  let url = new URL(input);
+  const headers = new Headers(options.headers);
+  for (let hop = 0; hop <= 8; hop++) {
+    if (!['http:', 'https:'].includes(url.protocol)) throw new Error('Invalid protocol');
+    await publicAddresses(url.hostname.replace(/^\[|\]$/g, ''));
+    const res = await fetch(url, {...options, headers, dispatcher, redirect:'manual'});
+    const location = res.headers.get('location');
+    if (!location || ![301,302,303,307,308].includes(res.status) || options.redirect === 'manual') return res;
+    await res.body?.cancel();
+    if (options.redirect === 'error') throw new Error('Redirect blocked');
+    const next = new URL(location, url);
+    if (next.origin !== url.origin) {
+      headers.delete('cookie');
+      headers.delete('authorization');
+    }
+    if (res.status === 303 || (res.status <= 302 && options.method === 'POST')) {
+      options = {...options, method:'GET', body:undefined};
+      headers.delete('content-type');
+      headers.delete('content-length');
+    }
+    url = next;
+  }
+  throw new Error('Too many redirects');
+}
+
+function sourceCookie(prefs, baseUrl, target) {
+  if (!prefs._cookie || !baseUrl) return '';
+  try {
+    const host = new URL(target).hostname;
+    const base = new URL(baseUrl).hostname.replace(/^www\./, '');
+    return host === base || host.endsWith('.' + base) ? prefs._cookie : '';
+  } catch { return ''; }
+}
+
+async function readBodyWithLimit(res, maxBytes = 8 * 1024 * 1024, controller) {
+  const chunks = [];
+  let size = 0;
+  if (res.body) for await (const chunk of res.body) {
+    size += chunk.byteLength;
+    if (size > maxBytes) {
+      controller?.abort();
+      throw new Error('Response too large');
+    }
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks, size);
+}
+
 
 const DEFAULT_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -276,7 +353,7 @@ function decodeBody(buf, contentType) {
 }
 
 // --- Mangayomi HTTP Client Bridge ---
-function createClientClass(cookieJar, customCookie, customUA) {
+function createClientClass(cookieJar, prefsMap, baseUrl) {
   return class Client {
     constructor(reqcopyWith) {
       this.reqcopyWith = reqcopyWith || {};
@@ -287,10 +364,11 @@ function createClientClass(cookieJar, customCookie, customUA) {
         if (v !== undefined && v !== null) merged[k] = String(v);
       }
       const hasUA = Object.keys(merged).some((k) => k.toLowerCase() === 'user-agent');
-      if (!hasUA) merged['User-Agent'] = customUA || DEFAULT_UA;
+      if (!hasUA) merged['User-Agent'] = prefsMap._userAgent || DEFAULT_UA;
 
       const jarCookie = cookieJar.getHeader(url);
       const cookieParts = [];
+      const customCookie = sourceCookie(prefsMap, baseUrl, url);
       if (customCookie) cookieParts.push(customCookie);
       if (jarCookie) cookieParts.push(jarCookie);
       const existingKey = Object.keys(merged).find((k) => k.toLowerCase() === 'cookie');
@@ -320,7 +398,7 @@ function createClientClass(cookieJar, customCookie, customUA) {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 25000);
       try {
-        const res = await fetch(url, {
+        const res = await publicFetch(url, {
           method,
           headers: merged,
           body: reqBody,
@@ -334,8 +412,7 @@ function createClientClass(cookieJar, customCookie, customUA) {
           cookieJar.setFromHeader(res.url || url, [res.headers.get('set-cookie')]);
         }
 
-        const arrBuf = await res.arrayBuffer();
-        const buf = Buffer.from(arrBuf);
+        const buf = await readBodyWithLimit(res, undefined, controller);
         const ct = res.headers.get('content-type') || '';
         const text = decodeBody(buf, ct);
 
@@ -380,6 +457,7 @@ function unpackJs(packed) {
   let [, p, aStr, cStr, kStr] = m;
   const a = parseInt(aStr, 10);
   let c = parseInt(cStr, 10);
+  if (!Number.isFinite(a) || a < 2 || a > 62 || c > 20000) return '';
   const k = kStr.split('|');
   const e = (n) =>
     (n < a ? '' : e(parseInt(n / a, 10))) +
@@ -567,9 +645,9 @@ class VDOMParser {
   }
 }
 
-function createVirtualWebview(cookieJar, customCookie, customUA) {
+function createVirtualWebview(cookieJar, prefsMap, baseUrl) {
   return async function evaluateJavascriptViaWebview(targetUrl, headers = {}, scripts = [], timeoutSec = 25) {
-    const ua = customUA || DEFAULT_UA;
+    const ua = prefsMap._userAgent || DEFAULT_UA;
     const makeHeaders = (urlStr, extra = {}) => {
       const h = { 'User-Agent': ua };
       for (const [k, v] of Object.entries(extra || {})) {
@@ -577,6 +655,7 @@ function createVirtualWebview(cookieJar, customCookie, customUA) {
       }
       const jarCookie = cookieJar.getHeader(urlStr);
       const parts = [];
+      const customCookie = sourceCookie(prefsMap, baseUrl, urlStr);
       if (customCookie) parts.push(customCookie);
       if (jarCookie) parts.push(jarCookie);
       const ckKey = Object.keys(h).find((k) => k.toLowerCase() === 'cookie');
@@ -590,113 +669,134 @@ function createVirtualWebview(cookieJar, customCookie, customUA) {
     let pageHtml = '';
     let finalUrl = targetUrl;
     try {
-      const res = await fetch(targetUrl, { headers: makeHeaders(targetUrl, headers), redirect: 'follow', signal: ctrl.signal });
+      const res = await publicFetch(targetUrl, { headers: makeHeaders(targetUrl, headers), redirect: 'follow', signal: ctrl.signal });
       if (typeof res.headers.getSetCookie === 'function') {
         cookieJar.setFromHeader(res.url || targetUrl, res.headers.getSetCookie());
       }
-      const buf = Buffer.from(await res.arrayBuffer());
+      const buf = await readBodyWithLimit(res, undefined, ctrl);
       pageHtml = decodeBody(buf, res.headers.get('content-type') || '');
       finalUrl = res.url || targetUrl;
     } finally {
       clearTimeout(t0);
     }
 
-    const parsedUrl = new URL(finalUrl);
-    const vdoc = new VDomDocument(pageHtml);
-
-    let resolved = false;
-    let resolveResp;
-    const respPromise = new Promise((res) => {
-      resolveResp = (val) => {
-        if (!resolved) {
-          resolved = true;
-          res(val);
-        }
-      };
-    });
-
-    const vFetch = async (input, init = {}) => {
-      const absUrl = new URL(String(input), finalUrl).href;
-      const mergedHeaders = makeHeaders(absUrl, init.headers || {});
-      if (!Object.keys(mergedHeaders).some((k) => k.toLowerCase() === 'referer')) {
-        mergedHeaders['Referer'] = parsedUrl.origin + '/';
-      }
-      const res = await fetch(absUrl, { ...init, headers: mergedHeaders, redirect: init.redirect || 'follow' });
-      if (typeof res.headers.getSetCookie === 'function') {
-        cookieJar.setFromHeader(res.url || absUrl, res.headers.getSetCookie());
-      }
-      return res;
-    };
-
-    const winObj = {
-      location: {
-        href: parsedUrl.href,
-        origin: parsedUrl.origin,
-        protocol: parsedUrl.protocol,
-        hostname: parsedUrl.hostname,
-        host: parsedUrl.host,
-        pathname: parsedUrl.pathname,
-        search: parsedUrl.search,
-        hash: parsedUrl.hash,
-      },
-      navigator: {
-        userAgent: ua,
-        platform: 'Win32',
-        language: 'zh-TW',
-      },
-      document: vdoc,
-      DOMParser: VDOMParser,
-      URL,
-      URLSearchParams,
-      AbortController,
-      fetch: vFetch,
-      setTimeout,
-      clearTimeout,
-      setInterval,
-      clearInterval,
-      atob: (s) => Buffer.from(String(s), 'base64').toString('binary'),
-      btoa: (s) => Buffer.from(String(s), 'binary').toString('base64'),
-      console: { log: () => {}, warn: () => {}, error: () => {} },
-      flutter_inappwebview: {
-        callHandler: (name, payload) => {
-          if (name === 'setResponse') {
-            resolveResp(typeof payload === 'string' ? payload : JSON.stringify(payload));
-          }
-          return Promise.resolve();
-        },
-      },
-    };
-    winObj.window = winObj;
-    winObj.self = winObj;
-    winObj.globalThis = winObj;
-
-    const wCtx = vm.createContext(winObj);
-    const scriptList = Array.isArray(scripts) ? scripts : [String(scripts || '')];
-    for (const sc of scriptList) {
-      if (!sc) continue;
-      try {
-        const ret = vm.runInContext(sc, wCtx, { timeout: 10000 });
-        if (ret && typeof ret.then === 'function') {
-          ret.catch(() => {});
-        }
-      } catch (_) {}
+    const timers = new Set();
+    function schedule(repeat, fn, delay, ...args) {
+      if (ctrl.signal.aborted) return;
+      const timer = (repeat ? setInterval : setTimeout)(() => {
+        if (!repeat) timers.delete(timer);
+        fn(...args);
+      }, delay);
+      timers.add(timer);
+      return timer;
     }
-
-    const waitMs = Math.min(Math.max(Number(timeoutSec) || 15, 5), 25) * 1000;
-    let raceTimer;
+    function clear(timer) {
+      if (timers.delete(timer)) clearTimeout(timer);
+    }
     try {
-      const out = await Promise.race([
-        respPromise,
-        new Promise((_, rej) => {
-          raceTimer = setTimeout(
-            () => rej(new Error('此來源觸發 Cloudflare / 瀏覽器驗證，請點 ⚙ Cookie 貼上瀏覽器 Cookie')),
-            waitMs
-          );
-        }),
-      ]);
-      return String(out ?? '');
+      const parsedUrl = new URL(finalUrl);
+      const vdoc = new VDomDocument(pageHtml);
+
+      let resolved = false;
+      let resolveResp;
+      const respPromise = new Promise((res) => {
+        resolveResp = (val) => {
+          if (!resolved) {
+            resolved = true;
+            res(val);
+          }
+        };
+      });
+
+      const vFetch = async (input, init = {}) => {
+        const absUrl = new URL(String(input), finalUrl).href;
+        const mergedHeaders = makeHeaders(absUrl, init.headers || {});
+        if (!Object.keys(mergedHeaders).some((k) => k.toLowerCase() === 'referer')) {
+          mergedHeaders['Referer'] = parsedUrl.origin + '/';
+        }
+        const res = await publicFetch(absUrl, { ...init, signal: AbortSignal.any([ctrl.signal, AbortSignal.timeout(15000), ...(init.signal ? [init.signal] : [])]), headers: mergedHeaders, redirect: init.redirect || 'follow' });
+        if (typeof res.headers.getSetCookie === 'function') {
+          cookieJar.setFromHeader(res.url || absUrl, res.headers.getSetCookie());
+        }
+        const buf = await readBodyWithLimit(res, undefined, ctrl);
+      const copy = new Response(res.body ? buf : null, {headers:res.headers, status:res.status, statusText:res.statusText});
+      Object.defineProperty(copy, 'url', {value:res.url});
+      return copy;
+      };
+
+      const winObj = {
+        location: {
+          href: parsedUrl.href,
+          origin: parsedUrl.origin,
+          protocol: parsedUrl.protocol,
+          hostname: parsedUrl.hostname,
+          host: parsedUrl.host,
+          pathname: parsedUrl.pathname,
+          search: parsedUrl.search,
+          hash: parsedUrl.hash,
+        },
+        navigator: {
+          userAgent: ua,
+          platform: 'Win32',
+          language: 'zh-TW',
+        },
+        document: vdoc,
+        DOMParser: VDOMParser,
+        URL,
+        URLSearchParams,
+        AbortController,
+        fetch: vFetch,
+        setTimeout: schedule.bind(null, false),
+      setInterval: schedule.bind(null, true),
+      clearInterval: clear,
+      clearTimeout: clear,
+        atob: (s) => Buffer.from(String(s), 'base64').toString('binary'),
+        btoa: (s) => Buffer.from(String(s), 'binary').toString('base64'),
+        console: { log: () => {}, warn: () => {}, error: () => {} },
+        flutter_inappwebview: {
+          callHandler: (name, payload) => {
+            if (name === 'setResponse') {
+              resolveResp(typeof payload === 'string' ? payload : JSON.stringify(payload));
+            }
+            return Promise.resolve();
+          },
+        },
+      };
+      winObj.window = winObj;
+      winObj.self = winObj;
+      winObj.globalThis = winObj;
+
+      const wCtx = vm.createContext(winObj);
+      const scriptList = Array.isArray(scripts) ? scripts : [String(scripts || '')];
+      for (const sc of scriptList) {
+        if (!sc) continue;
+        try {
+          const ret = vm.runInContext(sc, wCtx, { timeout: 10000 });
+          if (ret && typeof ret.then === 'function') {
+            ret.catch(() => {});
+          }
+        } catch (_) {}
+      }
+
+      const waitMs = Math.min(Math.max(Number(timeoutSec) || 15, 5), 25) * 1000;
+      let raceTimer;
+      try {
+        const out = await Promise.race([
+          respPromise,
+          new Promise((_, rej) => {
+            raceTimer = setTimeout(
+              () => rej(new Error('此來源觸發 Cloudflare / 瀏覽器驗證，請點 ⚙ Cookie 貼上瀏覽器 Cookie')),
+              waitMs
+            );
+          }),
+        ]);
+        return String(out ?? '');
+      } finally {
+        clearTimeout(raceTimer);
+      }
     } finally {
-      clearTimeout(raceTimer);
+      ctrl.abort();
+      timers.forEach(clear);
     }
   };
 }
@@ -711,11 +811,9 @@ function loadPlugin(sourceMeta, code, savedPrefs) {
     prefsMap.domain = '18comic.ink';
   }
   const cookieJar = new CookieJar();
-  const customCookie = prefsMap._cookie || '';
-  const customUA = prefsMap._userAgent || '';
 
-  const Client = createClientClass(cookieJar, customCookie, customUA);
-  const virtualWebview = createVirtualWebview(cookieJar, customCookie, customUA);
+  const Client = createClientClass(cookieJar, prefsMap, sourceMeta.baseUrl);
+  const virtualWebview = createVirtualWebview(cookieJar, prefsMap, sourceMeta.baseUrl);
   let defaultPrefLookup = null;
 
   class MProvider {
@@ -824,20 +922,20 @@ function loadPlugin(sourceMeta, code, savedPrefs) {
 const LV_INDEX_FILE = path.resolve(process.env.DATA_DIR || 'data', 'linovelib_index.json');
 let lvIndexCache = { fetchedAt: 0, items: [] };
 
-function loadLinovelibIndexFromDisk() {
+async function loadLinovelibIndexFromDisk() {
   if (lvIndexCache.items.length > 0) return;
   try {
-    if (fs.existsSync(LV_INDEX_FILE)) {
-      const parsed = JSON.parse(fs.readFileSync(LV_INDEX_FILE, 'utf8'));
-      if (parsed && Array.isArray(parsed.items) && parsed.items.length > 0) {
-        lvIndexCache = parsed;
-      }
-    }
+    const parsed = JSON.parse(await fs.promises.readFile(LV_INDEX_FILE, 'utf8'));
+    if (parsed && Array.isArray(parsed.items) && parsed.items.length > 0) lvIndexCache = parsed;
   } catch (_) {}
 }
 
-async function getLinovelibHotIndex() {
-  loadLinovelibIndexFromDisk();
+let lvIndexInflight;
+function getLinovelibHotIndex() {
+  return lvIndexInflight ??= refreshHotIndex().finally(() => { lvIndexInflight = null; });
+}
+async function refreshHotIndex() {
+  await loadLinovelibIndexFromDisk();
   const now = Date.now();
   // Keep disk-cached index fresh for 24 hours so searches stay instant across worker restarts!
   if (lvIndexCache.items.length > 0 && now - lvIndexCache.fetchedAt < 24 * 60 * 60 * 1000) {
@@ -856,15 +954,13 @@ async function getLinovelibHotIndex() {
     'https://tw.linovelib.com/top/lastupdate/2.html',
   ];
   const map = new Map();
-  await Promise.all(
-    urls.map(async (u) => {
+  for (let i = 0; i < urls.length; i += 2) {
+    if (i) await new Promise(resolve => setTimeout(resolve, 350));
+    await Promise.all(urls.slice(i, i + 2).map(async (u) => {
       try {
-        const ctrl = new AbortController();
-        const t = setTimeout(() => ctrl.abort(), 12000);
-        const res = await fetch(u, { headers: { 'User-Agent': DEFAULT_UA }, signal: ctrl.signal });
-        clearTimeout(t);
-        if (!res.ok) return;
-        const html = await res.text();
+        const res = await publicFetch(u, { headers: { 'User-Agent': DEFAULT_UA }, signal: AbortSignal.timeout(12000) });
+        if (!res.ok) return res.body?.cancel();
+        const html = (await readBodyWithLimit(res)).toString();
         const $ = cheerio.load(html);
         $('a[href*="/novel/"]').each((_, el) => {
           const href = $(el).attr('href') || '';
@@ -876,14 +972,16 @@ async function getLinovelibHotIndex() {
           map.set(id, name);
         });
       } catch (_) {}
-    })
-  );
+    }));
+  }
   const items = Array.from(map.entries()).map(([id, name]) => ({ id, name }));
   if (items.length > 0) {
     lvIndexCache = { fetchedAt: now, items };
     try {
-      fs.mkdirSync(path.dirname(LV_INDEX_FILE), { recursive: true });
-      fs.writeFileSync(LV_INDEX_FILE, JSON.stringify(lvIndexCache), 'utf8');
+      await fs.promises.mkdir(path.dirname(LV_INDEX_FILE), { recursive: true });
+      const tmp = LV_INDEX_FILE + '.' + process.pid + '.tmp';
+      await fs.promises.writeFile(tmp, JSON.stringify(lvIndexCache));
+      await fs.promises.rename(tmp, LV_INDEX_FILE);
     } catch (_) {}
   }
   return lvIndexCache.items;
@@ -922,11 +1020,12 @@ async function searchLinovelibPureHTTP(query, ext) {
   const ddgTask = (async () => {
     try {
       const u = 'https://html.duckduckgo.com/html/?q=' + encodeURIComponent('site:linovelib.com/novel ' + q);
-      const res = await fetch(u, {
+      const res = await publicFetch(u, {
+        signal: AbortSignal.timeout(10000),
         headers: { 'User-Agent': DEFAULT_UA, 'Accept-Language': 'zh-TW,zh;q=0.9' },
       });
-      if (res.status !== 200) return;
-      const html = await res.text();
+      if (res.status !== 200) return res.body?.cancel();
+      const html = (await readBodyWithLimit(res)).toString();
       const $ = cheerio.load(html);
       $('a.result__a').each((_, el) => {
         let href = $(el).attr('href') || '';
@@ -976,10 +1075,14 @@ async function handleRequest(req) {
     }
     entry = loadPlugin(source, code, prefs);
     pluginCache.set(cacheKey, entry);
-  } else if (prefs && typeof prefs === 'object') {
-    for (const [k, v] of Object.entries(prefs)) {
+  } else {
+    for (const key of Object.keys(entry.prefsMap)) {
+      if (!Object.hasOwn(prefs || {}, key)) delete entry.prefsMap[key];
+    }
+    for (const [k, v] of Object.entries(prefs || {})) {
       entry.prefsMap[k] = v;
     }
+    if (String(source.id) === '1827634465' && !entry.prefsMap.domain) entry.prefsMap.domain = '18comic.ink';
   }
   const { ext, prefsMap } = entry;
 
@@ -1031,7 +1134,7 @@ async function handleRequest(req) {
 
 // NDJSON RPC loop over stdin/stdout
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-rl.on('line', async (line) => {
+async function processLine(line) {
   if (!line.trim()) return;
   let req;
   try {
@@ -1048,4 +1151,12 @@ rl.on('line', async (line) => {
       JSON.stringify({ id: req.id, ok: false, error: e && e.message ? String(e.message) : String(e) }) + '\n'
     );
   }
-});
+}
+
+const running = new Set();
+for await (const line of rl) {
+  if (running.size >= 3) await Promise.race(running);
+  const task = processLine(line).finally(() => running.delete(task));
+  running.add(task);
+}
+await Promise.all(running);

@@ -73,6 +73,9 @@ func (r *RangeReaderAt) ReadAt(p []byte, off int64) (int, error) {
 		if n < len(p) && off+int64(n) >= r.size {
 			return n, io.EOF
 		}
+		if n < len(p) {
+			return n, io.ErrUnexpectedEOF
+		}
 		return n, nil
 	}
 
@@ -99,6 +102,9 @@ func (r *RangeReaderAt) ReadAt(p []byte, off int64) (int, error) {
 
 	if totalRead < len(p) && off+int64(totalRead) >= r.size {
 		return totalRead, io.EOF
+	}
+	if totalRead < len(p) {
+		return totalRead, io.ErrUnexpectedEOF
 	}
 	return totalRead, nil
 }

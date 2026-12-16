@@ -255,10 +255,10 @@ func GroupChaptersByVolume(chapters []ChapterInput) ([]VolumeGroup, bool) {
 // --- Leading Duplicate Title Deduplication ---
 
 var (
-	htmlTagStripRe    = regexp.MustCompile(`(?s)<[^>]+>`)
-	leadingWrapperRe  = regexp.MustCompile(`(?is)^(\s*(?:<(?:article|section|div|header)\b[^>]*>\s*)*)`)
-	leadingHeadingRe  = regexp.MustCompile(`(?is)^<(h[1-6]|p)\b[^>]*>(.*?)</(?:h[1-6]|p)>\s*`)
-	volPrefixStripRe  = regexp.MustCompile(`(?i)^(?:第\s*[0-9０-９零〇一二三四五六七八九十百兩两]+(?:\.[0-9]+)?\s*[卷巻冊册集部](?:[-－]?(?:上|中|下|前篇|後篇|后篇|完|after|before|extra|ex|sp|番外|外傳|外传))?|短篇集[0-9一二三四五六七八九十]*|外[傳传][0-9一二三四五六七八九十]*|番外篇?[0-9一二三四五六七八九十]*)\s+`)
+	htmlTagStripRe   = regexp.MustCompile(`(?s)<[^>]+>`)
+	leadingWrapperRe = regexp.MustCompile(`(?is)^(\s*(?:<(?:article|section|div|header)\b[^>]*>\s*)*)`)
+	leadingHeadingRe = regexp.MustCompile(`(?is)^<(h[1-6]|p)\b[^>]*>(.*?)</(?:h[1-6]|p)>\s*`)
+	volPrefixStripRe = regexp.MustCompile(`(?i)^(?:第\s*[0-9０-９零〇一二三四五六七八九十百兩两]+(?:\.[0-9]+)?\s*[卷巻冊册集部](?:[-－]?(?:上|中|下|前篇|後篇|后篇|完|after|before|extra|ex|sp|番外|外傳|外传))?|短篇集[0-9一二三四五六七八九十]*|外[傳传][0-9一二三四五六七八九十]*|番外篇?[0-9一二三四五六七八九十]*)\s+`)
 )
 
 func normalizeHeadingKey(s string) string {

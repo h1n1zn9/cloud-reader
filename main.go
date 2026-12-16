@@ -79,6 +79,8 @@ func main() {
 	archMgr := archiver.NewManager(cfg, srcMgr, func(ctx context.Context) {
 		_, _ = srv.ScanLibrary(ctx)
 	})
+	defer srv.Close()
+	defer archMgr.Close()
 	srv.SetArchiver(archMgr)
 
 	updChecker := sources.NewUpdateChecker(srcMgr, cfg.AutoCheckHours, archMgr.IsBusy)
@@ -89,7 +91,7 @@ func main() {
 		store.ReloadUserData()
 		srcMgr.ReloadUserData()
 		archMgr.ReloadHistory()
-	})
+	}, archMgr.IsBusy)
 	defer opsMgr.Close()
 	srv.SetOps(opsMgr)
 

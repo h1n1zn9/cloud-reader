@@ -151,8 +151,10 @@ func RenderMarkdownToHTML(md, bookID string) string {
 			continue
 		}
 		// Standalone image line
-		if m := mdImgRe.FindStringSubmatch(line); len(m) == 3 && strings.TrimSpace(mdImgRe.ReplaceAllString(line, "")) == "" {
-			sb.WriteString(renderMDImage(m[1], m[2], bookID) + "\n")
+		if matches := mdImgRe.FindAllStringSubmatch(line, -1); len(matches) > 0 && strings.TrimSpace(mdImgRe.ReplaceAllString(line, "")) == "" {
+			for _, m := range matches {
+				sb.WriteString(renderMDImage(m[1], m[2], bookID) + "\n")
+			}
 			continue
 		}
 		sb.WriteString("<p>" + formatMDInline(line, bookID) + "</p>\n")

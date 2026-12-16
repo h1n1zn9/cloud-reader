@@ -7,9 +7,12 @@ service-account.json
 *.key
 *.p12
 credentials*.json
-*secret*
-*token*
-*apikey*
+*secret*.json
+*token*.json
+*apikey*.json
+*.secret
+*.token
+*.apikey
 id_rsa*
 
 # JSON configs & runtime data (keep package manifests)
@@ -25,6 +28,9 @@ data_local/
 book/
 
 # Build outputs, binaries & caches
+bin/
+*.zip
+cloud-reader-linux-*
 dist/
 build/
 cloud-reader

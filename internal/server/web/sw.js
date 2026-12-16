@@ -1,5 +1,6 @@
-const SHELL_CACHE = 'cr-shell-v27';
-const APP_VERSION = '40';
+const SHELL_CACHE = 'cr-shell-v28';
+const APP_VERSION = '41';
+const VENDOR_CACHE = 'cr-vendor-v1';
 const MEDIA_CACHE = 'cr-media-v1';
 const OFFLINE_CACHE = 'cr-offline-v1';
 const SHELL_NET_TIMEOUT_MS = 1500;
@@ -8,7 +9,6 @@ const PRECACHE_ASSETS = [
   '/',
   `/app.css?v=${APP_VERSION}`,
   `/app.js?v=${APP_VERSION}`,
-  '/vendor/opencc.js',
   '/apple-touch-icon.png',
 ];
 
@@ -67,6 +67,7 @@ function isAutoCacheableBookMedia(pathname) {
     pathname.includes('/epub-asset/') ||
     pathname.includes('/md-asset/') ||
     pathname.includes('/manga/page/') ||
+    pathname.includes('/audio/timing/') ||
     pathname.includes('/novel/chapter/')
   );
 }
@@ -78,6 +79,7 @@ function isOfflineReadableAPI(pathname) {
       pathname.includes('/manga/page/') ||
       pathname.endsWith('/manga/pages') ||
       pathname.endsWith('/novel/meta') ||
+      pathname.includes('/audio/timing/') ||
       pathname.endsWith('/novel/open') ||
       pathname.includes('/novel/chapter/') ||
       pathname.includes('/epub-asset/') ||
@@ -91,7 +93,11 @@ function isOfflineReadableAPI(pathname) {
   return false;
 }
 
+let trimRunning = false, mediaWrites = 0;
 async function trimMediaCacheIfNeeded(cache) {
+  if (++mediaWrites < 15 || trimRunning) return;
+  mediaWrites = 0;
+  trimRunning = true;
   try {
     const keys = await cache.keys();
     if (keys.length > 400) {
@@ -99,6 +105,7 @@ async function trimMediaCacheIfNeeded(cache) {
       await Promise.all(drop.map((k) => cache.delete(k)));
     }
   } catch (_) {}
+  finally { trimRunning = false; }
 }
 
 self.addEventListener('fetch', (event) => {
@@ -109,6 +116,17 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
   if (url.pathname.includes('/audio/stream/')) return;
+  if (url.pathname === '/vendor/opencc.js') {
+    event.respondWith((async () => {
+      const cache = await caches.open(VENDOR_CACHE);
+      const hit = await cache.match(req);
+      if (hit) return hit;
+      const response = await fetch(req);
+      if (response.ok) await cache.put(req, response.clone()).catch(() => {});
+      return response;
+    })());
+    return;
+  }
 
   // 1. Versioned JS/CSS & Vendor bundles: Instant Cache-First (<3ms, 0 network RTT!)
   if (isImmutableStatic(url)) {
@@ -179,7 +197,7 @@ self.addEventListener('fetch', (event) => {
 
         const resp = await fetch(req);
         if (resp && resp.ok) {
-          mediaCache.put(req, resp.clone()).then(() => trimMediaCacheIfNeeded(mediaCache)).catch(() => {});
+          event.waitUntil(mediaCache.put(req, resp.clone()).then(() => trimMediaCacheIfNeeded(mediaCache)).catch(() => {}));
         }
         return resp;
       })()

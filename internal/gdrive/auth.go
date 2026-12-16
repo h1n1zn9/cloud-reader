@@ -103,6 +103,7 @@ func (tp *TokenProvider) ClientEmail() string {
 func (tp *TokenProvider) SetScope(scope string) {
 	tp.mu.Lock()
 	tp.scope = scope
+	tp.inflight = nil
 	tp.accessToken = ""
 	tp.mu.Unlock()
 }
@@ -126,29 +127,32 @@ func (tp *TokenProvider) Token(ctx context.Context) (string, error) {
 	}
 	call := &tokenCall{done: make(chan struct{})}
 	tp.inflight = call
+	scope := tp.scope
 	tp.mu.Unlock()
 
 	// Use a detached bounded context so one caller canceling doesn't fail coalesced waiters
 	reqCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	tok, exp, err := tp.fetchToken(reqCtx)
+	tok, exp, err := tp.fetchToken(reqCtx, scope)
 	cancel()
 
 	tp.mu.Lock()
-	if err == nil {
+	if err == nil && scope == tp.scope && tp.inflight == call {
 		tp.accessToken = tok
 		tp.expiry = exp
 	}
 	call.token = tok
 	call.err = err
-	tp.inflight = nil
+	if tp.inflight == call {
+		tp.inflight = nil
+	}
 	close(call.done)
 	tp.mu.Unlock()
 
 	return tok, err
 }
 
-func (tp *TokenProvider) fetchToken(ctx context.Context) (string, time.Time, error) {
-	assertion, err := tp.signJWT()
+func (tp *TokenProvider) fetchToken(ctx context.Context, scope string) (string, time.Time, error) {
+	assertion, err := tp.signJWT(scope)
 	if err != nil {
 		return "", time.Time{}, err
 	}
@@ -192,13 +196,13 @@ func (tp *TokenProvider) fetchToken(ctx context.Context) (string, time.Time, err
 	return tokenResp.AccessToken, exp, nil
 }
 
-func (tp *TokenProvider) signJWT() (string, error) {
+func (tp *TokenProvider) signJWT(scope string) (string, error) {
 	now := time.Now().Unix()
 	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256","typ":"JWT"}`))
 
 	claimsObj := map[string]any{
 		"iss":   tp.key.ClientEmail,
-		"scope": tp.scope,
+		"scope": scope,
 		"aud":   tp.key.TokenURI,
 		"iat":   now,
 		"exp":   now + 3600,
@@ -216,4 +220,12 @@ func (tp *TokenProvider) signJWT() (string, error) {
 		return "", fmt.Errorf("sign jwt: %w", err)
 	}
 	return signingInput + "." + base64.RawURLEncoding.EncodeToString(sig), nil
+}
+
+func (tp *TokenProvider) Invalidate(badToken string) {
+	tp.mu.Lock()
+	defer tp.mu.Unlock()
+	if tp.accessToken == badToken {
+		tp.accessToken = ""
+	}
 }

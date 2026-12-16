@@ -3,6 +3,7 @@ package reader
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 
@@ -20,13 +21,18 @@ func ListCBZPages(zc *ZipCache, book library.Book) ([]MangaPageInfo, []*zip.File
 	if err != nil {
 		return nil, nil, err
 	}
+	defer arch.Release()
 	pages, files := arch.CBZPages()
 	return pages, files, nil
 }
 
 // ReadZipFileBytes reads a ZIP entry into memory with exact pre-allocation when size is known.
 func ReadZipFileBytes(f *zip.File, maxBytes int64) ([]byte, string, error) {
-	rc, err := f.Open()
+	return (*CachedArchive)(nil).ReadEntryBytes(context.Background(), f, maxBytes)
+}
+
+func (a *CachedArchive) ReadEntryBytes(ctx context.Context, f *zip.File, maxBytes int64) ([]byte, string, error) {
+	rc, err := a.openEntry(ctx, f)
 	if err != nil {
 		return nil, "", err
 	}
@@ -36,7 +42,7 @@ func ReadZipFileBytes(f *zip.File, maxBytes int64) ([]byte, string, error) {
 		maxBytes = 32 << 20
 	}
 	initCap := int64(4096)
-	if f.UncompressedSize64 > 0 && int64(f.UncompressedSize64) <= maxBytes {
+	if f.UncompressedSize64 > 0 && f.UncompressedSize64 <= uint64(maxBytes) {
 		initCap = int64(f.UncompressedSize64)
 	}
 	buf := bytes.NewBuffer(make([]byte, 0, initCap))
@@ -49,7 +55,11 @@ func ReadZipFileBytes(f *zip.File, maxBytes int64) ([]byte, string, error) {
 // OpenZipFileStream opens a streaming reader for a ZIP entry so HTTP handlers can
 // pipe large manga pages and EPUB illustrations directly to the client with 32 KB RAM.
 func OpenZipFileStream(f *zip.File) (io.ReadCloser, string, int64, error) {
-	rc, err := f.Open()
+	return (*CachedArchive)(nil).OpenEntryStream(context.Background(), f)
+}
+
+func (a *CachedArchive) OpenEntryStream(ctx context.Context, f *zip.File) (io.ReadCloser, string, int64, error) {
+	rc, err := a.openEntry(ctx, f)
 	if err != nil {
 		return nil, "", 0, err
 	}

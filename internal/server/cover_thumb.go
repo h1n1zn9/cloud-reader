@@ -11,7 +11,7 @@ import (
 
 // Limit concurrent full-res cover decodes to protect 256MB containers against OOM spikes
 // when a user opens a brand-new shelf with dozens of uncached covers simultaneously.
-var coverThumbSem = make(chan struct{}, 2)
+var coverThumbSem = make(chan struct{}, 1)
 
 // makeCoverThumbnail shrinks large JPEG/PNG cover images to maxWidth=360px JPEG (q=82)
 // using pure Go stdlib with typed pixel fast-paths and fixed-point bilinear math
@@ -25,8 +25,15 @@ func makeCoverThumbnail(data []byte, contentType string) ([]byte, string) {
 		return data, contentType
 	}
 
+	const maxW = 360
+	cfg, format, e := image.DecodeConfig(bytes.NewReader(data))
+	if e != nil || cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > 12000 || cfg.Height > 12000 || cfg.Width*cfg.Height > 25000000 || (format == "jpeg" && cfg.Width <= maxW && len(data) <= 128<<10) {
+		return data, contentType
+	}
 	coverThumbSem <- struct{}{}
-	defer func() { <-coverThumbSem }()
+	defer func() {
+		<-coverThumbSem
+	}()
 
 	src, _, err := image.Decode(bytes.NewReader(data))
 	if err != nil {
@@ -38,7 +45,6 @@ func makeCoverThumbnail(data []byte, contentType string) ([]byte, string) {
 		return data, contentType
 	}
 
-	const maxW = 360
 	dw, dh := sw, sh
 	if sw > maxW {
 		dw = maxW
@@ -53,9 +59,9 @@ func makeCoverThumbnail(data []byte, contentType string) ([]byte, string) {
 	case *image.YCbCr:
 		scaleBilinearYCbCr(dst, img, bounds, sw, sh, dw, dh)
 	case *image.RGBA:
-		scaleBilinearRGBA(dst, img.Pix, img.Stride, bounds, sw, sh, dw, dh)
+		scaleBilinearRGBA(dst, img, bounds, sw, sh, dw, dh)
 	case *image.NRGBA:
-		scaleBilinearRGBA(dst, img.Pix, img.Stride, bounds, sw, sh, dw, dh)
+		scaleBilinearRGBA(dst, img, bounds, sw, sh, dw, dh)
 	default:
 		scaleBilinearGeneric(dst, src, bounds, sw, sh, dw, dh)
 	}
@@ -100,7 +106,27 @@ func precomputeAxis(dstLen, srcLen int) (i0, i1, w0, w1 []int) {
 	return
 }
 
-func scaleBilinearRGBA(dst *image.RGBA, srcPix []byte, srcStride int, bounds image.Rectangle, sw, sh, dw, dh int) {
+func scaleBilinearRGBA(dst *image.RGBA, src image.Image, bounds image.Rectangle, sw, sh, dw, dh int) {
+	var srcPix []byte
+	var srcStride int
+	straight := false
+	switch im := src.(type) {
+	case *image.NRGBA:
+		straight = true
+		srcPix = im.Pix[im.PixOffset(bounds.Min.X, bounds.Min.Y):]
+		srcStride = im.Stride
+	case *image.RGBA:
+		srcPix = im.Pix[im.PixOffset(bounds.Min.X, bounds.Min.Y):]
+		srcStride = im.Stride
+	}
+	white := func(i, c int) int {
+		a := int(srcPix[i+3])
+		v := int(srcPix[i+c])
+		if straight {
+			v = (v*a + 127) / 255
+		}
+		return v + 255 - a
+	}
 	x0s, x1s, wx0s, wx1s := precomputeAxis(dw, sw)
 	y0s, y1s, wy0s, wy1s := precomputeAxis(dh, sh)
 
@@ -123,9 +149,9 @@ func scaleBilinearRGBA(dst *image.RGBA, srcPix []byte, srcStride int, bounds ima
 			w11 := wx1 * wy1
 
 			di := dRow + x*4
-			dst.Pix[di+0] = uint8((int(srcPix[o00+0])*w00 + int(srcPix[o10+0])*w10 + int(srcPix[o01+0])*w01 + int(srcPix[o11+0])*w11) >> 16)
-			dst.Pix[di+1] = uint8((int(srcPix[o00+1])*w00 + int(srcPix[o10+1])*w10 + int(srcPix[o01+1])*w01 + int(srcPix[o11+1])*w11) >> 16)
-			dst.Pix[di+2] = uint8((int(srcPix[o00+2])*w00 + int(srcPix[o10+2])*w10 + int(srcPix[o01+2])*w01 + int(srcPix[o11+2])*w11) >> 16)
+			dst.Pix[di+0] = uint8((white(o00, 0)*w00 + white(o10, 0)*w10 + white(o01, 0)*w01 + white(o11, 0)*w11) >> 16)
+			dst.Pix[di+1] = uint8((white(o00, 1)*w00 + white(o10, 1)*w10 + white(o01, 1)*w01 + white(o11, 1)*w11) >> 16)
+			dst.Pix[di+2] = uint8((white(o00, 2)*w00 + white(o10, 2)*w10 + white(o01, 2)*w01 + white(o11, 2)*w11) >> 16)
 			dst.Pix[di+3] = 255
 		}
 	}
@@ -146,10 +172,10 @@ func scaleBilinearYCbCr(dst *image.RGBA, src *image.YCbCr, bounds image.Rectangl
 			sx0 := minX + x0s[x]
 			sx1 := minX + x1s[x]
 
-			r00, g00, b00 := ycbcrPixelRGB(src, sx0, sy0)
-			r10, g10, b10 := ycbcrPixelRGB(src, sx1, sy0)
-			r01, g01, b01 := ycbcrPixelRGB(src, sx0, sy1)
-			r11, g11, b11 := ycbcrPixelRGB(src, sx1, sy1)
+			luma00, cb00, cr00 := ycbcrComponents(src, sx0, sy0)
+			luma10, cb10, cr10 := ycbcrComponents(src, sx1, sy0)
+			luma01, cb01, cr01 := ycbcrComponents(src, sx0, sy1)
+			luma11, cb11, cr11 := ycbcrComponents(src, sx1, sy1)
 
 			wx0, wx1 := wx0s[x], wx1s[x]
 			w00 := wx0 * wy0
@@ -158,19 +184,19 @@ func scaleBilinearYCbCr(dst *image.RGBA, src *image.YCbCr, bounds image.Rectangl
 			w11 := wx1 * wy1
 
 			di := dRow + x*4
-			dst.Pix[di+0] = uint8((r00*w00 + r10*w10 + r01*w01 + r11*w11) >> 16)
-			dst.Pix[di+1] = uint8((g00*w00 + g10*w10 + g01*w01 + g11*w11) >> 16)
-			dst.Pix[di+2] = uint8((b00*w00 + b10*w10 + b01*w01 + b11*w11) >> 16)
+			yy := uint8((luma00*w00 + luma10*w10 + luma01*w01 + luma11*w11) >> 16)
+			cb := uint8((cb00*w00 + cb10*w10 + cb01*w01 + cb11*w11) >> 16)
+			cr := uint8((cr00*w00 + cr10*w10 + cr01*w01 + cr11*w11) >> 16)
+			dst.Pix[di], dst.Pix[di+1], dst.Pix[di+2] = color.YCbCrToRGB(yy, cb, cr)
 			dst.Pix[di+3] = 255
 		}
 	}
 }
 
-func ycbcrPixelRGB(src *image.YCbCr, x, y int) (int, int, int) {
+func ycbcrComponents(src *image.YCbCr, x, y int) (int, int, int) {
 	yi := src.YOffset(x, y)
 	ci := src.COffset(x, y)
-	r, g, b := color.YCbCrToRGB(src.Y[yi], src.Cb[ci], src.Cr[ci])
-	return int(r), int(g), int(b)
+	return int(src.Y[yi]), int(src.Cb[ci]), int(src.Cr[ci])
 }
 
 func scaleBilinearGeneric(dst *image.RGBA, src image.Image, bounds image.Rectangle, sw, sh, dw, dh int) {

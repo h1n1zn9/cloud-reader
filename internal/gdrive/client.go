@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -93,6 +94,7 @@ func isRetryableStatus(code int) bool {
 }
 
 func (c *Client) doAuthedRetryWith(ctx context.Context, hc *http.Client, buildReq func() (*http.Request, error)) (*http.Response, error) {
+	refreshed := false
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
 		req, err := buildReq()
@@ -101,6 +103,13 @@ func (c *Client) doAuthedRetryWith(ctx context.Context, hc *http.Client, buildRe
 		}
 		resp, err := c.doAuthedWith(ctx, hc, req)
 		if err == nil {
+			if resp.StatusCode == 401 && !refreshed {
+				resp.Body.Close()
+				c.tokens.Invalidate(strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer "))
+				refreshed = true
+				attempt--
+				continue
+			}
 			if !isRetryableStatus(resp.StatusCode) || attempt == 2 {
 				return resp, nil
 			}
@@ -157,7 +166,7 @@ func (c *Client) ListChildren(ctx context.Context, folderID string) ([]FileMeta,
 
 	for {
 		params := url.Values{}
-		params.Set("q", fmt.Sprintf("'%s' in parents and trashed = false", folderID))
+		params.Set("q", fmt.Sprintf("'%s' in parents and trashed = false", strings.NewReplacer("\\", "\\\\", "'", "\\'").Replace(folderID)))
 		params.Set("fields", "nextPageToken,files(id,name,mimeType,size,modifiedTime,shortcutDetails)")
 		params.Set("pageSize", "1000")
 		params.Set("supportsAllDrives", "true")
@@ -201,6 +210,9 @@ func (c *Client) ListChildren(ctx context.Context, folderID string) ([]FileMeta,
 
 // FetchRange fetches [start, end] inclusive bytes of a Google Drive file.
 func (c *Client) FetchRange(ctx context.Context, fileID string, start, end int64) ([]byte, error) {
+	if start < 0 || end < start || end-start == 1<<63-1 {
+		return nil, fmt.Errorf("invalid byte range")
+	}
 	u := fmt.Sprintf("https://www.googleapis.com/drive/v3/files/%s?alt=media&supportsAllDrives=true",
 		url.PathEscape(fileID))
 	rangeHdr := "bytes=" + strconv.FormatInt(start, 10) + "-" + strconv.FormatInt(end, 10)
@@ -218,6 +230,9 @@ func (c *Client) FetchRange(ctx context.Context, fileID string, start, end int64
 	}
 	defer resp.Body.Close()
 
+	if start > 0 && resp.StatusCode == 200 {
+		return nil, fmt.Errorf("drive ignored range")
+	}
 	if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return nil, fmt.Errorf("drive range error (%d): %s", resp.StatusCode, string(errBody))
@@ -232,7 +247,7 @@ func (c *Client) FetchRange(ctx context.Context, fileID string, start, end int64
 		wantCap = 64 * 1024
 	}
 	buf := bytes.NewBuffer(make([]byte, 0, wantCap))
-	if _, err := io.Copy(buf, resp.Body); err != nil {
+	if _, err := io.Copy(buf, io.LimitReader(resp.Body, end-start+1)); err != nil {
 		return nil, err
 	}
 	data := buf.Bytes()
@@ -245,11 +260,7 @@ func (c *Client) FetchRange(ctx context.Context, fileID string, start, end int64
 func (c *Client) OpenStream(ctx context.Context, fileID string) (io.ReadCloser, string, int64, error) {
 	u := fmt.Sprintf("https://www.googleapis.com/drive/v3/files/%s?alt=media&supportsAllDrives=true",
 		url.PathEscape(fileID))
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	if err != nil {
-		return nil, "", 0, err
-	}
-	resp, err := c.doAuthed(ctx, req)
+	resp, err := c.doAuthedRetryWith(ctx, c.streamClient, func() (*http.Request, error) { return http.NewRequestWithContext(ctx, http.MethodGet, u, nil) })
 	if err != nil {
 		return nil, "", 0, err
 	}
@@ -282,6 +293,7 @@ func (c *Client) OpenRangeStream(ctx context.Context, fileID, rangeHeader string
 	if rangeHeader != "" {
 		c.rangeCalls.Add(1)
 	}
+	resp.Body = &countBody{resp.Body, c}
 	return resp, nil
 }
 
@@ -348,4 +360,15 @@ func (c *Client) MoveAndRenameFile(ctx context.Context, fileID, oldParentID, new
 		return fmt.Errorf("move/rename (%d): %s", resp.StatusCode, string(raw))
 	}
 	return nil
+}
+
+type countBody struct {
+	io.ReadCloser
+	c *Client
+}
+
+func (b *countBody) Read(p []byte) (int, error) {
+	n, e := b.ReadCloser.Read(p)
+	b.c.rangeBytes.Add(int64(n))
+	return n, e
 }

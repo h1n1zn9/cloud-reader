@@ -2,6 +2,8 @@ package sources
 
 import (
 	"bufio"
+	"bytes"
+	"cloud-reader/internal/guard"
 	"context"
 	"encoding/json"
 	"errors"
@@ -90,7 +92,7 @@ type Manager struct {
 	favorites     map[string]Favorite       // legacy global favorites (data/favorites.json)
 	categories    []string                  // legacy global categories (data/categories.json)
 	hasLegacyCats bool
-	userShelves   map[string]*userShelf     // bounded per-user cache (data/users/<uid>/)
+	userShelves   map[string]*userShelf // bounded per-user cache (data/users/<uid>/)
 
 	// On-demand Node.js runner subprocess (auto-exits after 90s idle -> 0 MB RAM!)
 	procMu        sync.Mutex
@@ -100,6 +102,7 @@ type Manager struct {
 	loadedPlugins map[string]bool // tracks source.id:version already compiled in current runner process
 	nextReqID     atomic.Int64
 	idleTimer     *time.Timer
+	exited        chan struct{}
 	active        atomic.Bool
 
 	// Short-term bounded LRU cache (5 min, max 30 entries) + singleflight for browse/detail
@@ -286,6 +289,7 @@ func (m *Manager) SetRepoURLs(urls []string) error {
 	}
 	m.mu.Lock()
 	m.repoURLs = clean
+	defer guard.Lock(filepath.Join(m.dataDir, "sources_repos.json"))()
 	m.mu.Unlock()
 	return writeJSONFile(filepath.Join(m.dataDir, "sources_repos.json"), clean)
 }
@@ -307,6 +311,7 @@ func (m *Manager) GetSource(id int64) (SourceMeta, bool) {
 
 func (m *Manager) RefreshCatalog(ctx context.Context) (int, error) {
 	repos := m.GetRepoURLs()
+	success := false
 	var merged []SourceMeta
 	seen := make(map[int64]bool)
 
@@ -317,21 +322,22 @@ func (m *Manager) RefreshCatalog(ctx context.Context) (int, error) {
 		}
 		resp, err := m.httpClient.Do(req)
 		if err != nil {
-			return 0, fmt.Errorf("fetch %s: %w", repoURL, err)
+			continue
 		}
 		body, err := io.ReadAll(io.LimitReader(resp.Body, 10<<20))
 		resp.Body.Close()
 		if err != nil {
-			return 0, err
+			continue
 		}
 		if resp.StatusCode != http.StatusOK {
-			return 0, fmt.Errorf("repo %s returned HTTP %d", repoURL, resp.StatusCode)
+			continue
 		}
 
 		var items []SourceMeta
 		if err := json.Unmarshal(body, &items); err != nil {
-			return 0, fmt.Errorf("parse repo %s: %w", repoURL, err)
+			continue
 		}
+		success = true
 		for _, it := range items {
 			// Support JS plugins (sourceCodeLanguage == 1) for manga (0) and novel (2)
 			if it.SourceCodeLanguage != 1 || (it.ItemType != 0 && it.ItemType != 2) || it.SourceCodeURL == "" {
@@ -346,6 +352,9 @@ func (m *Manager) RefreshCatalog(ctx context.Context) (int, error) {
 		}
 	}
 
+	if !success && len(repos) > 0 {
+		return 0, errors.New("all repositories failed")
+	}
 	for _, b := range builtinSources {
 		if !seen[b.ID] {
 			seen[b.ID] = true
@@ -359,6 +368,7 @@ func (m *Manager) RefreshCatalog(ctx context.Context) (int, error) {
 	for _, s := range merged {
 		m.sourceMap[s.ID] = s
 	}
+	defer guard.Lock(filepath.Join(m.dataDir, "sources_catalog.json"))()
 	m.mu.Unlock()
 
 	if err := writeJSONFile(filepath.Join(m.dataDir, "sources_catalog.json"), merged); err != nil {
@@ -409,7 +419,7 @@ func (m *Manager) getPluginCode(ctx context.Context, src SourceMeta, forceRefres
 	if err != nil {
 		return "", err
 	}
-	_ = os.WriteFile(cacheFile, body, 0o644)
+	_ = guard.Write(cacheFile, bytes.NewReader(body))
 	return string(body), nil
 }
 
@@ -443,6 +453,7 @@ func (m *Manager) SavePrefs(sourceID int64, updates map[string]any) error {
 		}
 		copyAll[sid] = inner
 	}
+	defer guard.Lock(filepath.Join(m.dataDir, "source_prefs.json"))()
 	m.mu.Unlock()
 	return writeJSONFile(filepath.Join(m.dataDir, "source_prefs.json"), copyAll)
 }
@@ -617,6 +628,7 @@ func (m *Manager) ImportLegacyShelf(uid string) (int, int, error) {
 	favCopy := cloneFavoriteMap(sh.favorites)
 	catCopy := append([]string(nil), sh.categories...)
 	writeCats := catImported > 0 || m.hasLegacyCats
+	defer guard.Lock(m.userFavoritesPath(uid))()
 	m.mu.Unlock()
 
 	if err := writeJSONFile(m.userFavoritesPath(uid), favCopy); err != nil {
@@ -654,6 +666,9 @@ func (m *Manager) ListUserFavorites(uid string) []Favorite {
 	out := make([]Favorite, 0, len(sh.favorites))
 	for _, f := range sh.favorites {
 		out = append(out, cloneFavorite(f))
+	}
+	if initFavs != nil || initCats != nil {
+		defer guard.Lock(m.userFavoritesPath(uid))()
 	}
 	m.mu.Unlock()
 	m.persistInitShelf(uid, initFavs, initCats)
@@ -718,6 +733,7 @@ func (m *Manager) SaveUserFavorite(uid string, fav Favorite) error {
 	fav = normalizeFavoriteForSave(fav, existing, hasExisting)
 	sh.favorites[fav.Key] = fav
 	copyMap := cloneFavoriteMap(sh.favorites)
+	defer guard.Lock(m.userFavoritesPath(uid))()
 	m.mu.Unlock()
 	if initCats != nil {
 		_ = writeJSONFile(m.userCategoriesPath(uid), initCats)
@@ -736,6 +752,7 @@ func (m *Manager) DeleteUserFavorite(uid, key string) error {
 	sh, _, initCats := m.loadUserShelfLocked(uid)
 	delete(sh.favorites, key)
 	copyMap := cloneFavoriteMap(sh.favorites)
+	defer guard.Lock(m.userFavoritesPath(uid))()
 	m.mu.Unlock()
 	if initCats != nil {
 		_ = writeJSONFile(m.userCategoriesPath(uid), initCats)
@@ -754,6 +771,9 @@ func (m *Manager) MarkUserFavoriteSeen(uid, key string, totalChapters int, lates
 	sh, initFavs, initCats := m.loadUserShelfLocked(uid)
 	fav, ok := sh.favorites[key]
 	if !ok {
+		if initFavs != nil || initCats != nil {
+			defer guard.Lock(m.userFavoritesPath(uid))()
+		}
 		m.mu.Unlock()
 		m.persistInitShelf(uid, initFavs, initCats)
 		return nil
@@ -770,6 +790,7 @@ func (m *Manager) MarkUserFavoriteSeen(uid, key string, totalChapters int, lates
 	fav.UnreadCount = 0
 	sh.favorites[key] = fav
 	copyMap := cloneFavoriteMap(sh.favorites)
+	defer guard.Lock(m.userFavoritesPath(uid))()
 	m.mu.Unlock()
 	if initCats != nil {
 		_ = writeJSONFile(m.userCategoriesPath(uid), initCats)
@@ -788,6 +809,9 @@ func (m *Manager) UpdateUserFavoriteCheckResult(uid, key string, totalChapters i
 	sh, initFavs, initCats := m.loadUserShelfLocked(uid)
 	fav, ok := sh.favorites[key]
 	if !ok {
+		if initFavs != nil || initCats != nil {
+			defer guard.Lock(m.userFavoritesPath(uid))()
+		}
 		m.mu.Unlock()
 		m.persistInitShelf(uid, initFavs, initCats)
 		return 0, nil
@@ -809,6 +833,7 @@ func (m *Manager) UpdateUserFavoriteCheckResult(uid, key string, totalChapters i
 	fav.LastCheckedAt = time.Now().UTC()
 	sh.favorites[key] = fav
 	copyMap := cloneFavoriteMap(sh.favorites)
+	defer guard.Lock(m.userFavoritesPath(uid))()
 	m.mu.Unlock()
 	if initCats != nil {
 		_ = writeJSONFile(m.userCategoriesPath(uid), initCats)
@@ -836,6 +861,9 @@ func (m *Manager) GetUserCategories(uid string) []string {
 	sh, initFavs, initCats := m.loadUserShelfLocked(uid)
 	out := make([]string, len(sh.categories))
 	copy(out, sh.categories)
+	if initFavs != nil || initCats != nil {
+		defer guard.Lock(m.userFavoritesPath(uid))()
+	}
 	m.mu.Unlock()
 	m.persistInitShelf(uid, initFavs, initCats)
 	return out
@@ -852,6 +880,7 @@ func (m *Manager) SaveUserCategories(uid string, cats []string) error {
 	m.mu.Lock()
 	sh, initFavs, _ := m.loadUserShelfLocked(uid)
 	sh.categories = clean
+	defer guard.Lock(m.userFavoritesPath(uid))()
 	m.mu.Unlock()
 	if initFavs != nil {
 		_ = writeJSONFile(m.userFavoritesPath(uid), initFavs)
@@ -885,6 +914,7 @@ func (m *Manager) SaveFavorite(fav Favorite) error {
 	fav = normalizeFavoriteForSave(fav, existing, hasExisting)
 	m.favorites[fav.Key] = fav
 	copyMap := cloneFavoriteMap(m.favorites)
+	defer guard.Lock(filepath.Join(m.dataDir, "favorites.json"))()
 	m.mu.Unlock()
 	return writeJSONFile(filepath.Join(m.dataDir, "favorites.json"), copyMap)
 }
@@ -909,6 +939,7 @@ func (m *Manager) MarkFavoriteSeen(key string, totalChapters int, latestChapter 
 	fav.UnreadCount = 0
 	m.favorites[key] = fav
 	copyMap := cloneFavoriteMap(m.favorites)
+	defer guard.Lock(filepath.Join(m.dataDir, "favorites.json"))()
 	m.mu.Unlock()
 	return writeJSONFile(filepath.Join(m.dataDir, "favorites.json"), copyMap)
 }
@@ -939,6 +970,7 @@ func (m *Manager) UpdateFavoriteCheckResult(key string, totalChapters int, lates
 	fav.LastCheckedAt = time.Now().UTC()
 	m.favorites[key] = fav
 	copyMap := cloneFavoriteMap(m.favorites)
+	defer guard.Lock(filepath.Join(m.dataDir, "favorites.json"))()
 	m.mu.Unlock()
 	return unread, writeJSONFile(filepath.Join(m.dataDir, "favorites.json"), copyMap)
 }
@@ -956,6 +988,7 @@ func (m *Manager) SaveCategories(cats []string) error {
 	m.mu.Lock()
 	m.categories = clean
 	m.hasLegacyCats = true
+	defer guard.Lock(filepath.Join(m.dataDir, "categories.json"))()
 	m.mu.Unlock()
 	return writeJSONFile(filepath.Join(m.dataDir, "categories.json"), clean)
 }
@@ -964,6 +997,7 @@ func (m *Manager) DeleteFavorite(key string) error {
 	m.mu.Lock()
 	delete(m.favorites, key)
 	copyMap := cloneFavoriteMap(m.favorites)
+	defer guard.Lock(filepath.Join(m.dataDir, "favorites.json"))()
 	m.mu.Unlock()
 	return writeJSONFile(filepath.Join(m.dataDir, "favorites.json"), copyMap)
 }
@@ -984,7 +1018,12 @@ func (m *Manager) ensureRunnerLocked() error {
 		maxOldSpace = "96"
 	}
 	cmd := exec.Command("node", "--max-old-space-size="+maxOldSpace, m.runnerPath)
-	cmd.Env = append(os.Environ(), "DATA_DIR="+m.dataDir)
+	cmd.Env = []string{"DATA_DIR=" + m.dataDir}
+	for _, k := range []string{"PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "COMSPEC", "TEMP", "TMP", "NODE_ENV", "TZ", "NODE_MAX_OLD_SPACE_MB"} {
+		if v, ok := os.LookupEnv(k); ok {
+			cmd.Env = append(cmd.Env, k+"="+v)
+		}
+	}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return err
@@ -1004,7 +1043,8 @@ func (m *Manager) ensureRunnerLocked() error {
 	m.active.Store(true)
 	log.Printf("[Sources] 按需啟動輕量 JS 插件引擎 (PID %d, max-old-space=%sMB)", cmd.Process.Pid, maxOldSpace)
 
-	go m.readLoop(cmd, stdout)
+	m.exited = make(chan struct{})
+	go m.readLoop(cmd, stdout, m.exited)
 	m.resetIdleTimerLocked()
 	return nil
 }
@@ -1013,13 +1053,30 @@ func (m *Manager) resetIdleTimerLocked() {
 	if m.idleTimer != nil {
 		m.idleTimer.Stop()
 	}
-	m.idleTimer = time.AfterFunc(90*time.Second, func() {
-		m.ShutdownRunner()
+	var timer *time.Timer
+	timer = time.AfterFunc(90*time.Second, func() {
+		m.procMu.Lock()
+		if timer != m.idleTimer {
+			m.procMu.Unlock()
+			return
+		}
+		if len(m.pending) > 0 {
+			m.resetIdleTimerLocked()
+			m.procMu.Unlock()
+			return
+		}
+		m.shutdownLocked()
 	})
+	m.idleTimer = timer
 }
 
 func (m *Manager) ShutdownRunner() {
 	m.procMu.Lock()
+	m.shutdownLocked()
+}
+
+func (m *Manager) shutdownLocked() {
+	exited := m.exited
 	cmd := m.cmd
 	stdin := m.stdin
 	m.cmd = nil
@@ -1045,11 +1102,12 @@ func (m *Manager) ShutdownRunner() {
 	if cmd != nil && cmd.Process != nil {
 		log.Printf("[Sources] 插件引擎閒置休眠，釋放記憶體 (PID %d)", cmd.Process.Pid)
 		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
+		<-exited
 	}
 }
 
-func (m *Manager) readLoop(cmd *exec.Cmd, stdout io.Reader) {
+func (m *Manager) readLoop(cmd *exec.Cmd, stdout io.Reader, exited chan struct{}) {
+	defer close(exited)
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 64*1024), 16*1024*1024) // up to 16MB response line
 	for scanner.Scan() {
@@ -1062,9 +1120,16 @@ func (m *Manager) readLoop(cmd *exec.Cmd, stdout io.Reader) {
 			continue
 		}
 		m.procMu.Lock()
+		if cmd != m.cmd {
+			m.procMu.Unlock()
+			continue
+		}
 		ch, ok := m.pending[resp.ID]
 		if ok {
 			delete(m.pending, resp.ID)
+			if len(m.pending) == 0 {
+				m.resetIdleTimerLocked()
+			}
 		}
 		m.procMu.Unlock()
 		if ok {
@@ -1073,6 +1138,10 @@ func (m *Manager) readLoop(cmd *exec.Cmd, stdout io.Reader) {
 	}
 
 	m.procMu.Lock()
+	if err := scanner.Err(); err != nil {
+		log.Printf("runner scanner: %v", err)
+		cmd.Process.Kill()
+	}
 	if m.cmd == cmd {
 		m.cmd = nil
 		m.stdin = nil
@@ -1271,11 +1340,11 @@ func IsSafeExternalURL(raw string) (*url.URL, error) {
 		return nil, errors.New("only http/https allowed")
 	}
 	host := u.Hostname()
-	if host == "" || strings.EqualFold(host, "localhost") {
+	if u.User != nil || host == "" || strings.EqualFold(host, "localhost") {
 		return nil, errors.New("disallowed host")
 	}
 	if ip := net.ParseIP(host); ip != nil {
-		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+		if !SafeIP(ip) {
 			return nil, errors.New("private IP disallowed")
 		}
 	}
@@ -1312,7 +1381,9 @@ func (m *Manager) ProxyImage(w http.ResponseWriter, r *http.Request) {
 		if sid, err := strconv.ParseInt(sourceIDStr, 10, 64); err == nil {
 			prefs := m.GetPrefs(sid)
 			if c, ok := prefs["_cookie"].(string); ok && c != "" {
-				cookie = c
+				if src, ok := m.GetSource(sid); ok && SameDomain(src.BaseURL, target) {
+					cookie = c
+				}
 			}
 			if ua == "" {
 				if uas, ok := prefs["_userAgent"].(string); ok && uas != "" {
@@ -1338,7 +1409,7 @@ func (m *Manager) ProxyImage(w http.ResponseWriter, r *http.Request) {
 	}
 	req.Header.Set("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
 
-	resp, err := m.httpClient.Do(req)
+	resp, err := FetchMedia(req)
 	if err != nil {
 		http.Error(w, "upstream error: "+err.Error(), http.StatusBadGateway)
 		return
@@ -1346,21 +1417,37 @@ func (m *Manager) ProxyImage(w http.ResponseWriter, r *http.Request) {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
+		io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		http.Error(w, fmt.Sprintf("upstream status %d", resp.StatusCode), resp.StatusCode)
 		return
 	}
 
-	ct := resp.Header.Get("Content-Type")
-	if ct == "" {
-		ct = "image/jpeg"
+	body := io.Reader(resp.Body)
+	ct := strings.ToLower(strings.TrimSpace(strings.SplitN(resp.Header.Get("Content-Type"), ";", 2)[0]))
+	if ct == "" || ct == "application/octet-stream" || ct == "binary/octet-stream" {
+		var head [512]byte
+		n, _ := io.ReadFull(resp.Body, head[:])
+		if n > 0 {
+			ct = strings.ToLower(strings.TrimSpace(strings.SplitN(http.DetectContentType(head[:n]), ";", 2)[0]))
+			body = io.MultiReader(bytes.NewReader(head[:n]), resp.Body)
+		}
 	}
+	switch ct {
+	case "image/jpeg", "image/png", "image/webp", "image/gif", "image/avif", "image/apng", "image/bmp":
+	default:
+		io.Copy(io.Discard, io.LimitReader(body, 4096))
+		http.Error(w, "invalid image", http.StatusBadGateway)
+		return
+	}
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 	w.Header().Set("Content-Type", ct)
 	w.Header().Set("Cache-Control", "private, max-age=3600")
 	if resp.ContentLength > 0 && resp.ContentLength <= 25<<20 {
 		w.Header().Set("Content-Length", strconv.FormatInt(resp.ContentLength, 10))
 	}
 	bufPtr := proxyBufPool.Get().(*[]byte)
-	_, _ = io.CopyBuffer(w, io.LimitReader(resp.Body, 25<<20), *bufPtr)
+	_, _ = io.CopyBuffer(w, io.LimitReader(body, 25<<20), *bufPtr)
 	proxyBufPool.Put(bufPtr)
 }
 
@@ -1384,7 +1471,7 @@ func RewriteNovelHTML(rawHTML string, sourceID int64, chapterURL, baseURL string
 		referer = baseURL
 	}
 
-	return htmlImgSrcRe.ReplaceAllStringFunc(clean, func(match string) string {
+	return guard.Clean(htmlImgSrcRe.ReplaceAllStringFunc(clean, func(match string) string {
 		sub := htmlImgSrcRe.FindStringSubmatch(match)
 		if len(sub) != 5 {
 			return match
@@ -1409,5 +1496,5 @@ func RewriteNovelHTML(rawHTML string, sourceID int64, chapterURL, baseURL string
 			prefix = dataAttrNormalizeRe.ReplaceAllString(prefix, "src")
 		}
 		return prefix + sub[2] + proxied + sub[4]
-	})
+	}))
 }

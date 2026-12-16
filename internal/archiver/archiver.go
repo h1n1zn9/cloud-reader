@@ -2,6 +2,8 @@ package archiver
 
 import (
 	"archive/zip"
+	"bytes"
+	"cloud-reader/internal/guard"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -41,12 +43,12 @@ type StartRequest struct {
 	CoverURL        string         `json:"coverUrl"`
 	Author          string         `json:"author"`
 	Chapters        []ChapterInput `json:"chapters"`
-	Limit           int            `json:"limit"`           // 0 = all (capped)
-	StartFrom       int            `json:"startFrom"`                 // 1-based inclusive start chapter (0 = 1)
-	EndAt           int            `json:"endAt"`                     // 1-based inclusive end chapter (0 = end)
-	IncrementalOnly bool           `json:"incrementalOnly"`           // skip chapters already in archive_history.json
-	VolumeLabel     string         `json:"volumeLabel,omitempty"`     // explicit volume label (e.g. "第01卷")
-	SplitByVolume   *bool          `json:"splitByVolume,omitempty"`   // default true: split multi-volume novel requests per volume
+	Limit           int            `json:"limit"`                   // 0 = all (capped)
+	StartFrom       int            `json:"startFrom"`               // 1-based inclusive start chapter (0 = 1)
+	EndAt           int            `json:"endAt"`                   // 1-based inclusive end chapter (0 = end)
+	IncrementalOnly bool           `json:"incrementalOnly"`         // skip chapters already in archive_history.json
+	VolumeLabel     string         `json:"volumeLabel,omitempty"`   // explicit volume label (e.g. "第01卷")
+	SplitByVolume   *bool          `json:"splitByVolume,omitempty"` // default true: split multi-volume novel requests per volume
 }
 
 type BookArchiveRecord struct {
@@ -74,6 +76,10 @@ type Job struct {
 }
 
 type Manager struct {
+	root       context.Context
+	cancel     context.CancelFunc
+	done       chan struct{}
+	historyMu  sync.Mutex
 	cfg        *config.Config
 	srcMgr     *sources.Manager
 	onComplete func(ctx context.Context)
@@ -98,9 +104,9 @@ func NewManager(cfg *config.Config, srcMgr *sources.Manager, onComplete func(ctx
 	archDir := filepath.Join(cfg.DataDir, "archived")
 	_ = os.MkdirAll(archDir, 0o755)
 	m := &Manager{
-		cfg:         cfg,
-		srcMgr:      srcMgr,
-		onComplete:  onComplete,
+		cfg:        cfg,
+		srcMgr:     srcMgr,
+		onComplete: onComplete,
 		httpClient: &http.Client{
 			Timeout: 90 * time.Second,
 			Transport: &http.Transport{
@@ -117,6 +123,8 @@ func NewManager(cfg *config.Config, srcMgr *sources.Manager, onComplete func(ctx
 		history:     make(map[string]BookArchiveRecord),
 	}
 	m.ReloadHistory()
+	m.root, m.cancel = context.WithCancel(context.Background())
+	m.done = make(chan struct{})
 	go m.worker()
 	return m
 }
@@ -168,8 +176,10 @@ func (m *Manager) GetHistory(bookKey string) BookArchiveRecord {
 	}
 }
 
-func (m *Manager) recordChapterArchived(bookKey, bookName, chURL string) {
-	if bookKey == "" || chURL == "" {
+func (m *Manager) recordChaptersArchived(bookKey, bookName string, chapters []string) {
+	m.historyMu.Lock()
+	defer m.historyMu.Unlock()
+	if bookKey == "" || len(chapters) == 0 {
 		return
 	}
 	m.mu.Lock()
@@ -185,7 +195,11 @@ func (m *Manager) recordChapterArchived(bookKey, bookName, chURL string) {
 		rec.ArchivedURLs = make(map[string]bool)
 	}
 	rec.BookName = bookName
-	rec.ArchivedURLs[chURL] = true
+	for _, u := range chapters {
+		if u != "" {
+			rec.ArchivedURLs[u] = true
+		}
+	}
 	rec.Count = len(rec.ArchivedURLs)
 	rec.LastArchivedAt = time.Now().UTC()
 	m.history[bookKey] = rec
@@ -202,9 +216,8 @@ func (m *Manager) recordChapterArchived(bookKey, bookName, chURL string) {
 	m.mu.Unlock()
 
 	if b, err := json.Marshal(snapshot); err == nil {
-		tmp := m.historyPath + ".tmp"
-		if os.WriteFile(tmp, b, 0o644) == nil {
-			_ = os.Rename(tmp, m.historyPath)
+		if e := guard.Write(m.historyPath, bytes.NewReader(b)); e != nil {
+			log.Printf("archive history: %v", e)
 		}
 	}
 }
@@ -351,8 +364,18 @@ func (m *Manager) updateJob(j *Job, fn func(*Job)) {
 }
 
 func (m *Manager) worker() {
-	for task := range m.queue {
-		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Minute)
+	defer close(m.done)
+	for {
+		var task jobTask
+		select {
+		case <-m.root.Done():
+			return
+		case task = <-m.queue:
+		}
+		if m.root.Err() != nil {
+			return
+		}
+		ctx, cancel := context.WithTimeout(m.root, 45*time.Minute)
 		var err error
 		if task.req.ItemType == 0 {
 			err = m.archiveManga(ctx, task.job, task.req)
@@ -375,8 +398,10 @@ func (m *Manager) worker() {
 
 		// Trigger library rescan so the newly archived book immediately shows up!
 		if m.onComplete != nil {
-			m.updateJob(task.job, func(x *Job) { x.Message = "更新書庫索引中..." })
-			scanCtx, scCancel := context.WithTimeout(context.Background(), 90*time.Second)
+			m.updateJob(task.job, func(x *Job) {
+				x.Message = "更新書庫索引中..."
+			})
+			scanCtx, scCancel := context.WithTimeout(m.root, 90*time.Second)
 			m.onComplete(scanCtx)
 			scCancel()
 		}
@@ -399,6 +424,8 @@ func (m *Manager) worker() {
 
 // --- Illustrated EPUB Archiver (Streams directly to disk -> ultra-low RAM!) ---
 
+var originalImage = regexp.MustCompile(`(?i)\bdata-original\s*=\s*["']([^"']+)["']`)
+var lazyImage = regexp.MustCompile(`(?i)\bdata-src\s*=\s*["']([^"']+)["']`)
 var epubImgRe = regexp.MustCompile(`(?i)<img\b[^>]*?\b(?:src|data-src|data-original)\s*=\s*["']([^"']+)["'][^>]*>`)
 
 func (m *Manager) archiveNovelEPUB(ctx context.Context, j *Job, req StartRequest) error {
@@ -442,6 +469,7 @@ func (m *Manager) archiveNovelEPUB(ctx context.Context, j *Job, req StartRequest
 }
 
 func (m *Manager) archiveSingleNovelEPUB(ctx context.Context, j *Job, req StartRequest, doneOffset, totalAll, volNo, volTotal int) (bool, int, error) {
+	var archived []string
 	src, _ := m.srcMgr.GetSource(req.SourceID)
 	volPrefix := ""
 	if req.VolumeLabel != "" {
@@ -464,6 +492,7 @@ func (m *Manager) archiveSingleNovelEPUB(ctx context.Context, j *Job, req StartR
 	}
 	defer os.Remove(tmpPath)
 
+	defer f.Close()
 	zw := zip.NewWriter(f)
 
 	// 1. EPUB mimetype MUST be first entry and uncompressed (Store)
@@ -474,15 +503,19 @@ func (m *Manager) archiveSingleNovelEPUB(ctx context.Context, j *Job, req StartR
 		f.Close()
 		return false, 0, err
 	}
-	_, _ = mw.Write([]byte("application/epub+zip"))
+	if _, e := mw.Write([]byte("application/epub+zip")); e != nil {
+		return false, 0, e
+	}
 
 	// 2. META-INF/container.xml
-	writeZipString(zw, "META-INF/container.xml", `<?xml version="1.0" encoding="UTF-8"?>
+	if e := writeZipString(zw, "META-INF/container.xml", `<?xml version="1.0" encoding="UTF-8"?>
 <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
   <rootfiles>
     <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
   </rootfiles>
-</container>`)
+</container>`); e != nil {
+		return false, 0, e
+	}
 
 	type manifestItem struct {
 		ID   string
@@ -505,7 +538,10 @@ func (m *Manager) archiveSingleNovelEPUB(ctx context.Context, j *Job, req StartR
 		if data, ct, err := m.fetchRemoteBytes(ctx, req.CoverURL, req.SourceID, src.BaseURL+"/"); err == nil && len(data) > 0 {
 			ext := extFromMime(ct)
 			href := "Images/cover" + ext
-			writeZipBytes(zw, "OEBPS/"+href, data)
+
+			if e := writeZipBytes(zw, "OEBPS/"+href, data); e != nil {
+				return false, 0, e
+			}
 			manifest = append(manifest, manifestItem{ID: "cover-img", Href: href, Mime: ct, Prop: "cover-image"})
 		}
 	}
@@ -516,7 +552,8 @@ func (m *Manager) archiveSingleNovelEPUB(ctx context.Context, j *Job, req StartR
 	stoppedEarly := false
 	actualFirstIdx, actualLastIdx := 0, 0
 	baseDelay := 1200 * time.Millisecond
-	if req.SourceID == 1827634460 { // Linovelib has multi-page chapters & strict rate limits
+	if req.SourceID == 1827634460 {
+		// Linovelib has multi-page chapters & strict rate limits
 		baseDelay = 2600 * time.Millisecond
 	}
 
@@ -595,8 +632,15 @@ func (m *Manager) archiveSingleNovelEPUB(ctx context.Context, j *Job, req StartR
 		}
 
 		// Download & embed inline illustrations into OEBPS/Images/
+		var imgErr error
 		chBody := epubImgRe.ReplaceAllStringFunc(res.HTML, func(tag string) string {
-			sub := epubImgRe.FindStringSubmatch(tag)
+			sub := originalImage.FindStringSubmatch(tag)
+			if sub == nil {
+				sub = lazyImage.FindStringSubmatch(tag)
+			}
+			if sub == nil {
+				sub = epubImgRe.FindStringSubmatch(tag)
+			}
 			if len(sub) < 2 {
 				return ""
 			}
@@ -610,7 +654,10 @@ func (m *Manager) archiveSingleNovelEPUB(ctx context.Context, j *Job, req StartR
 					imgSeq++
 					ext := extFromMime(ct)
 					localHref = fmt.Sprintf("Images/img_%03d%s", imgSeq, ext)
-					writeZipBytes(zw, "OEBPS/"+localHref, data)
+					if e := writeZipBytes(zw, "OEBPS/"+localHref, data); e != nil {
+						imgErr = e
+						return ""
+					}
 					manifest = append(manifest, manifestItem{
 						ID:   fmt.Sprintf("img_%03d", imgSeq),
 						Href: localHref,
@@ -644,10 +691,16 @@ func (m *Manager) archiveSingleNovelEPUB(ctx context.Context, j *Job, req StartR
 </body>
 </html>`, html.EscapeString(ch.Name), html.EscapeString(ch.Name), chBody)
 
-		writeZipString(zw, "OEBPS/"+chHref, xhtml)
+		if imgErr != nil {
+			return false, 0, imgErr
+		}
+
+		if e := writeZipString(zw, "OEBPS/"+chHref, xhtml); e != nil {
+			return false, 0, e
+		}
 		manifest = append(manifest, manifestItem{ID: chID, Href: chHref, Mime: "application/xhtml+xml"})
 		spine = append(spine, spineCh{ID: chID, Href: chHref, Title: ch.Name})
-		m.recordChapterArchived(MakeBookKey(req.SourceID, req.BookLink, req.BookName), req.BookName, ch.URL)
+		archived = append(archived, ch.URL)
 
 		select {
 		case <-ctx.Done():
@@ -681,7 +734,10 @@ func (m *Manager) archiveSingleNovelEPUB(ctx context.Context, j *Job, req StartR
   <navMap>
 %s  </navMap>
 </ncx>`, j.ID, html.EscapeString(epubTitle), ncxNav.String())
-	writeZipString(zw, "OEBPS/toc.ncx", ncx)
+
+	if e := writeZipString(zw, "OEBPS/toc.ncx", ncx); e != nil {
+		return false, 0, e
+	}
 
 	var manBuf, spBuf strings.Builder
 	manBuf.WriteString(`    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>` + "\n")
@@ -695,21 +751,30 @@ func (m *Manager) archiveSingleNovelEPUB(ctx context.Context, j *Job, req StartR
 	for _, s := range spine {
 		spBuf.WriteString(fmt.Sprintf(`    <itemref idref="%s"/>`+"\n", s.ID))
 	}
+	coverMeta := ""
+	for _, it := range manifest {
+		if it.ID == "cover-img" {
+			coverMeta = `<meta name="cover" content="cover-img"/>`
+		}
+	}
 	opf := fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?>
-<package xmlns="http://www.idpf.org/opf" version="3.0" unique-identifier="uid">
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
   <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
     <dc:identifier id="uid">cr-%s</dc:identifier>
     <dc:title>%s</dc:title>
     <dc:creator>%s</dc:creator>
     <dc:language>zh-Hant</dc:language>
-    <meta name="cover" content="cover-img"/>
+    %s
   </metadata>
   <manifest>
 %s  </manifest>
   <spine toc="ncx">
 %s  </spine>
-</package>`, j.ID, html.EscapeString(epubTitle), html.EscapeString(req.Author), manBuf.String(), spBuf.String())
-	writeZipString(zw, "OEBPS/content.opf", opf)
+</package>`, j.ID, html.EscapeString(epubTitle), html.EscapeString(req.Author), coverMeta, manBuf.String(), spBuf.String())
+
+	if e := writeZipString(zw, "OEBPS/content.opf", opf); e != nil {
+		return false, 0, e
+	}
 
 	if err := zw.Close(); err != nil {
 		f.Close()
@@ -737,6 +802,7 @@ func (m *Manager) archiveSingleNovelEPUB(ctx context.Context, j *Job, req StartR
 	if err := m.deliverFile(ctx, j, tmpPath, subPath, filename, "application/epub+zip"); err != nil {
 		return stoppedEarly, successCount, err
 	}
+	m.recordChaptersArchived(MakeBookKey(req.SourceID, req.BookLink, req.BookName), req.BookName, archived)
 	return stoppedEarly, successCount, nil
 }
 
@@ -784,10 +850,16 @@ func (m *Manager) archiveNovelMarkdown(ctx context.Context, j *Job, req StartReq
 }
 
 func (m *Manager) archiveSingleNovelMarkdown(ctx context.Context, j *Job, req StartRequest, doneOffset, totalAll, volNo, volTotal int) (bool, int, error) {
+	var archived []string
 	src, _ := m.srcMgr.GetSource(req.SourceID)
 	safeBook := safeFileName(req.BookName)
 	srcFolder := safeFileName(src.Name)
 	isChapters := req.Format == "md-chapters"
+	if isChapters {
+		defer func() {
+			m.recordChaptersArchived(MakeBookKey(req.SourceID, req.BookLink, req.BookName), req.BookName, archived)
+		}()
+	}
 	volPrefix := ""
 	if req.VolumeLabel != "" {
 		if volTotal > 1 {
@@ -916,7 +988,13 @@ func (m *Manager) archiveSingleNovelMarkdown(ctx context.Context, j *Job, req St
 
 		// Replace <img> tags with Markdown image syntax before converting HTML to Markdown
 		preMD := epubImgRe.ReplaceAllStringFunc(res.HTML, func(tag string) string {
-			sub := epubImgRe.FindStringSubmatch(tag)
+			sub := originalImage.FindStringSubmatch(tag)
+			if sub == nil {
+				sub = lazyImage.FindStringSubmatch(tag)
+			}
+			if sub == nil {
+				sub = epubImgRe.FindStringSubmatch(tag)
+			}
 			if len(sub) < 2 {
 				return ""
 			}
@@ -973,12 +1051,12 @@ func (m *Manager) archiveSingleNovelMarkdown(ctx context.Context, j *Job, req St
 			if errDel != nil {
 				return false, successCount, errDel
 			}
-			m.recordChapterArchived(MakeBookKey(req.SourceID, req.BookLink, req.BookName), req.BookName, ch.URL)
+			archived = append(archived, ch.URL)
 		} else {
 			singleBuf.WriteString("## " + ch.Name + "\n\n")
 			singleBuf.WriteString(mdBody)
 			singleBuf.WriteString("\n\n---\n\n")
-			m.recordChapterArchived(MakeBookKey(req.SourceID, req.BookLink, req.BookName), req.BookName, ch.URL)
+			archived = append(archived, ch.URL)
 		}
 
 		select {
@@ -1017,12 +1095,19 @@ func (m *Manager) archiveSingleNovelMarkdown(ctx context.Context, j *Job, req St
 			return stoppedEarly, successCount, err
 		}
 	}
+	if !isChapters {
+		m.recordChaptersArchived(MakeBookKey(req.SourceID, req.BookLink, req.BookName), req.BookName, archived)
+	}
 	return stoppedEarly, successCount, nil
 }
 
 // --- Manga CBZ Archiver ---
 
 func (m *Manager) archiveManga(ctx context.Context, j *Job, req StartRequest) error {
+	var archived []string
+	defer func() {
+		m.recordChaptersArchived(MakeBookKey(req.SourceID, req.BookLink, req.BookName), req.BookName, archived)
+	}()
 	src, _ := m.srcMgr.GetSource(req.SourceID)
 	safeBook := safeFileName(req.BookName)
 	srcFolder := safeFileName(src.Name)
@@ -1078,8 +1163,10 @@ func (m *Manager) archiveManga(ctx context.Context, j *Job, req StartRequest) er
 				okPages++
 				ext := extFromMime(ct)
 				hdr := &zip.FileHeader{Name: fmt.Sprintf("%04d%s", pi+1, ext), Method: zip.Store}
-				if w, err := zw.CreateHeader(hdr); err == nil {
-					_, _ = w.Write(data)
+				if e := writeZipBytes(zw, hdr.Name, data); e != nil {
+					f.Close()
+					os.Remove(tmpPath)
+					return e
 				}
 			}
 		} else {
@@ -1104,7 +1191,9 @@ func (m *Manager) archiveManga(ctx context.Context, j *Job, req StartRequest) er
 					sem <- struct{}{}
 					go func(slot int, pURL string, pHdrs map[string]string) {
 						defer wg.Done()
-						defer func() { <-sem }()
+						defer func() {
+							<-sem
+						}()
 						rawURL := pURL
 						if hi := strings.Index(rawURL, "#"); hi >= 0 {
 							rawURL = rawURL[:hi]
@@ -1128,16 +1217,25 @@ func (m *Manager) archiveManga(ctx context.Context, j *Job, req StartRequest) er
 					okPages++
 					ext := extFromMime(fp.ct)
 					hdr := &zip.FileHeader{Name: fmt.Sprintf("%04d%s", start+offset+1, ext), Method: zip.Store}
-					if w, err := zw.CreateHeader(hdr); err == nil {
-						_, _ = w.Write(fp.data)
+					if e := writeZipBytes(zw, hdr.Name, fp.data); e != nil {
+						f.Close()
+						os.Remove(tmpPath)
+						return e
 					}
 				}
 			}
 		}
-		_ = zw.Close()
-		_ = f.Close()
+		zipErr := zw.Close()
+		fileErr := f.Close()
+		if zipErr != nil || fileErr != nil {
+			os.Remove(tmpPath)
+			if zipErr != nil {
+				return zipErr
+			}
+			return fileErr
+		}
 
-		if okPages == 0 {
+		if okPages != len(pages) {
 			_ = os.Remove(tmpPath)
 			continue
 		}
@@ -1152,7 +1250,7 @@ func (m *Manager) archiveManga(ctx context.Context, j *Job, req StartRequest) er
 			return err
 		}
 		_ = os.Remove(tmpPath)
-		m.recordChapterArchived(MakeBookKey(req.SourceID, req.BookLink, req.BookName), req.BookName, ch.URL)
+		archived = append(archived, ch.URL)
 		archivedAny = true
 	}
 
@@ -1172,7 +1270,9 @@ func (m *Manager) deliverFile(ctx context.Context, j *Job, localTmp, subPath, fi
 		})
 		if err := m.uploadViaAppsScript(ctx, localTmp, subPath, filename, mimeType); err != nil {
 			log.Printf("[Archiver] Google Drive 上傳失敗 (%v)，改存本機歸檔資料夾備援", err)
-			m.updateJob(j, func(x *Job) { x.Destination = "local" })
+			m.updateJob(j, func(x *Job) {
+				x.Destination = "local"
+			})
 		} else {
 			return nil
 		}
@@ -1295,15 +1395,18 @@ func (m *Manager) fetchRemoteBytes(ctx context.Context, targetURL string, source
 		req.Header.Set("Referer", referer)
 	}
 	if ck, ok := prefs["_cookie"].(string); ok && ck != "" {
-		req.Header.Set("Cookie", ck)
+		if src, ok := m.srcMgr.GetSource(sourceID); ok && sources.SameDomain(src.BaseURL, targetURL) {
+			req.Header.Set("Cookie", ck)
+		}
 	}
 
-	resp, err := m.httpClient.Do(req)
+	resp, err := sources.FetchMedia(req)
 	if err != nil {
 		return nil, "", err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return nil, "", fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 	b, err := io.ReadAll(io.LimitReader(resp.Body, 15<<20))
@@ -1320,17 +1423,22 @@ func (m *Manager) fetchRemoteBytes(ctx context.Context, targetURL string, source
 	return b, ct, nil
 }
 
-func writeZipString(zw *zip.Writer, name, content string) {
-	if w, err := zw.Create(name); err == nil {
-		_, _ = w.Write([]byte(content))
+func writeZipString(zw *zip.Writer, name, content string) error {
+	w, e := zw.Create(name)
+	if e != nil {
+		return e
 	}
+	_, e = io.WriteString(w, content)
+	return e
 }
 
-func writeZipBytes(zw *zip.Writer, name string, data []byte) {
-	hdr := &zip.FileHeader{Name: name, Method: zip.Store}
-	if w, err := zw.CreateHeader(hdr); err == nil {
-		_, _ = w.Write(data)
+func writeZipBytes(zw *zip.Writer, name string, data []byte) error {
+	w, e := zw.CreateHeader(&zip.FileHeader{Name: name, Method: zip.Store})
+	if e != nil {
+		return e
 	}
+	_, e = w.Write(data)
+	return e
 }
 
 func copyFile(src, dst string) error {
@@ -1339,13 +1447,7 @@ func copyFile(src, dst string) error {
 		return err
 	}
 	defer in.Close()
-	out, err := os.Create(dst)
-	if err != nil {
-		return err
-	}
-	defer out.Close()
-	_, err = io.Copy(out, in)
-	return err
+	return guard.Write(dst, in)
 }
 
 func resolveAbsURL(orig, chURL, baseURL string) string {
@@ -1449,3 +1551,12 @@ func imgConcurrency() int {
 
 // Unused helper guard for strconv import if needed later
 var _ = strconv.Itoa
+
+func (m *Manager) Close() {
+	m.cancel()
+	<-m.done
+}
+
+func (m *Manager) recordChapterArchived(key, name, u string) {
+	m.recordChaptersArchived(key, name, []string{u})
+}
