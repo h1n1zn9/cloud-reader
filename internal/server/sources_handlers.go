@@ -17,7 +17,7 @@ import (
 
 func (s *Server) handleImgProxy(w http.ResponseWriter, r *http.Request) {
 	if s.sources == nil {
-		http.Error(w, "sources disabled", http.StatusServiceUnavailable)
+		writeJSON(w, 503, map[string]string{"error": "sources unavailable"})
 		return
 	}
 	s.sources.ProxyImage(w, r)
@@ -25,7 +25,7 @@ func (s *Server) handleImgProxy(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSourcesList(w http.ResponseWriter, r *http.Request) {
 	if s.sources == nil {
-		writeJSON(w, http.StatusOK, map[string]any{"sources": []any{}, "repos": []string{}, "favorites": []any{}})
+		writeJSON(w, 503, map[string]string{"error": "sources unavailable"})
 		return
 	}
 	uid := s.ensureUserID(w, r)
@@ -40,6 +40,10 @@ func (s *Server) handleSourcesList(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSourcesRefresh(w http.ResponseWriter, r *http.Request) {
+	if s.sources == nil {
+		writeJSON(w, 503, map[string]string{"error": "sources unavailable"})
+		return
+	}
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -55,6 +59,10 @@ func (s *Server) handleSourcesRefresh(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSourcesRepos(w http.ResponseWriter, r *http.Request) {
+	if s.sources == nil {
+		writeJSON(w, 503, map[string]string{"error": "sources unavailable"})
+		return
+	}
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -81,6 +89,10 @@ func (s *Server) handleSourcesRepos(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleFavorites(w http.ResponseWriter, r *http.Request) {
+	if s.sources == nil {
+		writeJSON(w, 503, map[string]string{"error": "sources unavailable"})
+		return
+	}
 	uid := s.ensureUserID(w, r)
 	switch r.Method {
 	case http.MethodGet:
@@ -117,6 +129,10 @@ func (s *Server) handleFavorites(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCategories(w http.ResponseWriter, r *http.Request) {
+	if s.sources == nil {
+		writeJSON(w, 503, map[string]string{"error": "sources unavailable"})
+		return
+	}
 	uid := s.ensureUserID(w, r)
 	switch r.Method {
 	case http.MethodGet:
@@ -140,6 +156,10 @@ func (s *Server) handleCategories(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSourceSubroutes(w http.ResponseWriter, r *http.Request) {
+	if s.sources == nil {
+		writeJSON(w, 503, map[string]string{"error": "sources unavailable"})
+		return
+	}
 	// Path: /api/sources/{id}/{action}
 	rest := strings.TrimPrefix(r.URL.Path, "/api/sources/")
 	slash := strings.IndexByte(rest, '/')
@@ -384,6 +404,10 @@ func (s *Server) handleArchiveHistory(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleFavoriteSeen(w http.ResponseWriter, r *http.Request) {
+	if s.sources == nil {
+		writeJSON(w, 503, map[string]string{"error": "sources unavailable"})
+		return
+	}
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -503,6 +527,10 @@ func (s *Server) handleBackupDownload(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
+	if s.sources == nil {
+		writeJSON(w, 503, map[string]string{"error": "sources unavailable"})
+		return
+	}
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return

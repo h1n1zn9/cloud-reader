@@ -86,7 +86,7 @@ func (m *Manager) loadFromDisk() {
 }
 
 func (m *Manager) saveLocked() {
-	b, err := json.MarshalIndent(m.tasks, "", "  ")
+	b, err := json.Marshal(m.tasks)
 	if err != nil {
 		return
 	}
@@ -152,11 +152,20 @@ func (m *Manager) Enqueue(req EnqueueRequest) (*Task, error) {
 
 	m.mu.Lock()
 	m.tasks = append(m.tasks, t)
-	if len(m.tasks) > 60 {
-		m.tasks = m.tasks[len(m.tasks)-60:]
+	for len(m.tasks) > 60 {
+		i := 0
+		for i < len(m.tasks) && m.tasks[i].Status != "done" && m.tasks[i].Status != "error" {
+			i++
+		}
+		if i == len(m.tasks) {
+			break
+		}
+		m.tasks = append(m.tasks[:i], m.tasks[i+1:]...)
+		m.tasks[:len(m.tasks)+1][len(m.tasks)] = nil
 	}
 	m.saveLocked()
 	cp := *t
+	cp.Chapters = nil
 	m.mu.Unlock()
 	return &cp, nil
 }

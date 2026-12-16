@@ -27,6 +27,10 @@ type Status struct {
 }
 
 type Manager struct {
+	root    context.Context
+	cancel  context.CancelFunc
+	closed  bool
+	done    chan struct{}
 	mu      sync.RWMutex
 	status  Status
 	tsSrv   *tsnet.Server
@@ -68,14 +72,45 @@ func StartAsync(dataDir, hostname, authKey string, useFunnel bool, handler http.
 	}
 	m.tsSrv = tsSrv
 
-	go m.run(tsSrv, useFunnel, handler)
+	m.root, m.cancel = context.WithCancel(context.Background())
+	m.done = make(chan struct{})
+	go func() {
+		defer close(m.done)
+		delays := []time.Duration{15 * time.Second, 30 * time.Second, time.Minute, 5 * time.Minute}
+		for i := 0; ; i++ {
+			if !m.run(tsSrv, useFunnel, handler) {
+				return
+			}
+			m.mu.Lock()
+			if m.closed {
+				m.mu.Unlock()
+				return
+			}
+			m.tsSrv = nil
+			m.mu.Unlock()
+			tsSrv.Close()
+			select {
+			case <-m.root.Done():
+				return
+			case <-time.After(delays[min(i, 3)]):
+			}
+			m.mu.Lock()
+			if m.closed {
+				m.mu.Unlock()
+				return
+			}
+			tsSrv = &tsnet.Server{Hostname: hostname, Dir: stateDir, AuthKey: authKey, Logf: func(string, ...any) {}}
+			m.tsSrv = tsSrv
+			m.mu.Unlock()
+		}
+	}()
 	return m
 }
 
-func (m *Manager) run(tsSrv *tsnet.Server, useFunnel bool, handler http.Handler) {
+func (m *Manager) run(tsSrv *tsnet.Server, useFunnel bool, handler http.Handler) bool {
 	log.Printf("[Tunnel] 正在啟動內建 Tailscale (tsnet) 穿透，節點名稱: %s ...", tsSrv.Hostname)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(m.root, 60*time.Second)
 	defer cancel()
 
 	st, err := tsSrv.Up(ctx)
@@ -87,7 +122,7 @@ func (m *Manager) run(tsSrv *tsnet.Server, useFunnel bool, handler http.Handler)
 			Hostname: tsSrv.Hostname,
 			Error:    err.Error(),
 		})
-		return
+		return true
 	}
 
 	dnsName := ""
@@ -150,7 +185,7 @@ func (m *Manager) run(tsSrv *tsnet.Server, useFunnel bool, handler http.Handler)
 				Hostname: tsSrv.Hostname,
 				Error:    fmt.Sprintf("listen failed: %v", err),
 			})
-			return
+			return false
 		}
 	}
 
@@ -163,6 +198,7 @@ func (m *Manager) run(tsSrv *tsnet.Server, useFunnel bool, handler http.Handler)
 		IP:        ipStr,
 		URL:       publicURL,
 	})
+	return false
 }
 
 func (m *Manager) serveListener(ln net.Listener, handler http.Handler) {
@@ -172,6 +208,11 @@ func (m *Manager) serveListener(ln net.Listener, handler http.Handler) {
 		IdleTimeout:       90 * time.Second,
 	}
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		ln.Close()
+		return
+	}
 	m.servers = append(m.servers, hs)
 	m.mu.Unlock()
 
@@ -184,7 +225,9 @@ func (m *Manager) serveListener(ln net.Listener, handler http.Handler) {
 
 func (m *Manager) setStatus(s Status) {
 	m.mu.Lock()
-	m.status = s
+	if !m.closed {
+		m.status = s
+	}
 	m.mu.Unlock()
 }
 
@@ -195,6 +238,20 @@ func (m *Manager) Status() Status {
 }
 
 func (m *Manager) Close() {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
+	m.closed = true
+	m.status = Status{Mode: "disabled"}
+	if m.cancel != nil {
+		m.cancel()
+	}
+	m.mu.Unlock()
+	if m.done != nil {
+		<-m.done
+	}
 	m.mu.Lock()
 	servers := m.servers
 	tsSrv := m.tsSrv

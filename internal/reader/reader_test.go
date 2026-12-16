@@ -38,9 +38,9 @@ func TestCBZAndEPUBReaders(t *testing.T) {
 		zw := zip.NewWriter(&buf)
 		files := map[string]string{
 			"META-INF/container.xml": `<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`,
-			"OEBPS/content.opf": `<?xml version="1.0" encoding="utf-8"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>無職測試卷</dc:title><dc:creator>測試作者</dc:creator></metadata><manifest><item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/><item id="ch1" href="Text/ch1.xhtml" media-type="application/xhtml+xml"/><item id="cov" href="Images/cover.jpg" media-type="image/jpeg" properties="cover-image"/><item id="ill" href="Images/i01.jpg" media-type="image/jpeg"/></manifest><spine toc="ncx"><itemref idref="ch1"/></spine></package>`,
-			"OEBPS/toc.ncx": `<?xml version="1.0"?><ncx><navMap><navPoint id="p1"><navLabel><text>第一章 啟程</text></navLabel><content src="Text/ch1.xhtml"/></navPoint></navMap></ncx>`,
-			"OEBPS/Text/ch1.xhtml": `<html><body><h1>第一章 啟程</h1><p>正文內容</p><img src="../Images/i01.jpg"/><svg><image xlink:href="../Images/cover.jpg"/></svg></body></html>`,
+			"OEBPS/content.opf":      `<?xml version="1.0" encoding="utf-8"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>無職測試卷</dc:title><dc:creator>測試作者</dc:creator></metadata><manifest><item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/><item id="ch1" href="Text/ch1.xhtml" media-type="application/xhtml+xml"/><item id="cov" href="Images/cover.jpg" media-type="image/jpeg" properties="cover-image"/><item id="ill" href="Images/i01.jpg" media-type="image/jpeg"/></manifest><spine toc="ncx"><itemref idref="ch1"/></spine></package>`,
+			"OEBPS/toc.ncx":          `<?xml version="1.0"?><ncx><navMap><navPoint id="p1"><navLabel><text>第一章 啟程</text></navLabel><content src="Text/ch1.xhtml"/></navPoint></navMap></ncx>`,
+			"OEBPS/Text/ch1.xhtml":   `<html><body><h1>第一章 啟程</h1><p onclick="bad()">正文內容</p><img src="../Images/i01.jpg"/><svg><image xlink:href="../Images/cover.jpg"/></svg></body></html>`,
 			"OEBPS/Images/cover.jpg": "FAKEJPEGCOVER",
 			"OEBPS/Images/i01.jpg":   "FAKEJPEGILLUST",
 		}
@@ -84,7 +84,7 @@ func TestCBZAndEPUBReaders(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RenderEPUBChapter: %v", err)
 	}
-	if !strings.Contains(rendered, "/api/books/epub1/epub-asset/OEBPS/Images/i01.jpg") ||
+	if strings.Contains(rendered, "onclick") || !strings.Contains(rendered, "/api/books/epub1/epub-asset/OEBPS/Images/i01.jpg") ||
 		!strings.Contains(rendered, "/api/books/epub1/epub-asset/OEBPS/Images/cover.jpg") {
 		t.Fatalf("illustration URLs not rewritten properly:\n%s", rendered)
 	}
@@ -162,6 +162,7 @@ func BenchmarkZipArchiveLookupAndCBZPages(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
+	defer arch.Release()
 	// Warm CBZ page list
 	_, _ = arch.CBZPages()
 

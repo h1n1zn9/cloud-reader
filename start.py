@@ -1,7 +1,6 @@
 import os
 import platform
 import stat
-import subprocess
 import sys
 
 arch = platform.machine().lower()
@@ -18,4 +17,6 @@ except Exception as e:
     print(f"[Start] chmod 警告: {e}")
 
 # Replace Python process directly with the Go binary (0 MB Python RAM overhead!)
+if not os.environ.get("PORT") and os.environ.get("SERVER_PORT"):
+    os.environ["PORT"] = os.environ["SERVER_PORT"]
 os.execv(bin_path, [bin_path])

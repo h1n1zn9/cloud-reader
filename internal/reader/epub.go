@@ -1,6 +1,8 @@
 package reader
 
 import (
+	"cloud-reader/internal/guard"
+	"context"
 	"encoding/xml"
 	"fmt"
 	"html"
@@ -27,7 +29,14 @@ type EPUBMeta struct {
 }
 
 func ParseEPUBMeta(zc *ZipCache, book library.Book) (*EPUBMeta, error) {
+	return ParseEPUBMetaContext(context.Background(), zc, book)
+}
+
+func ParseEPUBMetaContext(ctx context.Context, zc *ZipCache, book library.Book) (*EPUBMeta, error) {
 	arch, err := zc.OpenArchive(book)
+	if arch != nil {
+		defer arch.Release()
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -35,7 +44,7 @@ func ParseEPUBMeta(zc *ZipCache, book library.Book) (*EPUBMeta, error) {
 
 	opfPath := "OEBPS/content.opf"
 	if cf := arch.FindEntry("META-INF/container.xml"); cf != nil {
-		if b, _, err := ReadZipFileBytes(cf, 2<<20); err == nil {
+		if b, _, err := arch.ReadEntryBytes(ctx, cf, 2<<20); err == nil {
 			var container struct {
 				Rootfiles []struct {
 					FullPath string `xml:"full-path,attr"`
@@ -62,7 +71,7 @@ func ParseEPUBMeta(zc *ZipCache, book library.Book) (*EPUBMeta, error) {
 		return nil, fmt.Errorf("OPF file not found in EPUB")
 	}
 
-	opfBytes, _, err := ReadZipFileBytes(opfFile, 4<<20)
+	opfBytes, _, err := arch.ReadEntryBytes(ctx, opfFile, 4<<20)
 	if err != nil {
 		return nil, err
 	}
@@ -173,14 +182,14 @@ func ParseEPUBMeta(zc *ZipCache, book library.Book) (*EPUBMeta, error) {
 	tocTitles := make(map[string]string)
 	if ncxPath != "" {
 		if nf := arch.FindEntry(ncxPath); nf != nil {
-			if nb, _, err := ReadZipFileBytes(nf, 2<<20); err == nil {
+			if nb, _, err := arch.ReadEntryBytes(ctx, nf, 2<<20); err == nil {
 				parseNCXTitles(nb, path.Dir(ncxPath), tocTitles)
 			}
 		}
 	}
 	if len(tocTitles) == 0 && navPath != "" {
 		if nf := arch.FindEntry(navPath); nf != nil {
-			if nb, _, err := ReadZipFileBytes(nf, 2<<20); err == nil {
+			if nb, _, err := arch.ReadEntryBytes(ctx, nf, 2<<20); err == nil {
 				parseNavTitles(string(nb), path.Dir(navPath), tocTitles)
 			}
 		}
@@ -217,7 +226,7 @@ func ParseEPUBMeta(zc *ZipCache, book library.Book) (*EPUBMeta, error) {
 }
 
 type ncxNavPoint struct {
-	Label   string        `xml:"navLabel>text"`
+	Label   string `xml:"navLabel>text"`
 	Content struct {
 		Src string `xml:"src,attr"`
 	} `xml:"content"`
@@ -303,7 +312,14 @@ var (
 // all relative image/illustration URLs (including Kadokawa/TW-style SVG <image xlink:href>)
 // to point to our streaming asset endpoint.
 func RenderEPUBChapter(zc *ZipCache, book library.Book, chapterHref string) (string, error) {
+	return RenderEPUBChapterContext(context.Background(), zc, book, chapterHref)
+}
+
+func RenderEPUBChapterContext(ctx context.Context, zc *ZipCache, book library.Book, chapterHref string) (string, error) {
 	arch, err := zc.OpenArchive(book)
+	if arch != nil {
+		defer arch.Release()
+	}
 	if err != nil {
 		return "", err
 	}
@@ -311,7 +327,7 @@ func RenderEPUBChapter(zc *ZipCache, book library.Book, chapterHref string) (str
 	if f == nil {
 		return "", fmt.Errorf("chapter %s not found", chapterHref)
 	}
-	raw, _, err := ReadZipFileBytes(f, 8<<20)
+	raw, _, err := arch.ReadEntryBytes(ctx, f, 8<<20)
 	if err != nil {
 		return "", err
 	}
@@ -362,11 +378,18 @@ func RenderEPUBChapter(zc *ZipCache, book library.Book, chapterHref string) (str
 		return sub[1] + sub[2] + rewriteURL(sub[3]) + sub[4]
 	})
 
-	return content, nil
+	return guard.Clean(content), nil
 }
 
 func ReadEPUBAsset(zc *ZipCache, book library.Book, assetPath string) ([]byte, string, error) {
+	return ReadEPUBAssetContext(context.Background(), zc, book, assetPath)
+}
+
+func ReadEPUBAssetContext(ctx context.Context, zc *ZipCache, book library.Book, assetPath string) ([]byte, string, error) {
 	arch, err := zc.OpenArchive(book)
+	if arch != nil {
+		defer arch.Release()
+	}
 	if err != nil {
 		return nil, "", err
 	}
@@ -374,20 +397,33 @@ func ReadEPUBAsset(zc *ZipCache, book library.Book, assetPath string) ([]byte, s
 	if f == nil {
 		return nil, "", fmt.Errorf("asset %s not found", assetPath)
 	}
-	return ReadZipFileBytes(f, 20<<20)
+	return arch.ReadEntryBytes(ctx, f, 20<<20)
 }
 
 // OpenEPUBAssetStream opens an EPUB illustration/asset as a zero-buffer stream.
 func OpenEPUBAssetStream(zc *ZipCache, book library.Book, assetPath string) (io.ReadCloser, string, int64, error) {
+	return OpenEPUBAssetStreamContext(context.Background(), zc, book, assetPath)
+}
+
+func OpenEPUBAssetStreamContext(ctx context.Context, zc *ZipCache, book library.Book, assetPath string) (io.ReadCloser, string, int64, error) {
 	arch, err := zc.OpenArchive(book)
 	if err != nil {
 		return nil, "", 0, err
 	}
 	f := arch.FindEntry(assetPath)
 	if f == nil {
+		arch.Release()
 		return nil, "", 0, fmt.Errorf("asset %s not found", assetPath)
 	}
-	return OpenZipFileStream(f)
+	rc, ct, n, err := arch.OpenEntryStream(ctx, f)
+	if err != nil {
+		arch.Release()
+		return nil, "", 0, err
+	}
+	return &entryStream{rc, func() error {
+		defer arch.Release()
+		return rc.Close()
+	}}, ct, n, nil
 }
 
 func escapePathSegments(p string) string {

@@ -86,17 +86,16 @@ def opencc_cn_to_twp(text):
     node_bin = shutil.which("node") or os.path.join(BASE_DIR, "bin", "node")
     if not node_bin or not os.path.exists(node_bin):
         return text
-    js_path = OPENCC_BUNDLE.replace("\\", "/")
     script = (
         f"const fs=require('fs');"
-        f"const OpenCC=require('{js_path}');"
+        "const OpenCC=require(process.argv[1]);"
         f"const conv=OpenCC.Converter({{from:'cn',to:'twp'}});"
         f"const input=fs.readFileSync(0,'utf8');"
         f"process.stdout.write(conv(input));"
     )
     try:
         proc = subprocess.run(
-            [node_bin, "-e", script],
+            [node_bin, "-e", script, OPENCC_BUNDLE],
             input=text.encode("utf-8"),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -333,7 +332,8 @@ def collect_local_illustrations(txt_path):
         img_re = re.compile(r'<img[^>]+(?:src|data-src)\s*=\s*["\']([^"\']+)["\']', re.I)
         for vol_num, hpath in html_files:
             try:
-                raw, _ = decode_text_bytes(open(hpath, "rb").read())
+                with open(hpath, "rb") as fp:
+                    raw, _ = decode_text_bytes(fp.read())
                 urls = img_re.findall(raw)
                 for u in urls:
                     if not u.startswith(("http://", "https://")):
@@ -426,8 +426,16 @@ def fetch_cross_source_illustrations(book_title, wanted_vols):
         if len(target_norm) < 2:
             return by_vol, cover_bytes, cover_ct
 
-        # Check Linovelib (1827634460) and ESJ Zone (999000001) — only 1 search + 1 detail + 1 req per illus volume!
-        for sid, sname in ((1827634460, "嗶哩輕小說"), (999000001, "ESJ Zone")):
+        esj_id = 900000001
+        try:
+            sources = _api_local(base_url, "/api/sources", timeout=15).get("sources") or []
+            for source in sources:
+                if "esjzone" in (str(source.get("baseUrl")) + str(source.get("name"))).lower().replace(" ", ""):
+                    esj_id = int(source["id"])
+                    break
+        except Exception as exc:
+            print(f"[ESJ] 使用預設來源 ID: {exc}", flush=True)
+        for sid, sname in ((1827634460, "嗶哩輕小說"), (esj_id, "ESJ Zone")):
             try:
                 q = urllib.parse.urlencode({"mode": "search", "page": "1", "q": book_title})
                 res = _api_local(base_url, f"/api/sources/{sid}/browse?{q}", timeout=25)
@@ -594,6 +602,7 @@ def build_epub(epub_path, title, author, chapters, cover_bytes=None, cover_ct="i
 </ncx>"""
         zf.writestr("OEBPS/toc.ncx", ncx)
 
+        cover_meta = '<meta name="cover" content="cover-img"/>' if cover_bytes else ''
         opf = f"""<?xml version="1.0" encoding="utf-8"?>
 <package xmlns="http://www.idpf.org/opf/2007/opf" version="3.0" unique-identifier="uid">
   <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
@@ -601,7 +610,7 @@ def build_epub(epub_path, title, author, chapters, cover_bytes=None, cover_ct="i
     <dc:title>{html.escape(title)}</dc:title>
     <dc:creator>{html.escape(author or "")}</dc:creator>
     <dc:language>zh-Hant</dc:language>
-    <meta name="cover" content="cover-img"/>
+    {cover_meta}
   </metadata>
   <manifest>
     <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
@@ -666,6 +675,19 @@ def trigger_remote_scan(env):
         pass
 
 
+_failures = {}
+
+
+def move_unique(src, directory):
+    os.makedirs(directory, exist_ok=True)
+    dest = os.path.join(directory, os.path.basename(src))
+    if os.path.lexists(dest):
+        stem, ext = os.path.splitext(dest)
+        dest = f"{stem}_{time.time_ns()}{ext}"
+    shutil.move(src, dest)
+
+
+
 def process_one_file(file_path, env, opencc_enabled=True, fetch_images=True, dry_run=False, move_to_done=True):
     fname = os.path.basename(file_path)
     ext = os.path.splitext(fname)[1].lower()
@@ -699,7 +721,8 @@ def process_one_file(file_path, env, opencc_enabled=True, fetch_images=True, dry
         cover_bytes, cover_ct, cover_label = None, "image/jpeg", "無"
         cover_path = find_companion_cover(file_path)
         if cover_path:
-            cover_bytes = open(cover_path, "rb").read()
+            with open(cover_path, "rb") as fp:
+                cover_bytes = fp.read()
             cover_ct = mimetypes.guess_type(cover_path)[0] or "image/jpeg"
             cover_label = f"本機 ({os.path.basename(cover_path)})"
         elif fetch_images and source == "輕小說文庫" and stem.isdigit():
@@ -802,15 +825,12 @@ def process_one_file(file_path, env, opencc_enabled=True, fetch_images=True, dry
                     os.remove(tmp_epub)
 
         if move_to_done:
-            os.makedirs(DONE_DIR, exist_ok=True)
-            dst = os.path.join(DONE_DIR, fname)
-            if os.path.abspath(file_path) != os.path.abspath(dst):
-                shutil.move(file_path, dst)
+            move_unique(file_path, DONE_DIR)
             if cover_path and os.path.exists(cover_path):
-                shutil.move(cover_path, os.path.join(DONE_DIR, os.path.basename(cover_path)))
+                move_unique(cover_path, DONE_DIR)
             stem_dir = os.path.splitext(file_path)[0]
             if os.path.isdir(stem_dir):
-                shutil.move(stem_dir, os.path.join(DONE_DIR, os.path.basename(stem_dir)))
+                move_unique(stem_dir, DONE_DIR)
         return True
 
     if ext in (".epub", ".cbz", ".zip", ".md"):
@@ -829,7 +849,7 @@ def process_one_file(file_path, env, opencc_enabled=True, fetch_images=True, dry
         print("   ✅ 上傳完成！", flush=True)
         if move_to_done:
             os.makedirs(DONE_DIR, exist_ok=True)
-            shutil.move(file_path, os.path.join(DONE_DIR, fname))
+            move_unique(file_path, DONE_DIR)
         return True
 
     return False
@@ -851,10 +871,31 @@ def scan_and_import_book_dir(env=None, opencc_enabled=True, fetch_images=True, d
         if ext not in (".txt", ".epub", ".cbz", ".zip", ".md"):
             continue
         try:
+            before = os.stat(full)
+            time.sleep(1)
+            after = os.stat(full)
+        except OSError:
+            continue
+        signature = (after.st_size, after.st_mtime_ns)
+        if (before.st_size, before.st_mtime_ns) != signature:
+            _failures.pop(full, None)
+            continue
+        try:
             if process_one_file(full, env, opencc_enabled=opencc_enabled, fetch_images=fetch_images, dry_run=dry_run):
                 processed += 1
+                if not dry_run:
+                    _failures.pop(full, None)
+            else:
+                raise RuntimeError("未完成匯入")
         except Exception as e:
             print(f"❌ 匯入 {entry} 失敗：{e}", flush=True)
+            if not dry_run and os.path.isfile(full):
+                previous, count = _failures.get(full, (None, 0))
+                count = count + 1 if previous == signature else 1
+                _failures[full] = (signature, count)
+                if count >= 3:
+                    move_unique(full, os.path.join(BOOK_DIR, "_failed"))
+                    _failures.pop(full, None)
     if processed > 0 and not dry_run:
         trigger_remote_scan(env)
     return processed

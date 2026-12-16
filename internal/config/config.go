@@ -38,6 +38,7 @@ type Config struct {
 func Load() *Config {
 	loadDotEnv(".env")
 
+	dataDir := envStr("DATA_DIR", "data")
 	cfg := &Config{
 		Port:               envInt("PORT", envInt("SERVER_PORT", 3042)),
 		BindAddr:           envStr("BIND_ADDR", "0.0.0.0"),
@@ -47,8 +48,8 @@ func Load() *Config {
 		GDriveUploadURL:    strings.TrimSpace(envStr("GDRIVE_UPLOAD_URL", "")),
 		GDriveUploadSecret: strings.TrimSpace(envStr("GDRIVE_UPLOAD_SECRET", "")),
 		LocalLibraryDir:    strings.TrimSpace(envStr("LOCAL_LIBRARY_DIR", "")),
-		DataDir:            envStr("DATA_DIR", "data"),
-		CacheDir:           envStr("CACHE_DIR", filepath.Join("data", "cache")),
+		DataDir:            dataDir,
+		CacheDir:           envStr("CACHE_DIR", filepath.Join(dataDir, "cache")),
 		MaxCacheMB:         int64(envInt("MAX_CACHE_MB", 512)),
 		MemLimitMB:         int64(envInt("MEM_LIMIT_MB", 160)),
 		AppPassword:        envStr("APP_PASSWORD", ""),

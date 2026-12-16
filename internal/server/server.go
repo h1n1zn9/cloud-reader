@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"embed"
 	"encoding/hex"
 	"encoding/json"
@@ -12,14 +13,17 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"regexp"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"cloud-reader/internal/archiver"
@@ -45,17 +49,22 @@ type coverFlightCall struct {
 }
 
 type Server struct {
-	cfg       *config.Config
-	drive     *gdrive.Client
-	store     *library.Store
-	sources   *sources.Manager
-	archiver  *archiver.Manager
-	updater   *sources.UpdateChecker
-	ops       *ops.Manager
-	pcQueue   *pcqueue.Manager
-	tunnel    *tunnel.Manager
-	zipCache  *reader.ZipCache
-	startedAt time.Time
+	cfg                    *config.Config
+	drive                  *gdrive.Client
+	store                  *library.Store
+	sources                *sources.Manager
+	archiver               *archiver.Manager
+	updater                *sources.UpdateChecker
+	ops                    *ops.Manager
+	pcQueue                *pcqueue.Manager
+	tunnel                 atomic.Pointer[tunnel.Manager]
+	warming, rescanPending atomic.Bool
+	loginMu                sync.Mutex
+	failures               map[string]int
+	reset                  time.Time
+	missing                sync.Map
+	zipCache               *reader.ZipCache
+	startedAt              time.Time
 
 	scanMu   sync.Mutex
 	scanning bool
@@ -75,12 +84,12 @@ type Server struct {
 }
 
 func New(cfg *config.Config, drive *gdrive.Client, store *library.Store, srcMgr *sources.Manager, tun *tunnel.Manager) *Server {
-	return &Server{
-		cfg:         cfg,
-		drive:       drive,
-		store:       store,
-		sources:     srcMgr,
-		tunnel:      tun,
+	s := &Server{
+		cfg:     cfg,
+		drive:   drive,
+		store:   store,
+		sources: srcMgr,
+
 		zipCache:    reader.NewZipCache(drive),
 		startedAt:   time.Now(),
 		coverFlight: make(map[string]*coverFlightCall),
@@ -89,10 +98,12 @@ func New(cfg *config.Config, drive *gdrive.Client, store *library.Store, srcMgr 
 		txtCache:    make(map[string][]reader.TXTChapter),
 		mdCache:     make(map[string][]reader.MDChapter),
 	}
+	s.SetTunnel(tun)
+	return s
 }
 
 func (s *Server) SetTunnel(tun *tunnel.Manager) {
-	s.tunnel = tun
+	s.tunnel.Store(tun)
 }
 
 func (s *Server) SetArchiver(a *archiver.Manager) {
@@ -114,9 +125,11 @@ func (s *Server) SetPCQueue(q *pcqueue.Manager) {
 func (s *Server) ScanLibrary(ctx context.Context) (int, error) {
 	s.scanMu.Lock()
 	if s.scanning {
+		s.rescanPending.Store(true)
 		s.scanMu.Unlock()
 		return 0, fmt.Errorf("scan already in progress")
 	}
+	s.missing.Clear()
 	s.scanning = true
 	s.lastErr = ""
 	s.scanMu.Unlock()
@@ -124,7 +137,11 @@ func (s *Server) ScanLibrary(ctx context.Context) (int, error) {
 	defer func() {
 		s.scanMu.Lock()
 		s.scanning = false
+		again := s.rescanPending.Swap(false)
 		s.scanMu.Unlock()
+		if again {
+			go s.ScanLibrary(context.Background())
+		}
 	}()
 
 	var allBooks []library.Book
@@ -205,6 +222,10 @@ func (s *Server) ScanLibrary(ctx context.Context) (int, error) {
 }
 
 func (s *Server) prewarmCoversAsync(books []library.Book) {
+	if !s.warming.CompareAndSwap(false, true) {
+		return
+	}
+	defer s.warming.Store(false)
 	warmed := 0
 	for _, b := range books {
 		if warmed >= 20 {
@@ -213,13 +234,13 @@ func (s *Server) prewarmCoversAsync(books []library.Book) {
 		if s.archiver != nil && s.archiver.IsBusy() {
 			return
 		}
-		if s.store.HasCoverCache(b.ID) {
+		if s.store.HasCoverCache(coverKey(b)) {
 			continue
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		_, _, err := s.loadAndCacheCover(ctx, b)
+		data, _, err := s.loadAndCacheCover(ctx, b)
 		cancel()
-		if err == nil {
+		if err == nil && len(data) > 0 {
 			warmed++
 		}
 		time.Sleep(150 * time.Millisecond)
@@ -346,6 +367,7 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		b.ImageFiles = nil
 		b.ChapterFiles = nil
 		b.AssetFiles = nil
+		b.AudioFiles = nil
 		slim[i] = b
 	}
 
@@ -436,12 +458,30 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid request"})
 		return
 	}
-	if s.cfg.AppPassword != "" && req.Password != s.cfg.AppPassword {
+	ip, _, _ := net.SplitHostPort(r.RemoteAddr)
+	s.loginMu.Lock()
+	if time.Now().After(s.reset) {
+		s.failures = map[string]int{}
+		s.reset = time.Now().Add(time.Minute)
+	}
+	if s.failures[ip] >= 8 {
+		s.loginMu.Unlock()
+		writeJSON(w, 429, map[string]string{"error": "too many attempts"})
+		return
+	}
+	if s.cfg.AppPassword != "" && subtle.ConstantTimeCompare([]byte(req.Password), []byte(s.cfg.AppPassword)) != 1 {
+		if len(s.failures) < 4096 || s.failures[ip] > 0 {
+			s.failures[ip]++
+		}
+		s.loginMu.Unlock()
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "密碼錯誤"})
 		return
 	}
+	delete(s.failures, ip)
+	s.loginMu.Unlock()
 	http.SetCookie(w, &http.Cookie{
 		Name:     "cr_session",
+		Secure:   r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"),
 		Value:    s.authToken(),
 		Path:     "/",
 		MaxAge:   86400 * 30,
@@ -452,8 +492,13 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		writeJSON(w, 405, map[string]string{"error": "POST required"})
+		return
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     "cr_session",
+		Secure:   r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"),
 		Value:    "",
 		Path:     "/",
 		MaxAge:   -1,
@@ -488,8 +533,8 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		sourceCount = len(s.sources.ListSources())
 	}
 	var tunStatus tunnel.Status
-	if s.tunnel != nil {
-		tunStatus = s.tunnel.Status()
+	if tun := s.tunnel.Load(); tun != nil {
+		tunStatus = tun.Status()
 	}
 
 	uploadConfigured := false
@@ -663,6 +708,7 @@ func (s *Server) handleBooks(w http.ResponseWriter, r *http.Request) {
 		b.ImageFiles = nil
 		b.ChapterFiles = nil
 		b.AssetFiles = nil
+		b.AudioFiles = nil
 		slim[i] = b
 	}
 
@@ -717,8 +763,8 @@ func (s *Server) handleMobileConfig(w http.ResponseWriter, r *http.Request) {
 	if targetURL == "" {
 		targetURL = s.cfg.PublicURL
 	}
-	if targetURL == "" && s.tunnel != nil {
-		if ts := s.tunnel.Status(); ts.Connected && ts.URL != "" {
+	if tun := s.tunnel.Load(); targetURL == "" && tun != nil {
+		if ts := tun.Status(); ts.Connected && ts.URL != "" {
 			targetURL = ts.URL
 		}
 	}
@@ -734,6 +780,10 @@ func (s *Server) handleMobileConfig(w http.ResponseWriter, r *http.Request) {
 		title = s.cfg.AppTitle
 	}
 
+	if u, e := url.Parse(targetURL); e != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") {
+		http.Error(w, "invalid url", 400)
+		return
+	}
 	data := mobileconfig.Generate(title, targetURL)
 	w.Header().Set("Content-Type", "application/x-apple-aspen-config; charset=utf-8")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`inline; filename="%s.mobileconfig"`, sanitizeFilename(title)))
@@ -822,7 +872,7 @@ func makeBookETag(parts ...string) string {
 func (s *Server) serveCover(w http.ResponseWriter, r *http.Request, book library.Book) {
 	etag := makeBookETag("cover", book.ID, book.ModifiedTime)
 	w.Header().Set("ETag", etag)
-	w.Header().Set("Cache-Control", "public, max-age=604800")
+	w.Header().Set("Cache-Control", "private, max-age=604800")
 	if checkETagMatch(r.Header.Get("If-None-Match"), etag) {
 		w.WriteHeader(http.StatusNotModified)
 		return
@@ -840,19 +890,27 @@ func (s *Server) serveCover(w http.ResponseWriter, r *http.Request, book library
 }
 
 func (s *Server) loadAndCacheCover(ctx context.Context, book library.Book) ([]byte, string, error) {
-	if data, ct, ok := s.store.ReadCoverCache(book.ID); ok {
+	key := coverKey(book)
+	if _, ok := s.missing.Load(key); ok {
+		return nil, "", nil
+	}
+	if data, ct, ok := s.store.ReadCoverCache(key); ok {
 		return data, ct, nil
 	}
 
 	// Singleflight cover fetch & thumbnail decode so concurrent mobile shelf loads don't duplicate work
 	s.coverMu.Lock()
-	if call, ok := s.coverFlight[book.ID]; ok {
+	if call, ok := s.coverFlight[key]; ok {
 		s.coverMu.Unlock()
-		<-call.done
-		return call.data, call.ct, call.err
+		select {
+		case <-call.done:
+			return call.data, call.ct, call.err
+		case <-ctx.Done():
+			return nil, "", ctx.Err()
+		}
 	}
 	call := &coverFlightCall{done: make(chan struct{})}
-	s.coverFlight[book.ID] = call
+	s.coverFlight[key] = call
 	s.coverMu.Unlock()
 
 	var (
@@ -861,12 +919,18 @@ func (s *Server) loadAndCacheCover(ctx context.Context, book library.Book) ([]by
 		err  error
 	)
 
-	fetchCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	fetchCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	switch book.Format {
 	case "cbz":
-		_, files, e := reader.ListCBZPages(s.zipCache, book)
+		arch, e := s.zipCache.OpenArchive(book)
+		if e != nil {
+			err = e
+			break
+		}
+		defer arch.Release()
+		_, files := arch.CBZPages()
 		if e == nil && len(files) > 0 {
-			data, ct, err = reader.ReadZipFileBytes(files[0], 10<<20)
+			data, ct, err = arch.ReadEntryBytes(fetchCtx, files[0], 10<<20)
 		} else {
 			err = e
 		}
@@ -875,9 +939,9 @@ func (s *Server) loadAndCacheCover(ctx context.Context, book library.Book) ([]by
 			data, ct, err = s.readImageRefBytes(fetchCtx, book.Source, book.ImageFiles[0])
 		}
 	case "epub":
-		meta, e := s.getEPUBMeta(book)
+		meta, e := s.getEPUBMeta(fetchCtx, book)
 		if e == nil && meta.CoverPath != "" {
-			data, ct, err = reader.ReadEPUBAsset(s.zipCache, book, meta.CoverPath)
+			data, ct, err = reader.ReadEPUBAssetContext(fetchCtx, s.zipCache, book, meta.CoverPath)
 		} else {
 			err = e
 		}
@@ -886,7 +950,13 @@ func (s *Server) loadAndCacheCover(ctx context.Context, book library.Book) ([]by
 			data, ct, err = s.readImageRefBytes(fetchCtx, book.Source, library.ImageRef{ID: coverRef, Name: "cover.jpg"})
 		}
 	case "md-folder":
-		for name, refID := range book.AssetFiles {
+		var names []string
+		for name := range book.AssetFiles {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			refID := book.AssetFiles[name]
 			low := strings.ToLower(name)
 			if strings.Contains(low, "cover") || strings.HasPrefix(low, "images/img_001") {
 				data, ct, err = s.readImageRefBytes(fetchCtx, book.Source, library.ImageRef{ID: refID, Name: name})
@@ -898,14 +968,17 @@ func (s *Server) loadAndCacheCover(ctx context.Context, book library.Book) ([]by
 
 	if err == nil && len(data) > 0 {
 		data, ct = makeCoverThumbnail(data, ct)
-		s.store.WriteCoverCache(book.ID, data, ct)
+		s.store.WriteCoverCache(key, data, ct)
 	}
 
 	s.coverMu.Lock()
+	if err == nil && len(data) == 0 {
+		s.missing.Store(key, true)
+	}
 	call.data = data
 	call.ct = ct
 	call.err = err
-	delete(s.coverFlight, book.ID)
+	delete(s.coverFlight, key)
 	close(call.done)
 	s.coverMu.Unlock()
 
@@ -951,16 +1024,18 @@ func (s *Server) serveMangaPage(w http.ResponseWriter, r *http.Request, book lib
 
 	switch book.Format {
 	case "cbz":
-		_, files, err := reader.ListCBZPages(s.zipCache, book)
+		arch, err := s.zipCache.OpenArchive(book)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		defer arch.Release()
+		_, files := arch.CBZPages()
 		if idx >= len(files) {
 			http.NotFound(w, r)
 			return
 		}
-		rc, ct, size, err := reader.OpenZipFileStream(files[idx])
+		rc, ct, size, err := arch.OpenEntryStream(r.Context(), files[idx])
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
@@ -1031,7 +1106,7 @@ func (s *Server) readImageRefBytes(ctx context.Context, source string, im librar
 	return b, ct, err
 }
 
-func (s *Server) getEPUBMeta(book library.Book) (*reader.EPUBMeta, error) {
+func (s *Server) getEPUBMeta(ctx context.Context, book library.Book) (*reader.EPUBMeta, error) {
 	key := book.ID + ":" + book.ModifiedTime
 	s.metaMu.Lock()
 	if m, ok := s.epubMetas[key]; ok {
@@ -1054,7 +1129,7 @@ func (s *Server) getEPUBMeta(book library.Book) (*reader.EPUBMeta, error) {
 		}
 	}
 
-	meta, err := reader.ParseEPUBMeta(s.zipCache, book)
+	meta, err := reader.ParseEPUBMetaContext(ctx, s.zipCache, book)
 	if err != nil {
 		return nil, err
 	}
@@ -1118,7 +1193,7 @@ func (s *Server) getMDSingleChapters(ctx context.Context, book library.Book) ([]
 	return chs, nil
 }
 
-func (s *Server) getEPUBChapterHTML(book library.Book, href string) (string, error) {
+func (s *Server) getEPUBChapterHTML(ctx context.Context, book library.Book, href string) (string, error) {
 	const maxCachedChapters = 12
 	key := book.ID + ":" + book.ModifiedTime + "|" + href
 	s.metaMu.Lock()
@@ -1139,7 +1214,7 @@ func (s *Server) getEPUBChapterHTML(book library.Book, href string) (string, err
 	}
 	s.metaMu.Unlock()
 
-	htmlStr, err := reader.RenderEPUBChapter(s.zipCache, book, href)
+	htmlStr, err := reader.RenderEPUBChapterContext(ctx, s.zipCache, book, href)
 	if err != nil {
 		return "", err
 	}
@@ -1172,7 +1247,7 @@ func (s *Server) serveNovelMeta(w http.ResponseWriter, r *http.Request, book lib
 	}
 	switch book.Format {
 	case "epub":
-		meta, err := s.getEPUBMeta(book)
+		meta, err := s.getEPUBMeta(r.Context(), book)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
@@ -1234,11 +1309,14 @@ func (s *Server) prewarmNextEPUBChapter(book library.Book, meta *reader.EPUBMeta
 	if meta == nil || nextIdx < 0 || nextIdx >= len(meta.Chapters) {
 		return
 	}
-	_, _ = s.getEPUBChapterHTML(book, meta.Chapters[nextIdx].Href)
+	_, _ = s.getEPUBChapterHTML(context.Background(), book, meta.Chapters[nextIdx].Href)
 }
 
 // serveNovelOpen combines novel/meta + initial chapter HTML into ONE single round-trip!
 func (s *Server) serveNovelOpen(w http.ResponseWriter, r *http.Request, book library.Book) {
+	if strings.TrimSpace(r.URL.Query().Get("chapter")) == "" {
+		w.Header().Set("Cache-Control", "private, no-cache")
+	}
 	chParam := strings.TrimSpace(r.URL.Query().Get("chapter"))
 	wantIdx := -1
 	if chParam == "first" {
@@ -1275,7 +1353,7 @@ func (s *Server) serveNovelOpen(w http.ResponseWriter, r *http.Request, book lib
 
 	switch book.Format {
 	case "epub":
-		meta, err := s.getEPUBMeta(book)
+		meta, err := s.getEPUBMeta(r.Context(), book)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
@@ -1283,7 +1361,11 @@ func (s *Server) serveNovelOpen(w http.ResponseWriter, r *http.Request, book lib
 		idx := clampIdx(len(meta.Chapters))
 		etag := makeBookETag("novel-open", book.ID, book.ModifiedTime, strconv.Itoa(idx))
 		w.Header().Set("ETag", etag)
-		w.Header().Set("Cache-Control", "private, max-age=300")
+		if chParam == "" {
+			w.Header().Set("Cache-Control", "private, no-cache")
+		} else {
+			w.Header().Set("Cache-Control", "private, max-age=300")
+		}
 		if checkETagMatch(r.Header.Get("If-None-Match"), etag) {
 			w.WriteHeader(http.StatusNotModified)
 			return
@@ -1291,7 +1373,7 @@ func (s *Server) serveNovelOpen(w http.ResponseWriter, r *http.Request, book lib
 		var chPayload map[string]any
 		if len(meta.Chapters) > 0 {
 			ch := meta.Chapters[idx]
-			htmlContent, err := s.getEPUBChapterHTML(book, ch.Href)
+			htmlContent, err := s.getEPUBChapterHTML(r.Context(), book, ch.Href)
 			if err != nil {
 				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 				return
@@ -1302,7 +1384,7 @@ func (s *Server) serveNovelOpen(w http.ResponseWriter, r *http.Request, book lib
 				"total": len(meta.Chapters),
 				"html":  htmlContent,
 			}
-			go s.prewarmNextEPUBChapter(book, meta, idx+1)
+			s.queueChapter(book, meta, idx+1)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"book":     book,
@@ -1411,7 +1493,7 @@ func (s *Server) serveNovelChapter(w http.ResponseWriter, r *http.Request, book 
 
 	switch book.Format {
 	case "epub":
-		meta, err := s.getEPUBMeta(book)
+		meta, err := s.getEPUBMeta(r.Context(), book)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
@@ -1421,12 +1503,12 @@ func (s *Server) serveNovelChapter(w http.ResponseWriter, r *http.Request, book 
 			return
 		}
 		ch := meta.Chapters[idx]
-		htmlContent, err := s.getEPUBChapterHTML(book, ch.Href)
+		htmlContent, err := s.getEPUBChapterHTML(r.Context(), book, ch.Href)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
-		go s.prewarmNextEPUBChapter(book, meta, idx+1)
+		s.queueChapter(book, meta, idx+1)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"index": idx,
 			"title": ch.Title,
@@ -1538,7 +1620,7 @@ func (s *Server) serveEPUBAsset(w http.ResponseWriter, r *http.Request, book lib
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
-	rc, ct, size, err := reader.OpenEPUBAssetStream(s.zipCache, book, assetPath)
+	rc, ct, size, err := reader.OpenEPUBAssetStreamContext(r.Context(), s.zipCache, book, assetPath)
 	if err != nil {
 		http.NotFound(w, r)
 		return
@@ -1577,4 +1659,27 @@ func sanitizeFilename(s string) string {
 		return "CloudReader"
 	}
 	return b.String()
+}
+
+func coverKey(b library.Book) string {
+	return strings.Trim(makeBookETag("cover", b.ID, b.ModifiedTime), "\"")
+}
+
+func (s *Server) Close() {
+	s.zipCache.CloseAll()
+}
+
+var chapterSlots = make(chan struct{}, 2)
+
+func (s *Server) queueChapter(b library.Book, m *reader.EPUBMeta, i int) {
+	select {
+	case chapterSlots <- struct{}{}:
+		go func() {
+			defer func() {
+				<-chapterSlots
+			}()
+			s.prewarmNextEPUBChapter(b, m, i)
+		}()
+	default:
+	}
 }

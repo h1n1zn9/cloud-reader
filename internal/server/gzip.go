@@ -46,6 +46,10 @@ func isCompressibleContentType(ct string) bool {
 		ct == "application/xhtml+xml"
 }
 
+func (g *gzipResponseWriter) Unwrap() http.ResponseWriter {
+	return g.ResponseWriter
+}
+
 func (g *gzipResponseWriter) decide() {
 	if g.wroteHeader {
 		return
@@ -112,6 +116,12 @@ func (g *gzipResponseWriter) Close() {
 
 func withGzip(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for _, seg := range []string{"/audio/stream/", "/manga/page/", "/epub-asset/", "/md-asset/", "/cover"} {
+			if strings.Contains(r.URL.Path, seg) {
+				next.ServeHTTP(w, r)
+				return
+			}
+		}
 		if r.Method == http.MethodHead || !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
 			next.ServeHTTP(w, r)
 			return
@@ -134,8 +144,9 @@ type staticAssetEntry struct {
 }
 
 type embeddedStaticServer struct {
-	fsys fs.FS
-	fb   http.Handler
+	loadMu sync.Mutex
+	fsys   fs.FS
+	fb     http.Handler
 
 	mu    sync.RWMutex
 	cache map[string]*staticAssetEntry
@@ -178,6 +189,14 @@ func (e *embeddedStaticServer) load(cleanPath string) (*staticAssetEntry, bool) 
 		return ent, true
 	}
 
+	e.loadMu.Lock()
+	defer e.loadMu.Unlock()
+	e.mu.RLock()
+	ent, ok = e.cache[cleanPath]
+	e.mu.RUnlock()
+	if ok {
+		return ent, true
+	}
 	raw, err := fs.ReadFile(e.fsys, cleanPath)
 	if err != nil {
 		return nil, false

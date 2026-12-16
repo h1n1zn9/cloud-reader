@@ -73,6 +73,10 @@ func (s *Server) handleAudioMeta(w http.ResponseWriter, r *http.Request, book li
 		http.NotFound(w, r)
 		return
 	}
+	assets := make(map[string]string, len(book.AssetFiles))
+	for k, v := range book.AssetFiles {
+		assets[strings.ToLower(k)] = v
+	}
 	escapedID := url.PathEscape(book.ID)
 	tracks := make([]audioTrackMeta, 0, len(book.AudioFiles))
 	for i, af := range book.AudioFiles {
@@ -80,7 +84,7 @@ func (s *Server) handleAudioMeta(w http.ResponseWriter, r *http.Request, book li
 			Index: i, Name: af.Name, Title: cleanAudioTrackTitle(af.Name), Size: af.Size,
 			MIME: audioMimeByExt(af.Name), StreamURL: fmt.Sprintf("/api/books/%s/audio/stream/%d", escapedID, i),
 		}
-		if _, ok := findTrackTimingAsset(book, af.Name); ok {
+		if assets[strings.ToLower(strings.TrimSuffix(af.Name, path.Ext(af.Name))+".timing.json")] != "" {
 			tm.TimingURL = fmt.Sprintf("/api/books/%s/audio/timing/%d", escapedID, i)
 		}
 		tracks = append(tracks, tm)
@@ -136,6 +140,7 @@ func (s *Server) handleAudioStream(w http.ResponseWriter, r *http.Request, book 
 		w.Header().Set("Cache-Control", "private, max-age=3600")
 		http.ServeContent(w, r, track.Name, stat.ModTime(), f)
 	case "gdrive":
+		w.Header().Set("ETag", makeBookETag("audio", track.ID, book.ModifiedTime))
 		s.serveGDriveAudioStream(w, r, track, mimeType)
 	default:
 		http.NotFound(w, r)
@@ -143,11 +148,22 @@ func (s *Server) handleAudioStream(w http.ResponseWriter, r *http.Request, book 
 }
 
 func (s *Server) serveGDriveAudioStream(w http.ResponseWriter, r *http.Request, track library.ImageRef, mimeType string) {
+	rng := r.Header.Get("Range")
+	if r.Method == "HEAD" {
+		w.Header().Set("Accept-Ranges", "bytes")
+		w.Header().Set("Content-Type", mimeType)
+		if track.Size > 0 {
+			w.Header().Set("Content-Length", strconv.FormatInt(track.Size, 10))
+			w.WriteHeader(200)
+			return
+		}
+		rng = "bytes=0-0"
+	}
 	if s.drive == nil {
 		http.Error(w, "gdrive client unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	resp, err := s.drive.OpenRangeStream(r.Context(), track.ID, r.Header.Get("Range"))
+	resp, err := s.drive.OpenRangeStream(r.Context(), track.ID, rng)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(r.Context().Err(), context.Canceled) {
 			return
@@ -177,6 +193,18 @@ func (s *Server) serveGDriveAudioStream(w http.ResponseWriter, r *http.Request, 
 	w.Header().Set("Content-Type", mimeType)
 	w.Header().Set("Accept-Ranges", "bytes")
 	w.Header().Set("Cache-Control", "private, max-age=3600")
+	if r.Method == "HEAD" {
+		size := resp.ContentLength
+		if resp.StatusCode == 206 {
+			_, total, _ := strings.Cut(resp.Header.Get("Content-Range"), "/")
+			size, _ = strconv.ParseInt(total, 10, 64)
+		}
+		if size > 0 {
+			w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+		}
+		w.WriteHeader(200)
+		return
+	}
 	if cr := resp.Header.Get("Content-Range"); cr != "" {
 		w.Header().Set("Content-Range", cr)
 	}
@@ -214,6 +242,10 @@ func findTrackTimingAsset(book library.Book, trackName string) (string, bool) {
 }
 
 func (s *Server) handleAudioTiming(w http.ResponseWriter, r *http.Request, book library.Book, idxStr string) {
+	if r.Method != "GET" && r.Method != "HEAD" {
+		w.WriteHeader(405)
+		return
+	}
 	if book.Type != "audiobook" {
 		http.NotFound(w, r)
 		return
@@ -228,43 +260,67 @@ func (s *Server) handleAudioTiming(w http.ResponseWriter, r *http.Request, book 
 		http.NotFound(w, r)
 		return
 	}
+	etag := makeBookETag("timing", book.ID, book.AudioFiles[idx].ID, book.ModifiedTime, assetRef)
+	key := "timing-" + strings.Trim(etag, "\"")
+	w.Header().Set("ETag", etag)
+	if checkETagMatch(r.Header.Get("If-None-Match"), etag) {
+		w.WriteHeader(304)
+		return
+	}
 	var data []byte
-	switch book.Source {
-	case "local":
-		data, err = os.ReadFile(assetRef)
-		if err != nil {
+	if s.store != nil {
+		data, _ = s.store.ReadMetaCache(key)
+	}
+	if len(data) > maxAudioTimingBytes || !json.Valid(data) {
+		switch book.Source {
+		case "local":
+			var f *os.File
+			f, err = os.Open(assetRef)
+			if err == nil {
+				defer f.Close()
+				data, err = io.ReadAll(io.LimitReader(f, maxAudioTimingBytes+1))
+			}
+			if err != nil {
+				http.NotFound(w, r)
+				return
+			}
+		case "gdrive":
+			if s.drive == nil {
+				http.Error(w, "gdrive client unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			resp, err := s.drive.OpenRangeStream(r.Context(), assetRef, "")
+			if err != nil {
+				http.Error(w, "failed to fetch timing", http.StatusBadGateway)
+				return
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+				http.Error(w, "upstream timing error", http.StatusBadGateway)
+				return
+			}
+			data, err = io.ReadAll(io.LimitReader(resp.Body, maxAudioTimingBytes+1))
+			if err != nil {
+				http.Error(w, "failed to read timing", http.StatusBadGateway)
+				return
+			}
+		default:
 			http.NotFound(w, r)
 			return
 		}
-	case "gdrive":
-		if s.drive == nil {
-			http.Error(w, "gdrive client unavailable", http.StatusServiceUnavailable)
+		if int64(len(data)) > maxAudioTimingBytes || !json.Valid(data) {
+			http.Error(w, "invalid timing", http.StatusBadGateway)
 			return
 		}
-		resp, err := s.drive.OpenRangeStream(r.Context(), assetRef, "")
-		if err != nil {
-			http.Error(w, "failed to fetch timing", http.StatusBadGateway)
-			return
+		if s.store != nil {
+			s.store.WriteMetaCache(key, data)
 		}
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-			http.Error(w, "upstream timing error", http.StatusBadGateway)
-			return
-		}
-		data, err = io.ReadAll(io.LimitReader(resp.Body, maxAudioTimingBytes+1))
-		if err != nil {
-			http.Error(w, "failed to read timing", http.StatusBadGateway)
-			return
-		}
-	default:
-		http.NotFound(w, r)
-		return
 	}
-	if int64(len(data)) > maxAudioTimingBytes || !json.Valid(data) {
-		http.Error(w, "invalid timing", http.StatusBadGateway)
-		return
-	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "private, max-age=3600")
-	_, _ = w.Write(data)
+	if r.Method != "HEAD" {
+		_, _ = w.Write(data)
+	}
 }

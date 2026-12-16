@@ -21,6 +21,7 @@ import re
 import shutil
 import signal
 import subprocess
+import threading
 import sys
 import time
 import urllib.error
@@ -103,6 +104,12 @@ def seed_local_catalog():
         shutil.copytree(src_plugins, dst_plugins)
 
 
+def trim_server_log(stream):
+    if os.fstat(stream.fileno()).st_size >= 5 * 1024 * 1024:
+        stream.truncate(0)
+
+
+
 def start_local_server(port):
     exe = os.path.join(BASE_DIR, "cloud-reader.exe" if os.name == "nt" else "cloud-reader-linux-amd64")
     if not os.path.exists(exe):
@@ -123,6 +130,7 @@ def start_local_server(port):
 
     log_path = os.path.join(DATA_DIR, "pc_worker_server.log")
     log_f = open(log_path, "ab")
+    trim_server_log(log_f)
     print(f"[Local] 啟動本機 CloudReader 下載引擎 (127.0.0.1:{port}, TS_DISABLE=true)...", flush=True)
     proc = subprocess.Popen([exe], cwd=BASE_DIR, env=env, stdout=log_f, stderr=subprocess.STDOUT)
     base_url = f"http://127.0.0.1:{port}"
@@ -143,17 +151,19 @@ def detect_source_for_url(local_url, link):
     low = (link or "").lower()
     if "linovelib.com" in low or re.fullmatch(r"\d+", low.strip()):
         return 1827634460, 2
-    if "esjzone" in low:
-        return 999000001, 2
     try:
         srcs = api_json(local_url, "/api/sources", timeout=15).get("sources") or []
         host = urllib.parse.urlparse(link).hostname or ""
         for s in srcs:
+            if "esjzone" in low and "esjzone" in (str(s.get("baseUrl")) + str(s.get("name"))).lower().replace(" ", ""):
+                return int(s["id"]), 2
             base_host = urllib.parse.urlparse(s.get("baseUrl") or "").hostname or ""
             if base_host and host and (host == base_host or host.endswith("." + base_host) or base_host.endswith("." + host)):
                 return int(s["id"]), int(s.get("itemType", 2))
     except Exception:
         pass
+    if "esjzone" in low:
+        return 900000001, 2
     return 0, 2
 
 
@@ -362,6 +372,15 @@ def probe_chapter_unblocked(local_url, source_id, item_type, ch_obj):
 
 
 def execute_task(local_url, origin_url, secret, task):
+    try:
+        _execute_task(local_url, origin_url, secret, task)
+    except Exception as exc:
+        print(f"[Worker] 任務失敗: {exc}", flush=True)
+        report_progress(origin_url, secret, task["id"], "error", task.get("done", 0),
+                        task.get("total", 0), "執行任務失敗", str(exc), book_name=task.get("bookName", ""))
+
+
+def _execute_task(local_url, origin_url, secret, task):
     task_id = task["id"]
     link = (task.get("bookLink") or "").strip()
     book_name = (task.get("bookName") or link).strip()
@@ -518,12 +537,23 @@ def execute_task(local_url, origin_url, secret, task):
 
         job_id = res["job"]["id"]
         last_line = ""
+        failures = 0
         while not STOP_REQUESTED:
             time.sleep(3)
-            jobs = api_json(local_url, "/api/archive/jobs", timeout=20).get("jobs") or []
-            job = next((j for j in jobs if j.get("id") == job_id), None)
-            if not job:
-                break
+            try:
+                jobs = api_json(local_url, "/api/archive/jobs", timeout=20).get("jobs") or []
+                job = next((j for j in jobs if j.get("id") == job_id), None)
+                if not job:
+                    raise RuntimeError("本機任務不存在")
+                failures = 0
+            except Exception as exc:
+                failures += 1
+                if failures > 5:
+                    report_progress(origin_url, secret, task_id, "error", completed, target_count,
+                                    "本機任務輪詢失敗", str(exc), book_name=book_name)
+                    return
+                print(f"[Local] 輪詢重試 {failures}/5: {exc}", flush=True)
+                continue
             cur_done = min(target_count, completed + int(job.get("done") or 0))
             msg = f"{batch_desc}：{job.get('message') or job.get('status')}"
             if msg != last_line:
@@ -627,6 +657,7 @@ def main():
     local_url = f"http://127.0.0.1:{args.port}"
     server_proc = None
     server_log = None
+    shutdown = threading.Event()
     if not is_server_alive(local_url):
         server_proc, server_log = start_local_server(args.port)
 
@@ -657,14 +688,29 @@ def main():
             except Exception as e:
                 print(f"[WARN] 載入 book/ 匯入器失敗: {e}", flush=True)
 
-        remote_warned = False
-        while not STOP_REQUESTED:
-            # 0. Check local book/ drop-folder first (instant zero-rate-limit upload!)
-            if importer_mod is not None:
+        def import_loop():
+            while not STOP_REQUESTED and not shutdown.is_set():
                 try:
                     importer_mod.scan_and_import_book_dir(env=dotenv, opencc_enabled=True, dry_run=False)
                 except Exception as e:
-                    print(f"[BookImport] ⚠️ 掃描 book/ 錯誤: {e}", flush=True)
+                    print(f"[BookImport] 掃描錯誤: {e}", flush=True)
+                shutdown.wait(max(1, args.poll))
+
+        if importer_mod is not None:
+            threading.Thread(target=import_loop, daemon=True, name="book-import").start()
+
+        remote_warned = False
+        while not STOP_REQUESTED:
+            if server_proc is not None and server_proc.poll() is not None:
+                server_log.close()
+                try:
+                    server_proc, server_log = start_local_server(args.port)
+                except Exception as e:
+                    print(f"[Local] 重啟失敗: {e}", flush=True)
+                    sleep_interruptible(5)
+                    continue
+            if server_log:
+                trim_server_log(server_log)
 
             # 1. Check remote Pterodactyl queue first
             if args.remote:
@@ -692,6 +738,7 @@ def main():
 
             sleep_interruptible(args.poll)
     finally:
+        shutdown.set()
         if server_proc is not None:
             print("[Local] 關閉本機下載引擎...", flush=True)
             server_proc.terminate()

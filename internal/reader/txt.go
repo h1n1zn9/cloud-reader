@@ -8,6 +8,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"cloud-reader/internal/gdrive"
 	"cloud-reader/internal/library"
@@ -65,7 +66,7 @@ func LoadTXTChapters(ctx context.Context, drive *gdrive.Client, book library.Boo
 
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
-		if len([]rune(trimmed)) > 0 && len([]rune(trimmed)) <= 45 && txtHeadingRe.MatchString(trimmed) {
+		if trimmed != "" && utf8.RuneCountInString(trimmed) <= 45 && txtHeadingRe.MatchString(trimmed) {
 			if len(cur.lines) > 0 {
 				chapters = append(chapters, cur)
 			}
@@ -79,14 +80,14 @@ func LoadTXTChapters(ctx context.Context, drive *gdrive.Client, book library.Boo
 	}
 
 	// If no headings were matched and text is long, split into readable ~10,000-rune chunks
-	if len(chapters) == 1 && len([]rune(text)) > 12000 {
+	if len(chapters) == 1 && utf8.RuneCountInString(text) > 12000 {
 		chapters = nil
 		var buf []string
 		runeCount := 0
 		part := 1
 		for _, line := range lines {
 			buf = append(buf, line)
-			runeCount += len([]rune(line))
+			runeCount += utf8.RuneCountInString(line)
 			if runeCount >= 10000 {
 				chapters = append(chapters, rawCh{
 					title: fmt.Sprintf("第 %d 節", part),

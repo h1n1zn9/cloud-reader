@@ -21,6 +21,7 @@
 const UPLOAD_SECRET = '請改成你的自訂秘密字串';
 
 function doPost(e) {
+  const lock = LockService.getScriptLock();
   try {
     const req = JSON.parse(e.postData.contents);
     if (!UPLOAD_SECRET || req.secret !== UPLOAD_SECRET) {
@@ -29,6 +30,7 @@ function doPost(e) {
     if (!req.folderId || !req.filename || !req.dataBase64) {
       return jsonOut({ ok: false, error: 'missing fields' });
     }
+    if (!lock.tryLock(30000)) return jsonOut({ ok: false, error: 'upload busy' });
 
     let folder = DriveApp.getFolderById(req.folderId);
     if (req.subPath) {
@@ -52,6 +54,8 @@ function doPost(e) {
     return jsonOut({ ok: true, id: created.getId(), name: created.getName() });
   } catch (err) {
     return jsonOut({ ok: false, error: String(err) });
+  } finally {
+    if (lock.hasLock()) lock.releaseLock();
   }
 }
 

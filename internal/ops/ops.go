@@ -2,6 +2,7 @@ package ops
 
 import (
 	"bytes"
+	"cloud-reader/internal/guard"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -37,6 +38,7 @@ var backupAllowSet = map[string]bool{
 }
 
 var validUserDataFiles = []string{"state.json", "favorites.json", "categories.json"}
+
 var validUserFileRelRe = regexp.MustCompile(`^users/[a-zA-Z0-9_-]{6,36}/(state|favorites|categories)\.json$`)
 var validUserDirNameRe = regexp.MustCompile(`^[a-zA-Z0-9_-]{6,36}$`)
 
@@ -57,6 +59,8 @@ type BackupStatus struct {
 }
 
 type Manager struct {
+	backupMu   sync.Mutex
+	isBusyFn   func() bool
 	cfg        *config.Config
 	onRestore  func()
 	httpClient *http.Client
@@ -66,7 +70,7 @@ type Manager struct {
 	stopCh chan struct{}
 }
 
-func NewManager(cfg *config.Config, onRestore func()) *Manager {
+func NewManager(cfg *config.Config, onRestore func(), busy ...func() bool) *Manager {
 	m := &Manager{
 		cfg:        cfg,
 		onRestore:  onRestore,
@@ -76,6 +80,9 @@ func NewManager(cfg *config.Config, onRestore func()) *Manager {
 			Configured:    cfg.GDriveUploadURL != "" && cfg.GDriveFolderID != "",
 			IntervalHours: cfg.AutoBackupHours,
 		},
+	}
+	if len(busy) > 0 {
+		m.isBusyFn = busy[0]
 	}
 	if m.bstat.Configured && cfg.AutoBackupHours > 0 {
 		go m.backupSchedulerLoop()
@@ -163,7 +170,7 @@ func (m *Manager) ExportSnapshot() ([]byte, int, error) {
 			}
 		}
 	}
-	out, err := json.MarshalIndent(snap, "", "  ")
+	out, err := json.Marshal(snap)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -177,6 +184,9 @@ func (m *Manager) RestoreSnapshot(data []byte) (int, error) {
 	var snap Snapshot
 	if err := json.Unmarshal(data, &snap); err != nil {
 		return 0, fmt.Errorf("無法解析備份 JSON: %w", err)
+	}
+	if len(snap.Files) > 500 {
+		return 0, fmt.Errorf("too many files")
 	}
 	if len(snap.Files) == 0 {
 		return 0, fmt.Errorf("備份檔內沒有可還原的資料")
@@ -200,12 +210,7 @@ func (m *Manager) RestoreSnapshot(data []byte) (int, error) {
 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 			return restored, err
 		}
-		tmp := dst + ".restore.tmp"
-		if err := os.WriteFile(tmp, raw, 0o644); err != nil {
-			return restored, err
-		}
-		if err := os.Rename(tmp, dst); err != nil {
-			_ = os.Remove(tmp)
+		if err := guard.Write(dst, bytes.NewReader(raw)); err != nil {
 			return restored, err
 		}
 		restored++
@@ -220,6 +225,13 @@ func (m *Manager) RestoreSnapshot(data []byte) (int, error) {
 }
 
 func (m *Manager) BackupToDrive(ctx context.Context) error {
+	if !m.backupMu.TryLock() {
+		return fmt.Errorf("backup running")
+	}
+	defer m.backupMu.Unlock()
+	if m.isBusyFn != nil && m.isBusyFn() {
+		return fmt.Errorf("archiver busy")
+	}
 	data, count, err := m.ExportSnapshot()
 	if err != nil {
 		return err
@@ -233,21 +245,38 @@ func (m *Manager) BackupToDrive(ctx context.Context) error {
 	}
 
 	payload, err := json.Marshal(map[string]any{
-		"secret":     m.cfg.GDriveUploadSecret,
-		"folderId":   m.cfg.GDriveFolderID,
-		"subPath":    "_Backup",
-		"filename":   "cloudreader-backup.json",
-		"mimeType":   "application/json",
-		"dataBase64": base64.StdEncoding.EncodeToString(data),
+		"secret":   m.cfg.GDriveUploadSecret,
+		"folderId": m.cfg.GDriveFolderID,
+		"subPath":  "_Backup",
+		"filename": "cloudreader-backup.json",
+		"mimeType": "application/json",
 	})
 	if err != nil {
 		return err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, m.cfg.GDriveUploadURL, bytes.NewReader(payload))
+	pr, pw := io.Pipe()
+	defer pr.Close()
+	prefix := append(payload[:len(payload)-1], `,"dataBase64":"`...)
+	go func() {
+		_, e := pw.Write(prefix)
+		if e == nil {
+			enc := base64.NewEncoder(base64.StdEncoding, pw)
+			_, e = enc.Write(data)
+			if e == nil {
+				e = enc.Close()
+			}
+		}
+		if e == nil {
+			_, e = io.WriteString(pw, `"}`)
+		}
+		pw.CloseWithError(e)
+	}()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, m.cfg.GDriveUploadURL, pr)
 	if err != nil {
 		return err
 	}
+	req.ContentLength = int64(len(prefix) + base64.StdEncoding.EncodedLen(len(data)) + 2)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := m.httpClient.Do(req)
 	if err != nil {
