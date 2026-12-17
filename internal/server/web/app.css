@@ -1461,3 +1461,7 @@ body.novel-reader-open.novel-hud-open .audio-mini-bar { bottom:calc(134px + var(
 
 .novel-home-audio-tag{display:inline-flex;align-items:center;gap:4px;font-size:.74rem;font-weight:700;padding:3px 9px;border-radius:999px;background:rgba(16,185,129,.2);border:1px solid rgba(52,211,153,.45);color:#6ee7b7}
 #novel-audiobook.active{background:rgba(16,185,129,.24);border:1px solid rgba(52,211,153,.55);color:#a7f3d0}
+
+.novel-home-volume-head{display:flex;align-items:center;justify-content:space-between;margin:14px 0 8px;font-weight:700}.novel-home-vol-reverse{padding:6px 14px;font-size:.9rem}.novel-home-volume-list{display:flex;flex-direction:column;gap:8px}.novel-home-volume-btn{width:100%;text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding:12px 14px;border-radius:12px;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.14);color:inherit;font-size:1rem;cursor:pointer}.novel-home-volume-btn.active{background:rgba(124,92,255,.28);border-color:rgba(167,139,250,.7);font-weight:700}
+
+.novel-home-volume-btn:disabled,#btn-novel-home-continue:disabled,.novel-home-ch-row:disabled{opacity:.55;pointer-events:none}

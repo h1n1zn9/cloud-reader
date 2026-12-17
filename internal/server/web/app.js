@@ -26,7 +26,7 @@
     driveViewMode: localStorage.getItem('cr_drive_view') || 'merged', // 'merged' | 'folder'
     driveDetailSeries: null,
     driveDetailVariantIdx: 0,
-    novelHomeSeries: null, novelHomeBook: null, novelHomeSeq: 0,
+    novelHomeSeries: null, novelHomeBook: null, novelHomeSeq: 0, novelHomeVolReversed: false, novelHomeOpenSeq: 0,
     // Online browser
     activeSource: null,
     onlineMode: 'popular',
@@ -235,7 +235,7 @@
     }
   }
 
-  const APP_ASSET_VERSION = '41';
+  const APP_ASSET_VERSION = '45';
   const SW_RELOAD_GUARD_KEY = 'cr_sw_reload_guard_v1';
   const SW_UPDATE_CHECK_COOLDOWN_MS = 15000;
   let swRegistration = null;
@@ -1824,7 +1824,8 @@
     const mExtra = /_(前日譚[^_]*|SSS短篇集|SS短篇集|短篇集[^_]*|生賀短篇|外[傳传][^_]*|番外[^_]*|Web番外.*|Special book|特典[^_]*|單行本|Web版)(?:_(?:p(\d+)|(\d+)))?$/i.exec(raw);
     if (mExtra) {
       const seq = mExtra[2] ? Number(mExtra[2]) : mExtra[3] ? Number(mExtra[3]) : 0;
-      return { group: 3, num: 900, subRank: seq, sub: mExtra[1], chStart: 0 };
+      const partRank = /〈上〉|（上）|\(上\)/.test(mExtra[1]) ? 1 : /〈中〉|（中）|\(中\)/.test(mExtra[1]) ? 2 : /〈下〉|（下）|\(下\)/.test(mExtra[1]) ? 3 : 0;
+      return { group: 3, num: 900, subRank: partRank * 1000 + seq, sub: mExtra[1], chStart: 0 };
     }
     return { group: 0, num: 0, subRank: 0, sub: raw, chStart: 0 };
   }
@@ -1952,15 +1953,37 @@
       const novelBooks = ser.allBooks.filter((b) => b.type === 'novel');
       const hasNovel = novelBooks.length > 0;
       const hasAudiobook = ser.allBooks.some((b) => b.type === 'audiobook');
-      const primaryNovelBook = hasNovel
-        ? (latestBook && latestBook.type === 'novel' ? latestBook : novelBooks[0])
-        : null;
+      const sortedNovelBooks = [...novelBooks].sort(compareDriveVolumeBooks);
+      const primaryNovelBook = hasNovel ? sortedNovelBooks[0] : null;
+      // Latest-progress novel volume only (latestBook may be manga/audiobook).
+      let latestNovelBook = null;
+      let latestNovelProg = null;
+      for (const b of novelBooks) {
+        const p = state.progress[b.id];
+        if (p && (!latestNovelProg || new Date(p.updatedAt || 0).getTime() > new Date(latestNovelProg.updatedAt || 0).getTime())) {
+          latestNovelProg = p;
+          latestNovelBook = b;
+        }
+      }
+      // Sorted, deduped novel volume entries shared by home/volume selector.
+      const novelVolumeEntries = [];
+      const seenVolIds = new Set();
+      for (const v of variants) for (const x of (v.books || [])) {
+        if (!x.book || x.book.type !== 'novel' || seenVolIds.has(x.book.id)) continue;
+        seenVolIds.add(x.book.id);
+        novelVolumeEntries.push({ book: x.book, label: x.chunkLabel || x.book.title || '未命名' });
+      }
+      novelVolumeEntries.sort((a, b) => compareDriveVolumeBooks(a.book, b.book));
       out.push({
         key: ser.key,
         title: ser.title,
         type: ser.type,
         hasNovel,
         hasAudiobook,
+        novelBooks: sortedNovelBooks,
+        novelVolumeEntries,
+        latestNovelBook,
+        latestNovelProg,
         primaryNovelBook,
         coverBookId: primaryNovelBook ? primaryNovelBook.id : ser.coverBookId,
         variants,
@@ -3515,6 +3538,14 @@
     state.novelRestoring = true;
     state.novelKind = 'drive';
     state.novelBook = book;
+    // Keep book-home highlight/catalog in sync when chaining across volumes
+    // inside the reader, so returning home shows the volume last read.
+    if (state.novelHomeSeries) {
+      const homeBooks = (state.novelHomeSeries.novelBooks && state.novelHomeSeries.novelBooks.length)
+        ? state.novelHomeSeries.novelBooks
+        : (state.novelHomeSeries.novelVolumeEntries || []).map((x) => x && x.book).filter(Boolean);
+      if (homeBooks.some((b) => b && b.id === book.id)) state.novelHomeBook = book;
+    }
     state.novelSiblingBooks = getSiblingNovelVolumes(book);
     state.novelSiblingIdx = state.novelSiblingBooks.findIndex((b) => b.id === book.id);
     state.novelOnlineCtx = null;
@@ -4332,18 +4363,77 @@
     $('modal-overlay').classList.remove('hidden');
   }
 
-  async function pollDetailArchiveJob(bookName) {
+  const ARCHIVE_ACTIVE_STATUSES = new Set(['pending', 'queued', 'running', 'uploading']);
+  const archiveDoneHandledKeys = new Set();
+  const archiveActiveSeenBooks = new Set();
+  let archiveLastRenderSig = '';
+  let archivePollSeq = 0;
+
+  function extractArchiveJobs(payload) {
+    if (!payload) return [];
+    if (Array.isArray(payload)) return payload;
+    for (const key of ['tasks', 'jobs', 'items', 'queue', 'list']) {
+      if (Array.isArray(payload[key])) return payload[key];
+    }
+    return [];
+  }
+
+  function archiveJobKey(job, isPC) {
+    return [isPC ? 'pc' : 'srv', job.id || '', job.bookName || '', job.updatedAt || '', job.done || 0, job.total || 0].join(':');
+  }
+
+  function renderArchiveActiveCard(host, job, isPC) {
+    const pct = job.total > 0 ? Math.min(100, Math.round((job.done / job.total) * 100)) : 0;
+    const headLabel = isPC
+      ? (job.status === 'pending' ? '🖥️ 等待家裡電腦接單...' : '🖥️ 家裡電腦高速下載中...')
+      : '⏳ 背景爬進雲端中...';
+    const sig = ['active', headLabel, job.done, job.total, pct, job.message || ''].join('|');
+    if (sig === archiveLastRenderSig && host.innerHTML) return;
+    archiveLastRenderSig = sig;
+    host.innerHTML = `
+        <div class="archive-job-card">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+            <strong style="color:var(--accent-2)">${headLabel}</strong>
+            <span class="muted-xs">${job.done || 0} / ${job.total || 0} (${pct}%)</span>
+          </div>
+          <div class="muted" style="margin-top:4px;font-size:0.8rem">${escapeHtml(job.message || '')}</div>
+          <div class="continue-bar" style="margin-top:7px"><div style="width:${pct}%"></div></div>
+        </div>`;
+  }
+
+  function renderArchiveErrorCard(host, job, isPC) {
+    const headLabel = isPC ? '❌ 電腦下載失敗' : '❌ 歸檔失敗';
+    const sig = ['error', headLabel, job.error || job.message || ''].join('|');
+    if (sig === archiveLastRenderSig && host.innerHTML) return;
+    archiveLastRenderSig = sig;
+    host.innerHTML = `
+        <div class="archive-job-card">
+          <strong style="color:var(--danger)">${headLabel}</strong>
+          <div class="muted" style="margin-top:4px;font-size:0.8rem">${escapeHtml(job.error || job.message || '')}</div>
+        </div>`;
+  }
+
+  async function pollDetailArchiveJob(bookName, isTick = false) {
     clearTimeout(archivePollTimer);
     const host = $('detail-archive-status');
     if (!host || $('online-detail').classList.contains('hidden')) return;
+    const bookKey = normTitle(bookName);
+    if (!isTick) {
+      // Fresh render recreated the host; allow repaint. Active jobs re-register
+      // below, and already-handled done jobs stay handled, so no refresh loop.
+      archiveActiveSeenBooks.delete(bookKey);
+      archiveLastRenderSig = '';
+    }
+    const seq = ++archivePollSeq;
     try {
       const [archRes, pcRes] = await Promise.allSettled([api('/api/archive/jobs'), api('/api/pc-queue/list')]);
+      if (seq !== archivePollSeq) return;
       if (!host.isConnected || $('online-detail').classList.contains('hidden')) return;
-      const jobs = archRes.status === 'fulfilled' ? (archRes.value.jobs || []) : [];
-      const pcTasks = pcRes.status === 'fulfilled' ? (pcRes.value.tasks || []) : [];
-      const pcJob = pcTasks.find((t) => t.bookName === bookName);
-      const srvJob = jobs.find((j) => j.bookName === bookName);
-      // Prefer whichever job was updated more recently
+      const jobs = archRes.status === 'fulfilled' ? extractArchiveJobs(archRes.value) : [];
+      const pcTasks = pcRes.status === 'fulfilled' ? extractArchiveJobs(pcRes.value) : [];
+      const matches = (t) => t && normTitle(t.bookName) === bookKey;
+      const pcJob = pcTasks.find(matches);
+      const srvJob = jobs.find(matches);
       let job = srvJob;
       let isPC = false;
       if (pcJob && (!srvJob || new Date(pcJob.updatedAt).getTime() >= new Date(srvJob.updatedAt).getTime())) {
@@ -4351,30 +4441,34 @@
         isPC = true;
       }
       if (!job) {
-        host.innerHTML = '';
+        if (host.innerHTML) host.innerHTML = '';
+        archiveLastRenderSig = '';
         return;
       }
-      const pct = job.total > 0 ? Math.min(100, Math.round((job.done / job.total) * 100)) : 0;
-      const color = job.status === 'error' ? 'var(--danger)' : job.status === 'done' ? 'var(--ok)' : 'var(--accent-2)';
-      const headLabel = isPC
-        ? (job.status === 'done' ? '🖥️ 家用電腦下載完成' : job.status === 'error' ? '❌ 電腦下載失敗' : job.status === 'pending' ? '🖥️ 等待家裡電腦接單...' : '🖥️ 家裡電腦高速下載中...')
-        : (job.status === 'done' ? '☁️ 歸檔完成' : job.status === 'error' ? '❌ 歸檔失敗' : '⏳ 背景爬進雲端中...');
-      host.innerHTML = `
-        <div class="archive-job-card">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
-            <strong style="color:${color}">${headLabel}</strong>
-            <span class="muted-xs">${job.done} / ${job.total} (${pct}%)</span>
-          </div>
-          <div class="muted" style="margin-top:4px;font-size:0.8rem">${escapeHtml(job.error || job.message || '')}</div>
-          <div class="continue-bar" style="margin-top:7px"><div style="width:${pct}%"></div></div>
-        </div>`;
-
-      if (job.status === 'pending' || job.status === 'queued' || job.status === 'running' || job.status === 'uploading') {
-        archivePollTimer = setTimeout(() => pollDetailArchiveJob(bookName), 2500);
-      } else if (job.status === 'done') {
-        await refreshBooks();
-        if (!$('online-detail').classList.contains('hidden') && state.detailData) {
-          renderOnlineDetail();
+      if (ARCHIVE_ACTIVE_STATUSES.has(job.status)) {
+        archiveActiveSeenBooks.add(bookKey);
+        renderArchiveActiveCard(host, job, isPC);
+        archivePollTimer = setTimeout(() => pollDetailArchiveJob(bookName, true), 2500);
+        return;
+      }
+      if (job.status === 'error') {
+        renderArchiveErrorCard(host, job, isPC);
+        return;
+      }
+      if (job.status === 'done') {
+        // Cloud presence comes from Drive scan state (findCloudMatch badge),
+        // not from stale done records. Only a job seen active in this session
+        // triggers one refresh+render; old done records just clear silently.
+        if (host.innerHTML) host.innerHTML = '';
+        archiveLastRenderSig = '';
+        const key = archiveJobKey(job, isPC);
+        if (archiveActiveSeenBooks.has(bookKey) && !archiveDoneHandledKeys.has(key)) {
+          archiveDoneHandledKeys.add(key);
+          archiveActiveSeenBooks.delete(bookKey);
+          await refreshBooks();
+          if (!$('online-detail').classList.contains('hidden') && state.detailData) {
+            renderOnlineDetail();
+          }
         }
       }
     } catch (_) {}
@@ -5722,8 +5816,12 @@ function toggleNovelAudioMode() {
   }
 }
 async function openNovelHome(series) {
-  if (!series || !series.primaryNovelBook) return;
-  state.novelHomeSeries = series; state.novelHomeBook = series.primaryNovelBook;
+  if (!series || !series.primaryNovelBook || series.primaryNovelBook.type !== 'novel') return;
+  state.novelHomeSeries = series;
+  const latestNovel = (series.latestNovelBook && series.latestNovelBook.type === 'novel') ? series.latestNovelBook
+    : (series.latestBook && series.latestBook.type === 'novel') ? series.latestBook : null;
+  state.novelHomeBook = latestNovel || series.primaryNovelBook;
+  state.novelHomeVolReversed = false;
   $('novel-home').classList.remove('hidden');
   if ($('novel-home-body')) $('novel-home-body').scrollTop = 0;
   await renderNovelHome();
@@ -5737,8 +5835,27 @@ function closeNovelHome() {
 async function renderNovelHome() {
   const ser = state.novelHomeSeries; const book = state.novelHomeBook;
   const body = $('novel-home-body');
-  if (!ser || !book || !body) return;
+  if (!ser || !book || book.type !== 'novel' || !body) return;
   const seq = ++state.novelHomeSeq;
+  let volumeEntries = Array.isArray(ser.novelVolumeEntries) ? ser.novelVolumeEntries.filter((x) => x && x.book && x.book.type === 'novel') : [];
+  if (!volumeEntries.length && Array.isArray(ser.novelBooks) && ser.novelBooks.length) {
+    volumeEntries = ser.novelBooks.filter((b) => b && b.type === 'novel').map((b) => ({ book: b, label: b.title || '未命名' }));
+  }
+  if (!volumeEntries.length) {
+    const seenVolIds = new Set();
+    for (const v of (ser.variants || [])) for (const x of (v.books || [])) {
+      if (!x.book || x.book.type !== 'novel' || seenVolIds.has(x.book.id)) continue;
+      seenVolIds.add(x.book.id);
+      volumeEntries.push({ book: x.book, label: x.chunkLabel || x.book.title || '未命名' });
+    }
+    volumeEntries.sort((a, b) => compareDriveVolumeBooks(a.book, b.book));
+  }
+  if (!volumeEntries.length) volumeEntries = [{ book, label: book.title || '未命名' }];
+  const currentVol = volumeEntries.find((x) => x.book.id === book.id);
+  const volLabel = volumeEntries.length > 1 && currentVol ? currentVol.label : '';
+  const seriesBooks = volumeEntries.map((x) => x.book);
+  const favBook = seriesBooks.find((b) => favByKey.has(driveFavKey(b.id))) || null;
+  const isFav = Boolean(favBook) || state.favorites.some((f) => f.name === ser.title);
   const prog = state.progress[book.id] || null;
   const hasProg = Boolean(prog && prog.total > 0);
   if ($('novel-home-topbar-title')) $('novel-home-topbar-title').textContent = ser.title;
@@ -5751,31 +5868,61 @@ async function renderNovelHome() {
     <div class="detail-hero-wrap"><div class="detail-hero">
       <img class="detail-cover" src="${escapeAttr(bookCoverURL(book))}" onerror="this.style.visibility='hidden'" />
       <div class="detail-info"><div class="detail-title">${escapeHtml(ser.title)}</div>
-      <div class="detail-author">${hasProg ? `讀到第 ${(prog.chapter || 0) + 1} / ${prog.total} 章` : (chapters ? `共 ${chapters.length} 章` : '載入章節中...')}</div>
+      <div class="detail-author" id="novel-home-author">${hasProg ? `${volLabel ? escapeHtml(volLabel) + ' · ' : ''}讀到第 ${(prog.chapter || 0) + 1} / ${prog.total} 章` : (chapters ? `${volLabel ? escapeHtml(volLabel) + ' · ' : ''}共 ${chapters.length} 章` : '載入章節中...')}</div>
       <div class="detail-tags"><span class="detail-tag">小說</span>${ser.hasAudiobook ? '<span class="novel-home-audio-tag">🎧 有聲書</span>' : ''}</div></div>
     </div></div>
     <div class="detail-inner">
-      <div class="detail-actions"><button id="btn-novel-home-continue" class="btn-primary" style="flex:1" type="button">${hasProg ? '▶ 繼續閱讀' : '▶ 開始閱讀'}</button><button id="btn-novel-home-fav" class="btn-secondary" type="button">${ser.variants.flatMap((v) => v.books.map((x) => x.book)).some((b) => b && favByKey.has(driveFavKey(b.id))) || state.favorites.some((f) => f.name === ser.title) ? '♥ 已收藏' : '♡ 收藏'}</button></div>
-      <div class="section-header"><span id="novel-home-ch-heading">章節目錄${chapters ? `（共 ${chapters.length} 章）` : ''}</span></div>
+      <div class="detail-actions"><button id="btn-novel-home-continue" class="btn-primary" style="flex:1" type="button">${hasProg ? '▶ 繼續閱讀' : '▶ 開始閱讀'}</button><button id="btn-novel-home-fav" class="btn-secondary" type="button">${isFav ? '♥ 已收藏' : '♡ 收藏'}</button></div>
+      ${volumeEntries.length > 1 ? `<div class="novel-home-volume-head"><span>卷</span><button id="btn-novel-home-vol-reverse" class="btn-secondary novel-home-vol-reverse" type="button">${state.novelHomeVolReversed ? '正排' : '倒排'}</button></div><div id="novel-home-volume-list" class="novel-home-volume-list">${(state.novelHomeVolReversed ? [...volumeEntries].reverse() : volumeEntries).map((x) => `<button class="novel-home-volume-btn ${x.book.id === book.id ? 'active' : ''}" data-vol-id="${escapeAttr(x.book.id)}" type="button"${x.book.id === book.id ? ' aria-current="true"' : ''} title="${escapeAttr(x.label)}">${escapeHtml(x.label)}</button>`).join('')}</div>` : ''}
+      <div class="section-header"><span id="novel-home-ch-heading">章節目錄${volLabel ? `（${escapeHtml(volLabel)}${chapters ? `，共 ${chapters.length} 章` : ''}）` : (chapters ? `（共 ${chapters.length} 章）` : '')}</span></div>
       <div id="novel-home-ch-list" class="chapter-list">${chHtml(chapters)}</div>
     </div>`;
-  $('btn-novel-home-continue').onclick = () => openDriveNovel(book);
-  $('btn-novel-home-fav').onclick = async () => { const fb = ser.variants.flatMap((v) => v.books.map((x) => x.book)).find((b) => b && favByKey.has(driveFavKey(b.id))) || book; await toggleDriveBookFavorite(fb, ser.title); renderNovelHome(); };
+  // Guard against double-taps: disable home entry points while a volume is
+  // opening; only the latest click's completion re-enables them.
+  const openFromHome = async (target, override) => {
+    const openSeq = ++state.novelHomeOpenSeq;
+    const entryBtns = body.querySelectorAll('.novel-home-volume-btn, #btn-novel-home-continue, .novel-home-ch-row');
+    entryBtns.forEach((b) => { b.disabled = true; });
+    try {
+      await openDriveNovel(target, override);
+    } finally {
+      if (openSeq === state.novelHomeOpenSeq) {
+        body.querySelectorAll('.novel-home-volume-btn, #btn-novel-home-continue, .novel-home-ch-row')
+          .forEach((b) => { b.disabled = false; });
+      }
+    }
+  };
+  const volList = $('novel-home-volume-list');
+  if (volList) volList.onclick = (e) => {
+    const btn = e.target.closest('.novel-home-volume-btn'); if (!btn || btn.disabled) return;
+    const next = volumeEntries.find((x) => x.book.id === btn.dataset.volId);
+    if (!next) return;
+    state.novelHomeBook = next.book;
+    openFromHome(next.book);
+  };
+  const volReverseBtn = $('btn-novel-home-vol-reverse');
+  if (volReverseBtn) volReverseBtn.onclick = () => {
+    state.novelHomeVolReversed = !state.novelHomeVolReversed;
+    renderNovelHome();
+  };
+  $('btn-novel-home-continue').onclick = () => openFromHome(book);
+  $('btn-novel-home-fav').onclick = async () => { await toggleDriveBookFavorite(favBook || book, ser.title); if (seq === state.novelHomeSeq) renderNovelHome(); };
   $('novel-home-ch-list').onclick = (e) => {
     const row = e.target.closest('.novel-home-ch-row'); if (!row) return;
     const idx = Number(row.dataset.chIdx);
-    openDriveNovel(book, { chapterIdx: idx, scrollPct: getSavedChapterPosition(book.id, idx) });
+    openFromHome(book, { chapterIdx: idx, scrollPct: getSavedChapterPosition(book.id, idx) });
   };
   if (!chapters) {
     try {
       const opened = await api(novelOpenRequestURL(book));
-      if (seq !== state.novelHomeSeq) return;
+      if (seq !== state.novelHomeSeq || !state.novelHomeBook || state.novelHomeBook.id !== book.id) return;
       chapters = opened.chapters || [];
       novelMetaMemCache.set(metaKey, { title: opened.title || book.title, chapters });
-      if ($('novel-home-ch-heading')) $('novel-home-ch-heading').textContent = `章節目錄（共 ${chapters.length} 章）`;
+      if ($('novel-home-ch-heading')) $('novel-home-ch-heading').textContent = `章節目錄（${volLabel ? volLabel + '，' : ''}共 ${chapters.length} 章）`;
+      if ($('novel-home-author') && !hasProg) $('novel-home-author').textContent = `${volLabel ? volLabel + ' · ' : ''}共 ${chapters.length} 章`;
       if ($('novel-home-ch-list')) $('novel-home-ch-list').innerHTML = chHtml(chapters);
     } catch (e) {
-      if (seq === state.novelHomeSeq && $('novel-home-ch-list')) $('novel-home-ch-list').innerHTML = `<div class="manga-loading">章節載入失敗：${escapeHtml(e.message)}</div>`;
+      if (seq === state.novelHomeSeq && state.novelHomeBook && state.novelHomeBook.id === book.id && $('novel-home-ch-list')) $('novel-home-ch-list').innerHTML = `<div class="manga-loading">章節載入失敗：${escapeHtml(e.message)}</div>`;
     }
   }
 }
