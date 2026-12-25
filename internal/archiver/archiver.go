@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"io"
@@ -14,7 +15,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -60,19 +60,21 @@ type BookArchiveRecord struct {
 }
 
 type Job struct {
-	ID          string    `json:"id"`
-	SourceID    int64     `json:"sourceId"`
-	ItemType    int       `json:"itemType"`
-	BookName    string    `json:"bookName"`
-	Status      string    `json:"status"` // queued | running | uploading | done | error
-	Done        int       `json:"done"`
-	Total       int       `json:"total"`
-	Message     string    `json:"message"`
-	PartialNote string    `json:"partialNote,omitempty"`
-	Destination string    `json:"destination"` // "gdrive" | "local"
-	Error       string    `json:"error,omitempty"`
-	StartedAt   time.Time `json:"startedAt"`
-	UpdatedAt   time.Time `json:"updatedAt"`
+	ID           string        `json:"id"`
+	SourceID     int64         `json:"sourceId"`
+	ItemType     int           `json:"itemType"`
+	BookName     string        `json:"bookName"`
+	Status       string        `json:"status"` // queued | running | uploading | done | error
+	Done         int           `json:"done"`
+	Total        int           `json:"total"`
+	Message      string        `json:"message"`
+	PartialNote  string        `json:"partialNote,omitempty"`
+	Destination  string        `json:"destination"` // "gdrive" | "local"
+	Error        string        `json:"error,omitempty"`
+	ImageStats   *ImageStats   `json:"imageStats,omitempty"`
+	ChapterStats *ChapterStats `json:"chapterStats,omitempty"`
+	StartedAt    time.Time     `json:"startedAt"`
+	UpdatedAt    time.Time     `json:"updatedAt"`
 }
 
 type Manager struct {
@@ -85,14 +87,20 @@ type Manager struct {
 	onComplete func(ctx context.Context)
 	httpClient *http.Client
 
-	mu          sync.RWMutex
-	jobs        []*Job
-	jobMap      map[string]*Job
-	queue       chan jobTask
-	seq         atomic.Int64
-	archive     string
-	historyPath string
-	history     map[string]BookArchiveRecord
+	mu            sync.RWMutex
+	imageFailMu   sync.Mutex
+	imageFailures map[string]imageFailure
+	nowFunc       func() time.Time // test hook for cooldown clock
+	// callChapterHTML is a test seam: when set, chapter HTML comes from
+	// it instead of the plugin runner. Nil in production.
+	callChapterHTML func(ctx context.Context, req StartRequest, ch ChapterInput) (string, error)
+	jobs          []*Job
+	jobMap        map[string]*Job
+	queue         chan jobTask
+	seq           atomic.Int64
+	archive       string
+	historyPath   string
+	history       map[string]BookArchiveRecord
 }
 
 type jobTask struct {
@@ -248,7 +256,10 @@ func (m *Manager) ListJobs() []Job {
 	defer m.mu.RUnlock()
 	out := make([]Job, 0, len(m.jobs))
 	for i := len(m.jobs) - 1; i >= 0; i-- {
-		out = append(out, *m.jobs[i])
+		cp := *m.jobs[i]
+		cp.ImageStats = m.jobs[i].ImageStats.Clone()
+		cp.ChapterStats = m.jobs[i].ChapterStats.Clone()
+		out = append(out, cp)
 	}
 	return out
 }
@@ -269,8 +280,6 @@ func (m *Manager) Start(req StartRequest) (*Job, error) {
 		}
 		indexed[i] = ch
 	}
-
-	// Apply 1-based custom range [StartFrom, EndAt] if specified
 	startIdx := 0
 	if req.StartFrom > 1 {
 		startIdx = req.StartFrom - 1
@@ -283,8 +292,6 @@ func (m *Manager) Start(req StartRequest) (*Job, error) {
 		return nil, fmt.Errorf("章節範圍無效（共 %d 章，請求第 %d ~ %d 章）", len(indexed), req.StartFrom, req.EndAt)
 	}
 	chs := indexed[startIdx:endIdx]
-
-	// Incremental filter: skip chapters whose URL was already archived
 	if req.IncrementalOnly {
 		bookKey := MakeBookKey(req.SourceID, req.BookLink, req.BookName)
 		hist := m.GetHistory(bookKey)
@@ -299,11 +306,9 @@ func (m *Manager) Start(req StartRequest) (*Job, error) {
 		}
 		chs = fresh
 	}
-
-	// Cap batch sizes to protect 256MB container
 	maxCh := 80
 	if req.ItemType == 0 {
-		maxCh = 20 // manga chapters contain many images
+		maxCh = 20
 	}
 	if req.Limit > 0 && req.Limit < maxCh {
 		maxCh = req.Limit
@@ -312,27 +317,17 @@ func (m *Manager) Start(req StartRequest) (*Job, error) {
 		chs = chs[:maxCh]
 	}
 	req.Chapters = chs
-
 	dest := "local"
 	if m.UploadConfigured() {
 		dest = "gdrive"
 	}
-
 	now := time.Now().UTC()
 	id := fmt.Sprintf("job-%d-%d", now.Unix(), m.seq.Add(1))
 	j := &Job{
-		ID:          id,
-		SourceID:    req.SourceID,
-		ItemType:    req.ItemType,
-		BookName:    req.BookName,
-		Status:      "queued",
-		Total:       len(chs),
-		Message:     "排隊等待抓取...",
-		Destination: dest,
-		StartedAt:   now,
-		UpdatedAt:   now,
+		ID: id, SourceID: req.SourceID, ItemType: req.ItemType, BookName: req.BookName,
+		Status: "queued", Total: len(chs), Message: "排隊等待抓取...", Destination: dest,
+		StartedAt: now, UpdatedAt: now,
 	}
-
 	m.mu.Lock()
 	m.jobs = append(m.jobs, j)
 	if len(m.jobs) > 25 {
@@ -342,7 +337,6 @@ func (m *Manager) Start(req StartRequest) (*Job, error) {
 	}
 	m.jobMap[id] = j
 	m.mu.Unlock()
-
 	select {
 	case m.queue <- jobTask{job: j, req: req}:
 	default:
@@ -352,7 +346,6 @@ func (m *Manager) Start(req StartRequest) (*Job, error) {
 		})
 		return j, fmt.Errorf("queue full")
 	}
-
 	return j, nil
 }
 
@@ -361,6 +354,93 @@ func (m *Manager) updateJob(j *Job, fn func(*Job)) {
 	fn(j)
 	j.UpdatedAt = time.Now().UTC()
 	m.mu.Unlock()
+}
+
+func (m *Manager) publishImageStats(j *Job, stats ImageStats) {
+	m.updateJob(j, func(x *Job) {
+		if x.ImageStats == nil {
+			x.ImageStats = &ImageStats{}
+		}
+		x.ImageStats.merge(stats)
+	})
+}
+
+func (m *Manager) publishChapterStats(j *Job, stats ChapterStats) {
+	m.updateJob(j, func(x *Job) {
+		if x.ChapterStats == nil {
+			x.ChapterStats = &ChapterStats{}
+		}
+		x.ChapterStats.merge(stats)
+	})
+}
+
+var (
+	rateLimitBackoffs = []time.Duration{12 * time.Second, 25 * time.Second, 45 * time.Second}
+	chapterBackoffs   = []time.Duration{3 * time.Second, 8 * time.Second, 20 * time.Second}
+)
+
+// fetchChapterHTML fetches one chapter with retries. Rate-limit, empty
+// HTML, and other plugin errors all retry with backoff; a chapter is
+// only given up after every attempt fails, and the caller records it
+// in ChapterStats so the whole volume fails loudly.
+func (m *Manager) fetchChapterHTML(ctx context.Context, j *Job, req StartRequest, ch ChapterInput, volPrefix string, doneOffset, totalAll, i int, stats *ChapterStats) (string, bool, error) {
+	var lastErr error
+	lastWasRateLimit := false
+	maxAttempts := len(rateLimitBackoffs)
+	for attempt := 0; attempt <= maxAttempts; attempt++ {
+		m.updateJob(j, func(x *Job) {
+			x.Done = doneOffset + i
+			if attempt == 0 {
+				x.Message = fmt.Sprintf("%s抓取章節 (%d/%d)：%s", volPrefix, doneOffset+i+1, totalAll, truncateRunes(ch.Name, 20))
+			} else {
+				x.Message = fmt.Sprintf("%s重試章節 (%d/%d 第%d次)：%s", volPrefix, doneOffset+i+1, totalAll, attempt, truncateRunes(ch.Name, 18))
+			}
+		})
+		chCtx, chCancel := context.WithTimeout(ctx, 40*time.Second)
+		var chapterHTML string
+		var err error
+		if m.callChapterHTML != nil {
+			chapterHTML, err = m.callChapterHTML(chCtx, req, ch)
+		} else {
+			var raw json.RawMessage
+			raw, err = m.srcMgr.Call(chCtx, req.SourceID, "chapterHtml", map[string]any{"url": ch.URL, "name": ch.Name})
+			if err == nil {
+				var res struct {
+					HTML string `json:"html"`
+				}
+				if json.Unmarshal(raw, &res) != nil {
+					err = fmt.Errorf("插件回傳格式錯誤")
+				} else {
+					chapterHTML = res.HTML
+				}
+			}
+		}
+		chCancel()
+		if err == nil {
+			if verr := validateChapterHTML(chapterHTML); verr != nil {
+				err = verr
+			} else {
+				return chapterHTML, false, nil
+			}
+		}
+		lastErr = err
+		lastWasRateLimit = isRateLimitErr(err)
+		if attempt >= maxAttempts {
+			break
+		}
+		stats.Retries++
+		wait := chapterBackoffs[attempt]
+		if lastWasRateLimit {
+			wait = rateLimitBackoffs[attempt]
+		}
+		log.Printf("[Archiver] 章節 %s 失敗 (%v)，%v 後重試 (%d/%d)...", ch.Name, err, wait, attempt+1, maxAttempts)
+		select {
+		case <-ctx.Done():
+			return "", lastWasRateLimit, ctx.Err()
+		case <-time.After(wait):
+		}
+	}
+	return "", lastWasRateLimit, lastErr
 }
 
 func (m *Manager) worker() {
@@ -385,7 +465,6 @@ func (m *Manager) worker() {
 			err = m.archiveNovelEPUB(ctx, task.job, task.req)
 		}
 		cancel()
-
 		if err != nil {
 			log.Printf("[Archiver] 任務 %s (%s) 失敗: %v", task.job.ID, task.req.BookName, err)
 			m.updateJob(task.job, func(x *Job) {
@@ -395,17 +474,12 @@ func (m *Manager) worker() {
 			})
 			continue
 		}
-
-		// Trigger library rescan so the newly archived book immediately shows up!
 		if m.onComplete != nil {
-			m.updateJob(task.job, func(x *Job) {
-				x.Message = "更新書庫索引中..."
-			})
+			m.updateJob(task.job, func(x *Job) { x.Message = "更新書庫索引中..." })
 			scanCtx, scCancel := context.WithTimeout(m.root, 90*time.Second)
 			m.onComplete(scanCtx)
 			scCancel()
 		}
-
 		m.updateJob(task.job, func(x *Job) {
 			x.Status = "done"
 			if x.PartialNote != "" {
@@ -421,12 +495,6 @@ func (m *Manager) worker() {
 		})
 	}
 }
-
-// --- Illustrated EPUB Archiver (Streams directly to disk -> ultra-low RAM!) ---
-
-var originalImage = regexp.MustCompile(`(?i)\bdata-original\s*=\s*["']([^"']+)["']`)
-var lazyImage = regexp.MustCompile(`(?i)\bdata-src\s*=\s*["']([^"']+)["']`)
-var epubImgRe = regexp.MustCompile(`(?i)<img\b[^>]*?\b(?:src|data-src|data-original)\s*=\s*["']([^"']+)["'][^>]*>`)
 
 func (m *Manager) archiveNovelEPUB(ctx context.Context, j *Job, req StartRequest) error {
 	shouldSplit := req.SplitByVolume == nil || *req.SplitByVolume
@@ -446,7 +514,7 @@ func (m *Manager) archiveNovelEPUB(ctx context.Context, j *Job, req StartRequest
 						if archivedVols > 0 {
 							m.updateJob(j, func(x *Job) {
 								x.Done = doneOffset
-								x.PartialNote = fmt.Sprintf("⚠️ 已完成前 %d 卷，第 %s 抓取中斷（%v）；稍後點「⚡ 只補抓未歸檔」即可接續。", archivedVols, grp.Label, err)
+								x.PartialNote = fmt.Sprintf("⚠️ 已完成前 %d 卷，第 %s 抓取失敗（%v）；該卷未上傳未覆蓋，稍後重派即可。", archivedVols, grp.Label, err)
 							})
 							return nil
 						}
@@ -483,7 +551,6 @@ func (m *Manager) archiveSingleNovelEPUB(ctx context.Context, j *Job, req StartR
 		x.Status = "running"
 		x.Message = volPrefix + "開始抓取輕小說章節與插圖..."
 	})
-
 	safeBook := safeFileName(req.BookName)
 	tmpPath := filepath.Join(os.TempDir(), fmt.Sprintf("cr_epub_%s_%d.epub", j.ID, volNo))
 	f, err := os.Create(tmpPath)
@@ -491,11 +558,14 @@ func (m *Manager) archiveSingleNovelEPUB(ctx context.Context, j *Job, req StartR
 		return false, 0, err
 	}
 	defer os.Remove(tmpPath)
-
 	defer f.Close()
 	zw := zip.NewWriter(f)
-
-	// 1. EPUB mimetype MUST be first entry and uncompressed (Store)
+	defer func() { _ = zw.Close(); _ = f.Close() }()
+	stage, stageErr := newStagingArea(j.ID)
+	if stageErr != nil {
+		return false, 0, stageErr
+	}
+	defer stage.cleanup()
 	mimeHdr := &zip.FileHeader{Name: "mimetype", Method: zip.Store}
 	mw, err := zw.CreateHeader(mimeHdr)
 	if err != nil {
@@ -506,17 +576,9 @@ func (m *Manager) archiveSingleNovelEPUB(ctx context.Context, j *Job, req StartR
 	if _, e := mw.Write([]byte("application/epub+zip")); e != nil {
 		return false, 0, e
 	}
-
-	// 2. META-INF/container.xml
-	if e := writeZipString(zw, "META-INF/container.xml", `<?xml version="1.0" encoding="UTF-8"?>
-<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
-  <rootfiles>
-    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
-  </rootfiles>
-</container>`); e != nil {
+	if e := writeZipString(zw, "META-INF/container.xml", "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\">\n  <rootfiles>\n    <rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/>\n  </rootfiles>\n</container>"); e != nil {
 		return false, 0, e
 	}
-
 	type manifestItem struct {
 		ID   string
 		Href string
@@ -530,151 +592,107 @@ func (m *Manager) archiveSingleNovelEPUB(ctx context.Context, j *Job, req StartR
 		Title string
 	}
 	var spine []spineCh
-	imgMap := make(map[string]string) // remoteURL -> local OEBPS relative href "Images/img_001.jpg"
+	imgMap := make(map[string]string)
 	imgSeq := 0
-
-	// 3. Optional cover image
+	stats := newImageStats()
+	defer func() { m.publishImageStats(j, stats) }()
 	if req.CoverURL != "" {
+		stats.CoverExpected = 1
 		if data, ct, err := m.fetchRemoteBytes(ctx, req.CoverURL, req.SourceID, src.BaseURL+"/"); err == nil && len(data) > 0 {
 			ext := extFromMime(ct)
 			href := "Images/cover" + ext
-
 			if e := writeZipBytes(zw, "OEBPS/"+href, data); e != nil {
 				return false, 0, e
 			}
 			manifest = append(manifest, manifestItem{ID: "cover-img", Href: href, Mime: ct, Prop: "cover-image"})
+			stats.CoverSucceeded = 1
+		} else {
+			stats.CoverFailed = 1
+			stats.Warnings = append(stats.Warnings, fmt.Sprintf("封面下載失敗: %v", err))
+			log.Printf("[Archiver] 封面下載失敗 %s: %v", req.BookName, err)
 		}
 	}
-
-	// 4. Fetch chapters sequentially with polite pacing & automatic rate-limit backoff + circuit breaker
 	successCount := 0
-	consecutiveRateLimits := 0
 	stoppedEarly := false
 	actualFirstIdx, actualLastIdx := 0, 0
+	chStats := newChapterStats(len(req.Chapters))
+	defer func() { m.publishChapterStats(j, chStats) }()
 	baseDelay := 1200 * time.Millisecond
 	if req.SourceID == 1827634460 {
-		// Linovelib has multi-page chapters & strict rate limits
 		baseDelay = 2600 * time.Millisecond
 	}
-
 	for i, ch := range req.Chapters {
-		var raw json.RawMessage
-		var err error
-		lastWasRateLimit := false
-		backoffs := []time.Duration{12 * time.Second, 25 * time.Second, 45 * time.Second}
-
-		for attempt := 0; attempt <= len(backoffs); attempt++ {
-			m.updateJob(j, func(x *Job) {
-				x.Done = doneOffset + i
-				if attempt == 0 {
-					x.Message = fmt.Sprintf("%s抓取章節 (%d/%d)：%s", volPrefix, doneOffset+i+1, totalAll, truncateRunes(ch.Name, 20))
-				} else {
-					x.Message = fmt.Sprintf("%s重試章節 (%d/%d 第%d次)：%s", volPrefix, doneOffset+i+1, totalAll, attempt, truncateRunes(ch.Name, 18))
-				}
-			})
-
-			chCtx, chCancel := context.WithTimeout(ctx, 40*time.Second)
-			raw, err = m.srcMgr.Call(chCtx, req.SourceID, "chapterHtml", map[string]any{
-				"url":  ch.URL,
-				"name": ch.Name,
-			})
-			chCancel()
-			if err == nil {
-				break
-			}
-			errStr := err.Error()
-			isRateLimit := strings.Contains(errStr, "RATE") || strings.Contains(errStr, "429") ||
-				strings.Contains(errStr, "過於頻繁") || strings.Contains(errStr, "timeout") || strings.Contains(errStr, "deadline")
-			lastWasRateLimit = isRateLimit
-			if !isRateLimit || attempt >= len(backoffs) {
-				break
-			}
-			wait := backoffs[attempt]
-			log.Printf("[Archiver] 章節 %s 遭遇限流，暫停 %v 後重試 (%d/%d)...", ch.Name, wait, attempt+1, len(backoffs))
-			m.updateJob(j, func(x *Job) {
-				x.Message = fmt.Sprintf("%s站方限流，暫停 %d 秒後自動重試 (%d/%d)...", volPrefix, int(wait.Seconds()), doneOffset+i+1, totalAll)
-			})
-			select {
-			case <-ctx.Done():
-				zw.Close()
-				f.Close()
+		chHTML, _, ferr := m.fetchChapterHTML(ctx, j, req, ch, volPrefix, doneOffset, totalAll, i, &chStats)
+		if ferr != nil {
+			if ctx.Err() != nil {
 				return false, successCount, ctx.Err()
-			case <-time.After(wait):
 			}
-		}
-
-		if err != nil {
-			log.Printf("[Archiver] 跳過章節 %s: %v", ch.Name, err)
-			if lastWasRateLimit {
-				consecutiveRateLimits++
-				if consecutiveRateLimits >= 2 {
-					stoppedEarly = true
-					log.Printf("[Archiver] 連續 %d 章遭遇限流，啟動自動止損打包（已安全抓到 %d 章）！", consecutiveRateLimits, successCount)
-					break
-				}
-			}
-			// Still pause politely after an error so we don't hammer the site
+			log.Printf("[Archiver] 章節失敗 %s: %v", ch.Name, ferr)
+			chStats.addFailure(ch.Name, ferr.Error())
 			select {
 			case <-ctx.Done():
-				zw.Close()
-				f.Close()
 				return false, successCount, ctx.Err()
 			case <-time.After(baseDelay):
 			}
 			continue
 		}
-		consecutiveRateLimits = 0
-		var res struct {
-			HTML string `json:"html"`
-		}
-		if json.Unmarshal(raw, &res) != nil || strings.TrimSpace(res.HTML) == "" {
-			continue
-		}
-
-		// Download & embed inline illustrations into OEBPS/Images/
 		var imgErr error
-		chBody := epubImgRe.ReplaceAllStringFunc(res.HTML, func(tag string) string {
-			sub := originalImage.FindStringSubmatch(tag)
-			if sub == nil {
-				sub = lazyImage.FindStringSubmatch(tag)
-			}
-			if sub == nil {
-				sub = epubImgRe.FindStringSubmatch(tag)
-			}
-			if len(sub) < 2 {
+		chBody, chExpected := rewriteChapterImages(chHTML, func(c imageCandidate) string {
+			if c.Ignored {
+				stats.Ignored++
 				return ""
 			}
-			orig := resolveAbsURL(sub[1], ch.URL, src.BaseURL)
-			if orig == "" {
-				return ""
-			}
-			localHref, exists := imgMap[orig]
-			if !exists && imgSeq < 150 {
-				if data, ct, err := m.fetchRemoteBytes(ctx, orig, req.SourceID, ch.URL); err == nil && len(data) > 0 {
-					imgSeq++
-					ext := extFromMime(ct)
-					localHref = fmt.Sprintf("Images/img_%03d%s", imgSeq, ext)
-					if e := writeZipBytes(zw, "OEBPS/"+localHref, data); e != nil {
-						imgErr = e
-						return ""
-					}
-					manifest = append(manifest, manifestItem{
-						ID:   fmt.Sprintf("img_%03d", imgSeq),
-						Href: localHref,
-						Mime: ct,
-					})
-					imgMap[orig] = localHref
+			stats.Expected++
+			var abs []string
+			for _, u := range c.URLs {
+				if a := resolveAbsURL(u, ch.URL, src.BaseURL); a != "" {
+					abs = append(abs, a)
 				}
 			}
-			if localHref == "" {
+			if len(abs) == 0 {
+				stats.addFailure(ch.Name, "圖片 URL 無法解析")
 				return ""
 			}
-			return fmt.Sprintf(`<img src="../%s" alt="illustration"/>`, localHref)
+			for _, a := range abs {
+				if href, ok := imgMap[a]; ok {
+					stats.Succeeded++
+					return fmt.Sprintf(`<img src="../%s" alt="illustration"/>`, href)
+				}
+			}
+			data, ct, err := m.fetchImageCandidates(ctx, abs, req.SourceID, ch.URL)
+			if errors.Is(err, errIgnoredImage) {
+				stats.Expected--
+				stats.Ignored++
+				return ""
+			}
+			if err != nil || len(data) == 0 {
+				stats.addFailure(ch.Name, fmt.Sprintf("%v", err))
+				log.Printf("[Archiver] 插圖下載失敗 %s / %s: %v", req.BookName, ch.Name, err)
+				return ""
+			}
+			imgSeq++
+			href := fmt.Sprintf("Images/img_%03d%s", imgSeq, extFromMime(ct))
+			if e := writeZipBytes(zw, "OEBPS/"+href, data); e != nil {
+				imgErr = e
+				stats.addFailure(ch.Name, e.Error())
+				return ""
+			}
+			manifest = append(manifest, manifestItem{ID: fmt.Sprintf("img_%03d", imgSeq), Href: href, Mime: ct})
+			for _, a := range abs {
+				imgMap[a] = href
+			}
+			stats.Succeeded++
+			return fmt.Sprintf(`<img src="../%s" alt="illustration"/>`, href)
 		})
+		if isIllustrationChapter(ch.Name) && chExpected == 0 {
+			stats.Expected++
+			stats.addFailure(ch.Name, "插圖章回傳 0 張圖")
+		}
 
 		chBody = StripLeadingDuplicateTitleHTML(chBody, ch.Name)
 
 		successCount++
+		chStats.Succeeded = successCount
 		if actualFirstIdx == 0 {
 			actualFirstIdx = ch.Index
 		}
@@ -711,10 +729,20 @@ func (m *Manager) archiveSingleNovelEPUB(ctx context.Context, j *Job, req StartR
 		}
 	}
 
+	if err := chStats.err(); err != nil {
+		zw.Close()
+		f.Close()
+		return stoppedEarly, successCount, err
+	}
 	if successCount == 0 {
 		zw.Close()
 		f.Close()
 		return stoppedEarly, 0, fmt.Errorf("沒有任何章節成功抓到內容（該來源可能被網站擋住或需要登入）")
+	}
+	if err := stats.err(); err != nil {
+		zw.Close()
+		f.Close()
+		return stoppedEarly, successCount, err
 	}
 
 	// 5. Write OEBPS/toc.ncx & OEBPS/content.opf
@@ -796,10 +824,21 @@ func (m *Manager) archiveSingleNovelEPUB(ctx context.Context, j *Job, req StartR
 			x.PartialNote = fmt.Sprintf("⚠️ 站方限流自動止損：已安全打包並上傳第 %d~%d 章（共 %d 章）！等 5 分鐘後點「⚡ 只補抓未歸檔」即可無縫接續。", actualFirstIdx, actualLastIdx, successCount)
 		})
 	}
+	if err := ValidateEPUBChapters(tmpPath, imgSeq, len(req.Chapters)); err != nil {
+		return stoppedEarly, successCount, fmt.Errorf("EPUB 完整性驗證失敗，未上傳: %w", err)
+	}
 	filename := safeBook + suffix + ".epub"
 	srcFolder := safeFileName(src.Name)
 	subPath := "輕小說-EPUB/" + srcFolder + "/" + safeBook
-	if err := m.deliverFile(ctx, j, tmpPath, subPath, filename, "application/epub+zip"); err != nil {
+	if err := m.checkEPUBOverwrite(tmpPath, subPath, filename); err != nil {
+		return stoppedEarly, successCount, err
+	}
+	// Staging atomic: the validated EPUB is only delivered now; any
+	// earlier failure left nothing at the destination.
+	if err := stage.adopt(tmpPath, subPath, filename, "application/epub+zip"); err != nil {
+		return stoppedEarly, successCount, err
+	}
+	if err := stage.commitToManager(ctx, m, j); err != nil {
 		return stoppedEarly, successCount, err
 	}
 	m.recordChaptersArchived(MakeBookKey(req.SourceID, req.BookLink, req.BookName), req.BookName, archived)
@@ -855,11 +894,14 @@ func (m *Manager) archiveSingleNovelMarkdown(ctx context.Context, j *Job, req St
 	safeBook := safeFileName(req.BookName)
 	srcFolder := safeFileName(src.Name)
 	isChapters := req.Format == "md-chapters"
-	if isChapters {
-		defer func() {
-			m.recordChaptersArchived(MakeBookKey(req.SourceID, req.BookLink, req.BookName), req.BookName, archived)
-		}()
+	// Staging atomic: chapters/images/cover are built in a staging dir
+	// and only committed after the whole volume passes image checks.
+	// Failure cleans staging and records no history.
+	stage, stageErr := newStagingArea(j.ID)
+	if stageErr != nil {
+		return false, 0, stageErr
 	}
+	defer stage.cleanup()
 	volPrefix := ""
 	if req.VolumeLabel != "" {
 		if volTotal > 1 {
@@ -899,77 +941,39 @@ func (m *Manager) archiveSingleNovelMarkdown(ctx context.Context, j *Job, req St
 	imgSubPath := bookSubPath + "/images"
 	imgSeq := 0
 	imgMap := make(map[string]string)
+	stats := newImageStats()
+	defer func() { m.publishImageStats(j, stats) }()
 
 	// For chapter-folder mode, also save cover.jpg into images/ if available
 	if isChapters && req.CoverURL != "" {
+		stats.CoverExpected = 1
 		if data, ct, err := m.fetchRemoteBytes(ctx, req.CoverURL, req.SourceID, src.BaseURL+"/"); err == nil && len(data) > 0 {
-			tmpCov := filepath.Join(os.TempDir(), fmt.Sprintf("cr_mdcov_%s%s", j.ID, extFromMime(ct)))
-			if os.WriteFile(tmpCov, data, 0o644) == nil {
-				_ = m.deliverFile(ctx, j, tmpCov, imgSubPath, "cover"+extFromMime(ct), ct)
-				_ = os.Remove(tmpCov)
+			if err := stage.write(data, imgSubPath, "cover"+extFromMime(ct), ct); err != nil {
+				stats.CoverFailed = 1
+				stats.Warnings = append(stats.Warnings, fmt.Sprintf("封面暫存失敗: %v", err))
+			} else {
+				stats.CoverSucceeded = 1
 			}
+		} else {
+			stats.CoverFailed = 1
+			stats.Warnings = append(stats.Warnings, fmt.Sprintf("封面下載失敗: %v", err))
 		}
 	}
 
 	successCount := 0
-	consecutiveRateLimits := 0
 	stoppedEarly := false
 	actualFirstIdx, actualLastIdx := 0, 0
-	backoffs := []time.Duration{12 * time.Second, 25 * time.Second, 45 * time.Second}
+	chStats := newChapterStats(len(req.Chapters))
+	defer func() { m.publishChapterStats(j, chStats) }()
 
 	for i, ch := range req.Chapters {
-		var raw json.RawMessage
-		var err error
-		lastWasRateLimit := false
-
-		for attempt := 0; attempt <= len(backoffs); attempt++ {
-			m.updateJob(j, func(x *Job) {
-				x.Done = doneOffset + i
-				if attempt == 0 {
-					x.Message = fmt.Sprintf("%s抓取 MD 章節 (%d/%d)：%s", volPrefix, doneOffset+i+1, totalAll, truncateRunes(ch.Name, 20))
-				} else {
-					x.Message = fmt.Sprintf("%s重試 MD 章節 (%d/%d 第%d次)：%s", volPrefix, doneOffset+i+1, totalAll, attempt, truncateRunes(ch.Name, 18))
-				}
-			})
-
-			chCtx, chCancel := context.WithTimeout(ctx, 40*time.Second)
-			raw, err = m.srcMgr.Call(chCtx, req.SourceID, "chapterHtml", map[string]any{
-				"url":  ch.URL,
-				"name": ch.Name,
-			})
-			chCancel()
-			if err == nil {
-				break
-			}
-			errStr := err.Error()
-			isRateLimit := strings.Contains(errStr, "RATE") || strings.Contains(errStr, "429") ||
-				strings.Contains(errStr, "過於頻繁") || strings.Contains(errStr, "timeout") || strings.Contains(errStr, "deadline")
-			lastWasRateLimit = isRateLimit
-			if !isRateLimit || attempt >= len(backoffs) {
-				break
-			}
-			wait := backoffs[attempt]
-			log.Printf("[Archiver/MD] 章節 %s 遭遇限流，暫停 %v 後重試 (%d/%d)...", ch.Name, wait, attempt+1, len(backoffs))
-			m.updateJob(j, func(x *Job) {
-				x.Message = fmt.Sprintf("%s站方限流，暫停 %d 秒後自動重試 (%d/%d)...", volPrefix, int(wait.Seconds()), doneOffset+i+1, totalAll)
-			})
-			select {
-			case <-ctx.Done():
+		chHTML, _, ferr := m.fetchChapterHTML(ctx, j, req, ch, volPrefix, doneOffset, totalAll, i, &chStats)
+		if ferr != nil {
+			if ctx.Err() != nil {
 				return false, successCount, ctx.Err()
-			case <-time.After(wait):
 			}
-		}
-
-		if err != nil {
-			log.Printf("[Archiver/MD] 跳過章節 %s: %v", ch.Name, err)
-			if lastWasRateLimit {
-				consecutiveRateLimits++
-				if consecutiveRateLimits >= 2 {
-					stoppedEarly = true
-					log.Printf("[Archiver/MD] 連續 %d 章遭遇限流，啟動自動止損打包（已安全抓到 %d 章）！", consecutiveRateLimits, successCount)
-					break
-				}
-			}
+			log.Printf("[Archiver] 章節失敗 %s: %v", ch.Name, ferr)
+			chStats.addFailure(ch.Name, ferr.Error())
 			select {
 			case <-ctx.Done():
 				return false, successCount, ctx.Err()
@@ -977,59 +981,63 @@ func (m *Manager) archiveSingleNovelMarkdown(ctx context.Context, j *Job, req St
 			}
 			continue
 		}
-		consecutiveRateLimits = 0
-
-		var res struct {
-			HTML string `json:"html"`
-		}
-		if json.Unmarshal(raw, &res) != nil || strings.TrimSpace(res.HTML) == "" {
-			continue
-		}
-
-		// Replace <img> tags with Markdown image syntax before converting HTML to Markdown
-		preMD := epubImgRe.ReplaceAllStringFunc(res.HTML, func(tag string) string {
-			sub := originalImage.FindStringSubmatch(tag)
-			if sub == nil {
-				sub = lazyImage.FindStringSubmatch(tag)
-			}
-			if sub == nil {
-				sub = epubImgRe.FindStringSubmatch(tag)
-			}
-			if len(sub) < 2 {
+		preMD, chExpected := rewriteChapterImages(chHTML, func(c imageCandidate) string {
+			if c.Ignored {
+				stats.Ignored++
 				return ""
 			}
-			orig := resolveAbsURL(sub[1], ch.URL, src.BaseURL)
-			if orig == "" {
+			stats.Expected++
+			var abs []string
+			for _, u := range c.URLs {
+				if a := resolveAbsURL(u, ch.URL, src.BaseURL); a != "" {
+					abs = append(abs, a)
+				}
+			}
+			if len(abs) == 0 {
+				stats.addFailure(ch.Name, "圖片 URL 無法解析")
 				return ""
 			}
 			if !isChapters {
-				// Single-file MD: keep remote image link cleanly
-				return "\n\n![插圖](" + orig + ")\n\n"
+				stats.Succeeded++
+				return "\n\n![插圖](" + abs[0] + ")\n\n"
 			}
-			// Chapter-folder MD: download illustration into images/ subfolder!
-			relHref, exists := imgMap[orig]
-			if !exists && imgSeq < 150 {
-				if data, ct, err := m.fetchRemoteBytes(ctx, orig, req.SourceID, ch.URL); err == nil && len(data) > 0 {
-					imgSeq++
-					imgName := fmt.Sprintf("img_%03d%s", imgSeq, extFromMime(ct))
-					tmpImg := filepath.Join(os.TempDir(), fmt.Sprintf("cr_mdimg_%s_%d%s", j.ID, imgSeq, extFromMime(ct)))
-					if os.WriteFile(tmpImg, data, 0o644) == nil {
-						if err := m.deliverFile(ctx, j, tmpImg, imgSubPath, imgName, ct); err == nil {
-							relHref = "images/" + imgName
-							imgMap[orig] = relHref
-						}
-						_ = os.Remove(tmpImg)
-					}
+			for _, a := range abs {
+				if href, ok := imgMap[a]; ok {
+					stats.Succeeded++
+					return "\n\n![插圖](" + href + ")\n\n"
 				}
 			}
-			if relHref == "" {
+			data, ct, err := m.fetchImageCandidates(ctx, abs, req.SourceID, ch.URL)
+			if errors.Is(err, errIgnoredImage) {
+				stats.Expected--
+				stats.Ignored++
 				return ""
 			}
+			if err != nil || len(data) == 0 {
+				stats.addFailure(ch.Name, fmt.Sprintf("%v", err))
+				return ""
+			}
+			imgSeq++
+			imgName := fmt.Sprintf("img_%03d%s", imgSeq, extFromMime(ct))
+			if err := stage.write(data, imgSubPath, imgName, ct); err != nil {
+				stats.addFailure(ch.Name, "圖片暫存寫入失敗: "+err.Error())
+				return ""
+			}
+			relHref := "images/" + imgName
+			for _, a := range abs {
+				imgMap[a] = relHref
+			}
+			stats.Succeeded++
 			return "\n\n![插圖](" + relHref + ")\n\n"
 		})
+		if isIllustrationChapter(ch.Name) && chExpected == 0 {
+			stats.Expected++
+			stats.addFailure(ch.Name, "插圖章回傳 0 張圖")
+		}
 
 		mdBody := StripLeadingDuplicateTitleMD(reader.HTMLToMarkdown(preMD), ch.Name)
 		successCount++
+		chStats.Succeeded = successCount
 		if actualFirstIdx == 0 {
 			actualFirstIdx = ch.Index
 		}
@@ -1042,14 +1050,8 @@ func (m *Manager) archiveSingleNovelMarkdown(ctx context.Context, j *Job, req St
 			}
 			chMD := "# " + ch.Name + "\n\n" + mdBody + "\n"
 			chFile := fmt.Sprintf("%03d_%s.md", chNum, safeFileName(ch.Name))
-			tmpMD := filepath.Join(os.TempDir(), fmt.Sprintf("cr_mdch_%s_%d.md", j.ID, chNum))
-			if err := os.WriteFile(tmpMD, []byte(chMD), 0o644); err != nil {
+			if err := stage.write([]byte(chMD), bookSubPath, chFile, "text/markdown"); err != nil {
 				return false, successCount, err
-			}
-			errDel := m.deliverFile(ctx, j, tmpMD, bookSubPath, chFile, "text/markdown")
-			_ = os.Remove(tmpMD)
-			if errDel != nil {
-				return false, successCount, errDel
 			}
 			archived = append(archived, ch.URL)
 		} else {
@@ -1066,8 +1068,16 @@ func (m *Manager) archiveSingleNovelMarkdown(ctx context.Context, j *Job, req St
 		}
 	}
 
+	if err := chStats.err(); err != nil {
+		return stoppedEarly, successCount, err
+	}
 	if successCount == 0 {
 		return stoppedEarly, 0, fmt.Errorf("沒有任何章節成功抓到內容（來源可能受限或需登入）")
+	}
+	if err := stats.err(); err != nil {
+		// Staging is cleaned by defer; nothing was delivered and no
+		// history is recorded for incomplete volumes.
+		return stoppedEarly, successCount, err
 	}
 
 	if stoppedEarly && actualFirstIdx > 0 && actualLastIdx > 0 {
@@ -1078,11 +1088,6 @@ func (m *Manager) archiveSingleNovelMarkdown(ctx context.Context, j *Job, req St
 	}
 
 	if !isChapters {
-		tmpMD := filepath.Join(os.TempDir(), fmt.Sprintf("cr_mdsingle_%s_%d.md", j.ID, volNo))
-		if err := os.WriteFile(tmpMD, []byte(singleBuf.String()), 0o644); err != nil {
-			return stoppedEarly, successCount, err
-		}
-		defer os.Remove(tmpMD)
 		suffix := rangeSuffix(req)
 		if stoppedEarly && actualFirstIdx > 0 && actualLastIdx > 0 {
 			if req.VolumeLabel != "" {
@@ -1091,13 +1096,18 @@ func (m *Manager) archiveSingleNovelMarkdown(ctx context.Context, j *Job, req St
 				suffix = fmt.Sprintf("_ch%03d-%03d", actualFirstIdx, actualLastIdx)
 			}
 		}
-		if err := m.deliverFile(ctx, j, tmpMD, "輕小說-MD/"+srcFolder+"/"+safeBook, safeBook+suffix+".md", "text/markdown"); err != nil {
+		if err := m.checkTextOverwrite(singleBuf.String(), "輕小說-MD/"+srcFolder+"/"+safeBook, safeBook+suffix+".md"); err != nil {
+			return stoppedEarly, successCount, err
+		}
+		if err := stage.write([]byte(singleBuf.String()), "輕小說-MD/"+srcFolder+"/"+safeBook, safeBook+suffix+".md", "text/markdown"); err != nil {
 			return stoppedEarly, successCount, err
 		}
 	}
-	if !isChapters {
-		m.recordChaptersArchived(MakeBookKey(req.SourceID, req.BookLink, req.BookName), req.BookName, archived)
+	// Atomic commit: only now do staged files reach the destination.
+	if err := stage.commitToManager(ctx, m, j); err != nil {
+		return stoppedEarly, successCount, err
 	}
+	m.recordChaptersArchived(MakeBookKey(req.SourceID, req.BookLink, req.BookName), req.BookName, archived)
 	return stoppedEarly, successCount, nil
 }
 
@@ -1113,6 +1123,10 @@ func (m *Manager) archiveManga(ctx context.Context, j *Job, req StartRequest) er
 	srcFolder := safeFileName(src.Name)
 	subPath := "漫畫/" + srcFolder + "/" + safeBook
 	archivedAny := false
+	stats := newImageStats()
+	defer func() { m.publishImageStats(j, stats) }()
+	chStats := newChapterStats(len(req.Chapters))
+	defer func() { m.publishChapterStats(j, chStats) }()
 
 	for i, ch := range req.Chapters {
 		m.updateJob(j, func(x *Job) {
@@ -1126,6 +1140,9 @@ func (m *Manager) archiveManga(ctx context.Context, j *Job, req StartRequest) er
 		pgCancel()
 		if err != nil {
 			log.Printf("[Archiver] 漫畫章節 %s 失敗: %v", ch.Name, err)
+			stats.Expected++
+			stats.addFailure(ch.Name, err.Error())
+			chStats.addFailure(ch.Name, err.Error())
 			continue
 		}
 		var pages []struct {
@@ -1133,8 +1150,12 @@ func (m *Manager) archiveManga(ctx context.Context, j *Job, req StartRequest) er
 			Headers map[string]string `json:"headers"`
 		}
 		if json.Unmarshal(raw, &pages) != nil || len(pages) == 0 {
+			stats.Expected++
+			stats.addFailure(ch.Name, "漫畫頁面清單為空")
+			chStats.addFailure(ch.Name, "漫畫頁面清單為空")
 			continue
 		}
+		stats.Expected += len(pages)
 
 		tmpPath := filepath.Join(os.TempDir(), fmt.Sprintf("cr_cbz_%s_%d.cbz", j.ID, i))
 		f, err := os.Create(tmpPath)
@@ -1235,7 +1256,12 @@ func (m *Manager) archiveManga(ctx context.Context, j *Job, req StartRequest) er
 			return fileErr
 		}
 
+		stats.Succeeded += okPages
 		if okPages != len(pages) {
+			for k := 0; k < len(pages)-okPages; k++ {
+				stats.addFailure(ch.Name, "漫畫頁下載失敗")
+			}
+			chStats.addFailure(ch.Name, "漫畫頁下載不完整")
 			_ = os.Remove(tmpPath)
 			continue
 		}
@@ -1252,10 +1278,17 @@ func (m *Manager) archiveManga(ctx context.Context, j *Job, req StartRequest) er
 		_ = os.Remove(tmpPath)
 		archived = append(archived, ch.URL)
 		archivedAny = true
+		chStats.Succeeded++
 	}
 
+	if err := chStats.err(); err != nil {
+		return err
+	}
 	if !archivedAny {
 		return fmt.Errorf("沒有任何漫畫話數成功抓取（來源可能受限或逾時）")
+	}
+	if err := stats.err(); err != nil {
+		return err
 	}
 	return nil
 }
@@ -1263,6 +1296,16 @@ func (m *Manager) archiveManga(ctx context.Context, j *Job, req StartRequest) er
 // --- Delivery: Upload to Google Drive via Apps Script Bridge OR store in local data/archived/ ---
 
 func (m *Manager) deliverFile(ctx context.Context, j *Job, localTmp, subPath, filename, mimeType string) error {
+	_, err := m.deliverFileResult(ctx, j, localTmp, subPath, filename, mimeType)
+	return err
+}
+
+// deliverFileResult delivers one file and returns the local destination
+// path when it landed on local disk ("" after a remote upload), so
+// staging commit can roll back local files on later failure. The local
+// write itself is atomic (guard.Write: temp file + rename in the same
+// directory), so a failed copy never leaves a truncated destination.
+func (m *Manager) deliverFileResult(ctx context.Context, j *Job, localTmp, subPath, filename, mimeType string) (string, error) {
 	if m.UploadConfigured() {
 		m.updateJob(j, func(x *Job) {
 			x.Status = "uploading"
@@ -1274,17 +1317,20 @@ func (m *Manager) deliverFile(ctx context.Context, j *Job, localTmp, subPath, fi
 				x.Destination = "local"
 			})
 		} else {
-			return nil
+			return "", nil
 		}
 	}
 
 	// Local archived folder fallback (auto-scanned into CloudReader library!)
 	dstDir := filepath.Join(m.archive, filepath.FromSlash(subPath))
 	if err := os.MkdirAll(dstDir, 0o755); err != nil {
-		return err
+		return "", err
 	}
 	dstPath := filepath.Join(dstDir, filename)
-	return copyFile(localTmp, dstPath)
+	if err := copyFile(localTmp, dstPath); err != nil {
+		return "", err
+	}
+	return dstPath, nil
 }
 
 func (m *Manager) uploadViaAppsScript(ctx context.Context, filePath, subPath, filename, mimeType string) error {
@@ -1377,50 +1423,7 @@ func (m *Manager) uploadViaAppsScript(ctx context.Context, filePath, subPath, fi
 }
 
 func (m *Manager) fetchRemoteBytes(ctx context.Context, targetURL string, sourceID int64, referer string) ([]byte, string, error) {
-	u, err := sources.IsSafeExternalURL(targetURL)
-	if err != nil {
-		return nil, "", err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
-	if err != nil {
-		return nil, "", err
-	}
-	prefs := m.srcMgr.GetPrefs(sourceID)
-	ua, _ := prefs["_userAgent"].(string)
-	if ua == "" {
-		ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-	}
-	req.Header.Set("User-Agent", ua)
-	if referer != "" {
-		req.Header.Set("Referer", referer)
-	}
-	if ck, ok := prefs["_cookie"].(string); ok && ck != "" {
-		if src, ok := m.srcMgr.GetSource(sourceID); ok && sources.SameDomain(src.BaseURL, targetURL) {
-			req.Header.Set("Cookie", ck)
-		}
-	}
-
-	resp, err := sources.FetchMedia(req)
-	if err != nil {
-		return nil, "", err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return nil, "", fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-	b, err := io.ReadAll(io.LimitReader(resp.Body, 15<<20))
-	if err != nil {
-		return nil, "", err
-	}
-	ct := resp.Header.Get("Content-Type")
-	if idx := strings.IndexByte(ct, ';'); idx >= 0 {
-		ct = strings.TrimSpace(ct[:idx])
-	}
-	if ct == "" || ct == "application/octet-stream" {
-		ct = mimeFromExt(path.Ext(u.Path))
-	}
-	return b, ct, nil
+	return m.fetchImageCandidates(ctx, []string{targetURL}, sourceID, referer)
 }
 
 func writeZipString(zw *zip.Writer, name, content string) error {

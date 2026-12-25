@@ -6,6 +6,8 @@ import readline from 'node:readline';
 import vm from 'node:vm';
 import dns from 'node:dns/promises';
 import { BlockList, isIP } from 'node:net';
+import { firstSrcsetUrl } from './srcset.mjs';
+import { sourceCookie } from './cookie.mjs';
 
 const undiciMod = await import('undici').catch(() => null);
 const UndiciAgent = undiciMod?.Agent || null;
@@ -58,13 +60,17 @@ async function publicFetch(input, options) {
   throw new Error('Too many redirects');
 }
 
-function sourceCookie(prefs, baseUrl, target) {
-  if (!prefs._cookie || !baseUrl) return '';
+
+
+const _cookieLogSeen = new Set();
+function logCookieDecision(url, prefs, sent) {
   try {
-    const host = new URL(target).hostname;
-    const base = new URL(baseUrl).hostname.replace(/^www\./, '');
-    return host === base || host.endsWith('.' + base) ? prefs._cookie : '';
-  } catch { return ''; }
+    const host = new URL(url).hostname;
+    const key = host + '|' + sent;
+    if (_cookieLogSeen.has(key)) return;
+    _cookieLogSeen.add(key);
+    console.error(`[runner] host=${host} cookieSent=${sent} uaCustom=${Boolean(prefs && prefs._userAgent)}`);
+  } catch {}
 }
 
 async function readBodyWithLimit(res, maxBytes = 8 * 1024 * 1024, controller) {
@@ -140,6 +146,7 @@ function installStringHelpers(proto) {
 installStringHelpers(String.prototype);
 
 // --- Mangayomi Document / Element DOM Bridge (backed by cheerio) ---
+
 class MElement {
   constructor($, el) {
     this.$ = $;
@@ -161,10 +168,10 @@ class MElement {
     return this.el && this.el.name ? String(this.el.name) : '';
   }
   get getSrc() {
-    return this.attr('src') || this.attr('data-src') || this.attr('data-original') || this.attr('data-lazy-src') || '';
+    return this.attr('data-original') || this.attr('data-src') || this.attr('data-lazy-src') || this.attr('src') || firstSrcsetUrl(this.attr('data-srcset') || this.attr('srcset')) || '';
   }
   get getDataSrc() {
-    return this.attr('data-src') || this.attr('data-original') || this.attr('src') || '';
+    return this.attr('data-src') || this.attr('data-original') || this.attr('data-lazy-src') || this.attr('src') || firstSrcsetUrl(this.attr('data-srcset') || this.attr('srcset')) || '';
   }
   get getImg() {
     if (!this.el) return '';
@@ -369,6 +376,7 @@ function createClientClass(cookieJar, prefsMap, baseUrl) {
       const jarCookie = cookieJar.getHeader(url);
       const cookieParts = [];
       const customCookie = sourceCookie(prefsMap, baseUrl, url);
+      logCookieDecision(url, prefsMap, Boolean(customCookie));
       if (customCookie) cookieParts.push(customCookie);
       if (jarCookie) cookieParts.push(jarCookie);
       const existingKey = Object.keys(merged).find((k) => k.toLowerCase() === 'cookie');
@@ -656,6 +664,7 @@ function createVirtualWebview(cookieJar, prefsMap, baseUrl) {
       const jarCookie = cookieJar.getHeader(urlStr);
       const parts = [];
       const customCookie = sourceCookie(prefsMap, baseUrl, urlStr);
+      logCookieDecision(urlStr, prefsMap, Boolean(customCookie));
       if (customCookie) parts.push(customCookie);
       if (jarCookie) parts.push(jarCookie);
       const ckKey = Object.keys(h).find((k) => k.toLowerCase() === 'cookie');

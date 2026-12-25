@@ -104,6 +104,41 @@ def seed_local_catalog():
         shutil.copytree(src_plugins, dst_plugins)
 
 
+def sync_source_prefs(local_url, remote_url, secret, fetch=None, post=None):
+    """Pull all cloud-saved source prefs into the local engine.
+
+    Every pref is pushed as-is (plugin prefs such as reading mode keep
+    their original types); syncing only cookie/UA left plugin settings
+    stuck at the local engine's old values. Cookie and UA are always
+    pushed together (cf_clearance is bound to UA): when the cloud has
+    neither, both are explicitly cleared locally. Values are never
+    printed.
+    """
+    if not remote_url:
+        return 0
+    fetch = fetch or (lambda: api_json(remote_url, "/api/pc-queue/source-prefs", secret=secret, timeout=15))
+    post = post or (lambda sid, payload: api_json(local_url, f"/api/sources/{sid}/prefs", method="POST", payload=payload, timeout=15))
+    try:
+        prefs = (fetch() or {}).get("prefs") or {}
+    except Exception as e:
+        print(f"[Prefs] 同步雲端來源設定失敗（沿用本機設定）: {e}", flush=True)
+        return 0
+    synced = 0
+    for sid, saved in prefs.items():
+        if not str(sid).isdigit() or not isinstance(saved, dict):
+            continue
+        payload = dict(saved)
+        payload["_cookie"] = str(saved.get("_cookie") or "")
+        payload["_userAgent"] = str(saved.get("_userAgent") or "")
+        try:
+            post(sid, payload)
+            synced += 1
+        except Exception as e:
+            print(f"[Prefs] 來源 {sid} 設定同步失敗: {e}", flush=True)
+    if synced:
+        print(f"[Prefs] 已同步 {synced} 個來源的設定到本機引擎", flush=True)
+    return synced
+
 def trim_server_log(stream):
     if os.fstat(stream.fileno()).st_size >= 5 * 1024 * 1024:
         stream.truncate(0)
@@ -339,7 +374,13 @@ def is_rate_limit_error(msg):
     )
 
 
-def report_progress(origin_url, secret, task_id, status, done, total, message, error="", book_name="", cursor=0):
+def report_progress(origin_url, secret, task_id, status, done, total, message, error="", book_name="", cursor=0, job=None):
+    payload_extra = {}
+    if job:
+        if job.get("imageStats"):
+            payload_extra["imageStats"] = job["imageStats"]
+        if job.get("chapterStats"):
+            payload_extra["chapterStats"] = job["chapterStats"]
     try:
         api_json(origin_url, "/api/pc-queue/report", method="POST", secret=secret, payload={
             "id": task_id,
@@ -350,6 +391,7 @@ def report_progress(origin_url, secret, task_id, status, done, total, message, e
             "message": message,
             "error": error,
             "bookName": book_name,
+            **payload_extra,
         }, timeout=15)
     except Exception as e:
         print(f"       [WARN] 回報進度失敗: {e}", flush=True)
@@ -392,6 +434,7 @@ def _execute_task(local_url, origin_url, secret, task):
     cover_url = task.get("coverUrl") or ""
 
     print(f"\n[接單] 任務 {task_id} | {book_name} ({fmt})", flush=True)
+    sync_source_prefs(local_url, origin_url if origin_url != local_url else "", secret)
 
     # Auto-detect source & fetch detail if caller sent a minimal URL-only POST!
     if source_id == 0:
@@ -558,7 +601,7 @@ def _execute_task(local_url, origin_url, secret, task):
             msg = f"{batch_desc}：{job.get('message') or job.get('status')}"
             if msg != last_line:
                 print(f"       [{cur_done}/{target_count}] {msg}", flush=True)
-                report_progress(origin_url, secret, task_id, "running", cur_done, target_count, msg, book_name=book_name)
+                report_progress(origin_url, secret, task_id, "running", cur_done, target_count, msg, book_name=book_name, job=job)
                 last_line = msg
             if job.get("status") in ("done", "error"):
                 break
@@ -620,7 +663,7 @@ def _execute_task(local_url, origin_url, secret, task):
                 hard_retries += 1
                 print(f"       ⚠️ 批次失敗 ({hard_retries}/3): {err_msg}", flush=True)
                 if hard_retries >= 3:
-                    report_progress(origin_url, secret, task_id, "error", completed, target_count, "下載失敗", err_msg, book_name=book_name)
+                    report_progress(origin_url, secret, task_id, "error", completed, target_count, "下載失敗", err_msg, book_name=book_name, job=job)
                     return
                 report_progress(origin_url, secret, task_id, "running", completed, target_count, f"遇錯誤暫停 5 分鐘後重試 ({hard_retries}/3)...", book_name=book_name)
                 sleep_interruptible(300, "錯誤冷卻 5 分鐘")
@@ -667,6 +710,7 @@ def main():
         if len(srcs) <= 1:
             api_json(local_url, "/api/sources/refresh", method="POST", timeout=60)
 
+        sync_source_prefs(local_url, args.remote, args.secret)
         stats = api_json(local_url, "/api/stats", timeout=10)
         print("============================================================", flush=True)
         print(f" 🖥️  CloudReader 家用電腦下載 Worker 已就緒 ({args.name})", flush=True)

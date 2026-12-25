@@ -295,6 +295,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/pc-queue/claim", s.requireAuthOrWorker(s.handlePCQueueClaim))
 	mux.HandleFunc("/api/pc-queue/report", s.requireAuthOrWorker(s.handlePCQueueReport))
 	mux.HandleFunc("/api/pc-queue/delete", s.requireAuthOrWorker(s.handlePCQueueDelete))
+	mux.HandleFunc("/api/pc-queue/source-prefs", s.requireAuthOrWorker(s.handlePCQueueSourcePrefs))
 
 	// Embedded Web UI (pre-compressed gzip + strong ETag + 304 Not Modified)
 	webSub, err := fs.Sub(webFiles, "web")

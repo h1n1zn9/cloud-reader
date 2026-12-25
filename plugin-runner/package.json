@@ -6,5 +6,8 @@
   "dependencies": {
     "cheerio": "^1.0.0",
     "undici": "^7.19.0"
+  },
+  "scripts": {
+    "test": "node --test srcset.test.mjs cookie.test.mjs"
   }
 }

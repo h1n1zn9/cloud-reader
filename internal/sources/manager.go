@@ -436,6 +436,46 @@ func (m *Manager) GetPrefs(sourceID int64) map[string]any {
 	return out
 }
 
+// AllPrefs returns a deep copy of every stored pref per source, for
+// syncing cloud-saved settings to the PC worker's local engine. This
+// includes _cookie/_userAgent and plugin prefs such as the reading-mode
+// selection; syncing only the credential pair left plugin prefs (e.g.
+// mobile-page vs desktop entry) stuck at the local engine's old value.
+// Sources are returned even when all values are empty so a cleared
+// setting propagates instead of leaving a stale local copy.
+func (m *Manager) AllPrefs() map[string]map[string]any {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make(map[string]map[string]any, len(m.prefs))
+	for sid, pm := range m.prefs {
+		cp := make(map[string]any, len(pm))
+		for k, v := range pm {
+			cp[k] = clonePrefValue(v)
+		}
+		out[sid] = cp
+	}
+	return out
+}
+
+func clonePrefValue(v any) any {
+	switch t := v.(type) {
+	case map[string]any:
+		cp := make(map[string]any, len(t))
+		for k, inner := range t {
+			cp[k] = clonePrefValue(inner)
+		}
+		return cp
+	case []any:
+		cp := make([]any, len(t))
+		for i, inner := range t {
+			cp[i] = clonePrefValue(inner)
+		}
+		return cp
+	default:
+		return v
+	}
+}
+
 func (m *Manager) SavePrefs(sourceID int64, updates map[string]any) error {
 	key := strconv.FormatInt(sourceID, 10)
 	m.mu.Lock()

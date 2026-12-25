@@ -235,7 +235,7 @@
     }
   }
 
-  const APP_ASSET_VERSION = '45';
+  const APP_ASSET_VERSION = '51';
   const SW_RELOAD_GUARD_KEY = 'cr_sw_reload_guard_v1';
   const SW_UPDATE_CHECK_COOLDOWN_MS = 15000;
   let swRegistration = null;
@@ -5765,12 +5765,196 @@ function saveAudioProgressNow({ beacon = false } = {}) {
 
 
 // --- 閱讀↔有聲書位置同步（Gemini 規劃，Muse 對照現有程式調整） ---
+function audioStripFilePrefix(v) {
+  const t = String(v || '').trim();
+  const stripped = t.replace(/^(?:(?:v|vol\.?)\s*\d+[_\s.\-、:：]+)?(?:\d{1,3}[_\s.\-、:：]+|\d+[_\-、:：]+)(?=\S)/i, '');
+  return stripped || t;
+}
+
+function audioChapterFullNorm(v) {
+  return audioNormText(audioStripFilePrefix(v));
+}
+
+function audioParseCnNum(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return null;
+  if (/^\d+$/.test(s)) return parseInt(s, 10);
+  const digits = { '零': 0, '〇': 0, '一': 1, '二': 2, '兩': 2, '两': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9 };
+  const units = { '十': 10, '百': 100, '千': 1000 };
+  if (!/[十百千]/.test(s)) {
+    let out = 0;
+    for (const ch of s) {
+      if (!(ch in digits)) return null;
+      out = out * 10 + digits[ch];
+    }
+    return out;
+  }
+  let total = 0;
+  let num = 0;
+  let hasNum = false;
+  for (const ch of s) {
+    if (ch in digits) {
+      num = digits[ch];
+      hasNum = true;
+    } else if (ch in units) {
+      total += (hasNum ? num : 1) * units[ch];
+      num = 0;
+      hasNum = false;
+    } else {
+      return null;
+    }
+  }
+  return total + (hasNum ? num : 0);
+}
+
+function audioChapterTag(v) {
+  let t = audioStripFilePrefix(v);
+  if (!t) return null;
+  t = t.replace(/^[【\[「『〈《(（]+\s*/, '');
+  const withoutVol = t.replace(/^(?:(?:v|vol\.?)\s*\d+|第\s*[\d一二三四五六七八九十百千零〇兩两]+\s*卷)[】\]」』〉》)）_\s.\-、:：]+/i, '');
+  if (withoutVol !== t && /^(?:第\s*[\d一二三四五六七八九十百千零〇兩两]+\s*[章節节回話话幕部篇集]|序章|序幕|楔子|最終章|最终章|終章|终章|尾聲|尾声|後記|后记|特典|番外|幕間|幕间|間章|间章|chapter|ch\.?|ep\.?|episode|prologue|epilogue|afterword)/i.test(withoutVol)) {
+    t = withoutVol;
+  }
+  let m = t.match(/^第\s*([\d一二三四五六七八九十百千零〇兩两]+)\s*([章節节回話话卷幕部篇集])[】\]」』〉》)）_\s.\-、:：]*(.*)$/);
+  if (m) {
+    const num = audioParseCnNum(m[1]);
+    if (num !== null) {
+      const unit = m[2].replace('节', '節').replace('话', '話');
+      const rest = audioNormText(m[3]);
+      return { key: 'num:' + num + ':' + unit, bare: !rest, repeatable: false };
+    }
+  }
+  m = t.match(/^(?:chapter|ch\.?|ep\.?|episode)\s*(\d+)[】\]」』〉》)）_\s.\-、:：]*(.*)$/i);
+  if (m) {
+    const num = parseInt(m[1], 10);
+    const rest = audioNormText(m[2]);
+    return { key: 'en:' + num, bare: !rest, repeatable: false };
+  }
+  const specialMap = {
+    '序章': { name: '序章', repeatable: false },
+    '序幕': { name: '序幕', repeatable: false },
+    '楔子': { name: '楔子', repeatable: false },
+    '最終章': { name: '終章', repeatable: false },
+    '最终章': { name: '終章', repeatable: false },
+    '終章': { name: '終章', repeatable: false },
+    '终章': { name: '終章', repeatable: false },
+    '尾聲': { name: '尾聲', repeatable: false },
+    '尾声': { name: '尾聲', repeatable: false },
+    '後記': { name: '後記', repeatable: false },
+    '后记': { name: '後記', repeatable: false },
+    '特典': { name: '特典', repeatable: true },
+    '番外': { name: '番外', repeatable: true },
+    '幕間': { name: '幕間', repeatable: true },
+    '幕间': { name: '幕間', repeatable: true },
+    '間章': { name: '間章', repeatable: true },
+    '间章': { name: '間章', repeatable: true },
+  };
+  m = t.match(/^(prologue|epilogue|afterword)(?=$|[】\]」』〉》)）_\s.\-、:：])[】\]」』〉》)）_\s.\-、:：]*(.*)$/i);
+  if (m) {
+    const enMap = { prologue: '序章', epilogue: '終章', afterword: '後記' };
+    const rest = audioNormText(m[2]);
+    return { key: 'special:' + enMap[m[1].toLowerCase()], bare: !rest, repeatable: false };
+  }
+  m = t.match(/^(序章|序幕|楔子|最終章|最终章|終章|终章|尾聲|尾声|後記|后记|特典|番外|幕間|幕间|間章|间章)(?:篇)?(.*)$/);
+  if (m) {
+    const info = specialMap[m[1]];
+    let tail = m[2] || '';
+    let num = null;
+    if (info.repeatable) {
+      const nm = tail.match(/^\s*(?:(\d+)|([\d一二三四五六七八九十百千零〇兩两]+)(?=$|[】\]」』〉》)）_\s.\-、:：〈《「『（(]))(.*)$/);
+      if (nm) {
+        num = audioParseCnNum(nm[1] || nm[2]);
+        tail = nm[3] || '';
+      }
+    }
+    const rest = audioNormText(tail.replace(/^[】\]」』〉》)）_\s.\-、:：]+/, ''));
+    if (num !== null) {
+      return { key: 'special:' + info.name + ':' + num, bare: !rest, repeatable: false };
+    }
+    return { key: 'special:' + info.name, bare: !rest, repeatable: info.repeatable };
+  }
+  m = t.match(/^(.+?)(序章|最終章|最终章|終章|终章|後記|后记|特典|番外|幕間|幕间|間章|间章)(?:篇)?(?=$|[】\]」』〉》)）_\s.\-、:：〈《「『（(])(.*)$/);
+  if (m) {
+    const info = specialMap[m[2]];
+    let tail = m[3] || '';
+    let num = null;
+    if (info.repeatable) {
+      const nm = tail.match(/^\s*(?:(\d+)|([\d一二三四五六七八九十百千零〇兩两]+)(?=$|[】\]」』〉》)）_\s.\-、:：〈《「『（(]))(.*)$/);
+      if (nm) {
+        num = audioParseCnNum(nm[1] || nm[2]);
+        tail = nm[3] || '';
+      }
+    }
+    if (num !== null) {
+      return { key: 'special:' + info.name + ':' + num, bare: false, repeatable: false };
+    }
+    return { key: 'special:' + info.name, bare: false, repeatable: info.repeatable };
+  }
+  return null;
+}
+
+function audioTagsMatch(tagA, tagB) {
+  if (!tagA || !tagB || tagA.key !== tagB.key) return false;
+  if (tagA.repeatable && !tagA.bare && !tagB.bare) return false;
+  return true;
+}
+
+function audioIsNonAudioChapter(v) {
+  let t = audioStripFilePrefix(v);
+  t = t.replace(/^[【\[「『〈《(（\s]+|[】\]」』〉》)）\s]+$/g, '');
+  if (!t) return false;
+  return /^(?:插[圖图畫画]|彩[頁页插圖图]|封[面底]|書封|书封|扉[頁页]|書名[頁页]|书名[頁页]|目[錄录次]|版[權权](?:[頁页]|資[訊讯]|信[息息]|[聲声]明)?|著作[權权]|出版(?:資[訊讯]|信[息息])|(?:製|制)作(?:資[訊讯]|信[息息])|(?:人物|角色)介[紹绍]|登[場场]人物|(?:[內内]容|作品|作者)?[簡简]介|cover|toc|table\s*of\s*contents|copyright|illustrations?|title\s*page|colophon)(?:\s*[\d一二三四五六七八九十百零〇]+)?$/i.test(t);
+}
+
+function audioIsExtraChapter(v) {
+  let t = audioStripFilePrefix(v);
+  t = t.replace(/^[【\[「『〈《(（\s]+/, '');
+  if (!t) return false;
+  return /^(?:短篇|附[錄录]|小劇[場场]|小剧场|特別篇|特别篇|外[傳传]|ss(?=$|[\s_\-.:：〈《「『（(])|bonus(?=$|[\s_\-.:：])|extra(?=$|[\s_\-.:：]))/i.test(t);
+}
+
+function audioFindTitleMatch(queryTitle, items) {
+  if (!Array.isArray(items) || !items.length) return -1;
+  const wantedFull = audioChapterFullNorm(queryTitle);
+  if (wantedFull) {
+    for (let i = 0; i < items.length; i++) {
+      if (audioChapterFullNorm(items[i] && items[i].title) === wantedFull) return i;
+    }
+  }
+  const wantedTag = audioChapterTag(queryTitle);
+  if (wantedTag) {
+    for (let i = 0; i < items.length; i++) {
+      if (audioTagsMatch(wantedTag, audioChapterTag(items[i] && items[i].title))) return i;
+    }
+  }
+  const wantedSub = audioChapterNorm(queryTitle);
+  if (wantedSub) {
+    for (let i = 0; i < items.length; i++) {
+      const itemTitle = items[i] && items[i].title;
+      const itemTag = audioChapterTag(itemTitle);
+      if (wantedTag && itemTag && wantedTag.key !== itemTag.key) continue;
+      if (audioChapterNorm(itemTitle) === wantedSub) return i;
+    }
+    for (let i = 0; i < items.length; i++) {
+      const itemTitle = items[i] && items[i].title;
+      const itemTag = audioChapterTag(itemTitle);
+      if (wantedTag && itemTag && wantedTag.key !== itemTag.key) continue;
+      const t = audioChapterNorm(itemTitle);
+      if (t && Math.min(t.length, wantedSub.length) >= 2 && (t.includes(wantedSub) || wantedSub.includes(t))) {
+        return i;
+      }
+    }
+  }
+  return -1;
+}
+
 function audioChapterNorm(v) {
   let t = String(v || '').trim();
   t = t.replace(/^(?:(?:(?:v|vol\.?|c|ch\.?|ep\.?)\s*\d+|\d+)[_\s.\-、:：]*){1,3}/i, '');
-  t = t.replace(/^(?:第\s*[\d一二三四五六七八九十百零〇]+\s*[章節回話卷幕部篇集])\s*[_\s.\-、:：]*/, '');
+  t = t.replace(/^(?:第\s*[\d一二三四五六七八九十百千零〇兩两]+\s*[章節节回話话卷幕部篇集])\s*[_\s.\-、:：]*/, '');
   return audioNormText(t);
 }
+
 
 function findMatchingAudiobookForNovel() {
   const norm = (v) => audioNormText(String(v || '')).replace(/(有聲書|有声书|audiobook)$/i, '');
@@ -5928,35 +6112,43 @@ async function renderNovelHome() {
 }
 
 function matchChapterToTrack(chapterTitle, chapterIdx, tracks) {
-  const wanted = audioChapterNorm(chapterTitle);
-  if (wanted) {
-    for (let i = 0; i < tracks.length; i++) if (audioChapterNorm(tracks[i].title) === wanted) return i;
-    for (let i = 0; i < tracks.length; i++) {
-      const t = audioChapterNorm(tracks[i].title);
-      if (t && (t.includes(wanted) || wanted.includes(t))) return i;
-    }
+  if (!Array.isArray(tracks) || !tracks.length) return -1;
+  const matched = audioFindTitleMatch(chapterTitle, tracks);
+  if (matched >= 0) return matched;
+  if (audioIsNonAudioChapter(chapterTitle)) return -1;
+  let taggedTracks = 0;
+  for (let i = 0; i < tracks.length; i++) {
+    if (audioChapterTag(tracks[i] && tracks[i].title)) taggedTracks++;
   }
-  return Math.max(0, Math.min(tracks.length - 1, chapterIdx || 0));
+  const tracksHaveTags = taggedTracks * 2 >= tracks.length;
+  const idx = (chapterIdx != null && chapterIdx !== '' && Number.isFinite(Number(chapterIdx)))
+    ? Math.floor(Number(chapterIdx))
+    : 0;
+  if (tracksHaveTags) {
+    if (audioChapterTag(chapterTitle) || audioIsExtraChapter(chapterTitle)) return -1;
+    if (idx < 0 || idx >= tracks.length) return -1;
+  } else if (taggedTracks > 0 && audioIsExtraChapter(chapterTitle) && (idx < 0 || idx >= tracks.length)) {
+    return -1;
+  }
+  return Math.max(0, Math.min(tracks.length - 1, idx));
 }
 
 function resolveAudioNovelStart(override, chapters) {
-  let chapterIdx = -1;
-  const wanted = audioChapterNorm(override.chapterTitle);
-  if (wanted) {
-    for (let i = 0; i < chapters.length; i++) if (audioChapterNorm(chapters[i].title) === wanted) { chapterIdx = i; break; }
-    if (chapterIdx < 0) {
-      for (let i = 0; i < chapters.length; i++) {
-        const t = audioChapterNorm(chapters[i].title);
-        if (t && (t.includes(wanted) || wanted.includes(t))) { chapterIdx = i; break; }
-      }
-    }
-  }
-  if (chapterIdx < 0 && Number.isFinite(Number(override.chapterIdx))) {
-    chapterIdx = Math.max(0, Math.min(chapters.length - 1, Math.floor(Number(override.chapterIdx))));
+  const ov = override || {};
+  let chapterIdx = audioFindTitleMatch(ov.chapterTitle, chapters);
+  if (
+    chapterIdx < 0 &&
+    Array.isArray(chapters) &&
+    chapters.length > 0 &&
+    ov.chapterIdx != null &&
+    ov.chapterIdx !== '' &&
+    Number.isFinite(Number(ov.chapterIdx))
+  ) {
+    chapterIdx = Math.max(0, Math.min(chapters.length - 1, Math.floor(Number(ov.chapterIdx))));
   }
   return {
     chapterIdx,
-    scrollPct: override.scrollPct != null ? Math.max(0, Math.min(1, Number(override.scrollPct) || 0)) : null,
+    scrollPct: ov.scrollPct != null ? Math.max(0, Math.min(1, Number(ov.scrollPct) || 0)) : null,
   };
 }
 
@@ -5981,6 +6173,7 @@ async function openAudiobookFromNovel() {
     const tracks = (meta && meta.tracks) || [];
     if (!tracks.length) { toast('有聲書沒有可播放的音軌'); syncMiniBarVisibility(); return; }
     const trackIndex = matchChapterToTrack(chapter ? chapter.title : '', state.novelChapterIdx, tracks);
+    if (trackIndex < 0) { toast('這一章沒有有聲書'); syncAudioTrackUI(); syncMiniBarVisibility(); return; }
     return openAudiobook(audioBook, { meta, trackIndex, startPct: scrollPct, autoplay: true });
   } catch (err) {
     if (request.stale()) return;
@@ -6051,7 +6244,7 @@ function syncNovelAudioSentenceHighlight({ forceScroll = false } = {}) {
     cache.tracks = audioState.tracks;
     cache.matchedTrackIdx = matchChapterToTrack(ch?.title || '', cache.chapterIdx, cache.tracks);
   }
-  if (cache.matchedTrackIdx !== audioState.trackIdx) {
+  if (cache.matchedTrackIdx < 0 || cache.matchedTrackIdx !== audioState.trackIdx) {
     clearNovelAudioHighlight(); return;
   }
   const spans = novelSentenceState.spans;
@@ -6114,6 +6307,7 @@ async function handleNovelSentenceClick(sentEl) {
       if (!tracks.length) { toast('有聲書沒有可播放的音軌'); syncMiniBarVisibility(); return; }
     }
     const trackIndex = matchChapterToTrack(chapter ? chapter.title : '', state.novelChapterIdx, tracks);
+    if (trackIndex < 0) { toast('這一章沒有有聲書'); syncAudioTrackUI(); syncMiniBarVisibility(); return; }
     const timingUrl = tracks[trackIndex]?.timingUrl;
     const timing = timingUrl ? await fetchTimingByUrl(timingUrl, request.signal, audioBook) : null;
     if (request.stale()) return;

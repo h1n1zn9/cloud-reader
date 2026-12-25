@@ -13,7 +13,7 @@
     window.__crBootT0 = performance.now();
     window.__crBootPromise = fetch('/api/bootstrap', { credentials: 'same-origin' }).catch(function () { return null; });
   </script>
-  <link rel="stylesheet" href="/app.css?v=45" />
+  <link rel="stylesheet" href="/app.css?v=51" />
 </head>
 <body>
   <!-- Persistent Opaque Top Status Bar Shield (prevents iOS 26 top blur bleed) -->
@@ -462,6 +462,6 @@
 
   <input id="backup-file-input" type="file" accept="application/json,.json" class="hidden" />
   <div id="toast" class="toast hidden"></div>
-  <script src="/app.js?v=45"></script>
+  <script src="/app.js?v=51"></script>
 </body>
 </html>

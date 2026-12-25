@@ -45,15 +45,17 @@ type Task struct {
 	Limit           int                     `json:"limit,omitempty"`
 	IncrementalOnly bool                    `json:"incrementalOnly,omitempty"`
 
-	Status     string    `json:"status"` // pending | running | done | error
-	Done       int       `json:"done"`
-	Total      int       `json:"total"`
-	Cursor     int       `json:"cursor,omitempty"` // 1-based next chapter index for crash/reboot resume
-	Message    string    `json:"message"`
-	Error      string    `json:"error,omitempty"`
-	WorkerName string    `json:"workerName,omitempty"`
-	CreatedAt  time.Time `json:"createdAt"`
-	UpdatedAt  time.Time `json:"updatedAt"`
+	Status       string                 `json:"status"` // pending | running | done | error
+	Done         int                    `json:"done"`
+	Total        int                    `json:"total"`
+	Cursor       int                    `json:"cursor,omitempty"` // 1-based next chapter index for crash/reboot resume
+	Message      string                 `json:"message"`
+	Error        string                 `json:"error,omitempty"`
+	WorkerName   string                 `json:"workerName,omitempty"`
+	ImageStats   *archiver.ImageStats   `json:"imageStats,omitempty"`
+	ChapterStats *archiver.ChapterStats `json:"chapterStats,omitempty"`
+	CreatedAt    time.Time              `json:"createdAt"`
+	UpdatedAt    time.Time              `json:"updatedAt"`
 }
 
 type Manager struct {
@@ -100,6 +102,18 @@ func newTaskID() string {
 	var b [4]byte
 	_, _ = rand.Read(b[:])
 	return fmt.Sprintf("pc-%d-%s", time.Now().Unix(), hex.EncodeToString(b[:]))
+}
+
+// cloneTask deep-copies a task so callers never share ImageStats or
+// Chapters with the stored task (race with concurrent Report/List).
+func cloneTask(t *Task) Task {
+	cp := *t
+	cp.ImageStats = t.ImageStats.Clone()
+	cp.ChapterStats = t.ChapterStats.Clone()
+	if t.Chapters != nil {
+		cp.Chapters = append([]archiver.ChapterInput(nil), t.Chapters...)
+	}
+	return cp
 }
 
 func (m *Manager) Enqueue(req EnqueueRequest) (*Task, error) {
@@ -164,7 +178,7 @@ func (m *Manager) Enqueue(req EnqueueRequest) (*Task, error) {
 		m.tasks[:len(m.tasks)+1][len(m.tasks)] = nil
 	}
 	m.saveLocked()
-	cp := *t
+	cp := cloneTask(t)
 	cp.Chapters = nil
 	m.mu.Unlock()
 	return &cp, nil
@@ -176,7 +190,7 @@ func (m *Manager) ListSlim() []Task {
 	defer m.mu.RUnlock()
 	out := make([]Task, 0, len(m.tasks))
 	for i := len(m.tasks) - 1; i >= 0; i-- {
-		cp := *m.tasks[i]
+		cp := cloneTask(m.tasks[i])
 		cp.Chapters = nil
 		out = append(out, cp)
 	}
@@ -212,14 +226,28 @@ func (m *Manager) ClaimNext(workerName string) *Task {
 			}
 			t.UpdatedAt = now
 			m.saveLocked()
-			cp := *t
+			cp := cloneTask(t)
 			return &cp
 		}
 	}
 	return nil
 }
 
-func (m *Manager) Report(id, status string, done, total, cursor int, msg, errMsg, bookName string) (*Task, error) {
+// ReportStats carries optional stats forwarded by the PC worker.
+type ReportStats struct {
+	Image   *archiver.ImageStats
+	Chapter *archiver.ChapterStats
+}
+
+func (m *Manager) Report(id, status string, done, total, cursor int, msg, errMsg, bookName string, imageStats ...*archiver.ImageStats) (*Task, error) {
+	var rs ReportStats
+	if len(imageStats) > 0 {
+		rs.Image = imageStats[0]
+	}
+	return m.ReportWithStats(id, status, done, total, cursor, msg, errMsg, bookName, rs)
+}
+
+func (m *Manager) ReportWithStats(id, status string, done, total, cursor int, msg, errMsg, bookName string, rs ReportStats) (*Task, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := time.Now().UTC()
@@ -245,13 +273,19 @@ func (m *Manager) Report(id, status string, done, total, cursor int, msg, errMsg
 			if bookName != "" {
 				t.BookName = bookName
 			}
+			if rs.Image != nil && (rs.Image.Executed || t.ImageStats == nil || !t.ImageStats.Executed) {
+				t.ImageStats = rs.Image.Clone()
+			}
+			if rs.Chapter != nil && (rs.Chapter.Executed || t.ChapterStats == nil || !t.ChapterStats.Executed) {
+				t.ChapterStats = rs.Chapter.Clone()
+			}
 			t.UpdatedAt = now
 			if t.Status == "done" || t.Status == "error" {
 				// Release chapter slice once finished to keep disk file tiny
 				t.Chapters = nil
 			}
 			m.saveLocked()
-			cp := *t
+			cp := cloneTask(t)
 			cp.Chapters = nil
 			return &cp, nil
 		}

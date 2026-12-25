@@ -1,6 +1,11 @@
 package pcqueue
 
-import "testing"
+import (
+	"sync"
+	"testing"
+
+	"cloud-reader/internal/archiver"
+)
 
 func TestPCQueueLifecycleAndPersistence(t *testing.T) {
 	dir := t.TempDir()
@@ -43,4 +48,63 @@ func TestPCQueueLifecycleAndPersistence(t *testing.T) {
 	if len(list) != 1 || list[0].Status != "done" || list[0].BookName != "Silent Witch" || list[0].Cursor != 31 {
 		t.Fatalf("unexpected reloaded list: %+v", list)
 	}
+}
+
+func TestPCQueueImageStatsExecutedVsNotRun(t *testing.T) {
+	q := NewManager(t.TempDir())
+	task, err := q.Enqueue(EnqueueRequest{URL: "https://example.com/book", Format: "epub"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if task.ImageStats != nil {
+		t.Fatal("new task stats must be nil (not executed)")
+	}
+	// Report without stats preserves nil.
+	if _, err := q.Report(task.ID, "running", 1, 10, 2, "", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := q.ListSlim()[0].ImageStats; got != nil {
+		t.Fatalf("absent stats must stay nil, got %+v", got)
+	}
+	// Executed with zero images is stored distinctly.
+	ran := &archiver.ImageStats{Executed: true}
+	if _, err := q.Report(task.ID, "running", 2, 10, 3, "", "", "", ran); err != nil {
+		t.Fatal(err)
+	}
+	if got := q.ListSlim()[0].ImageStats; got == nil || !got.Executed || got.Expected != 0 {
+		t.Fatalf("executed zero lost: %+v", got)
+	}
+	// Explicit not-executed must not erase executed stats.
+	notRun := &archiver.ImageStats{Executed: false}
+	if _, err := q.Report(task.ID, "running", 3, 10, 4, "", "", "", notRun); err != nil {
+		t.Fatal(err)
+	}
+	if got := q.ListSlim()[0].ImageStats; got == nil || !got.Executed {
+		t.Fatalf("not-executed erased executed stats: %+v", got)
+	}
+}
+
+func TestPCQueueConcurrentReportList(t *testing.T) {
+	q := NewManager(t.TempDir())
+	task, err := q.Enqueue(EnqueueRequest{URL: "https://example.com/book", Format: "epub"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(n int) {
+			defer wg.Done()
+			for k := 0; k < 50; k++ {
+				st := &archiver.ImageStats{Executed: true, Expected: n, FailedChapters: []string{"c"}}
+				_, _ = q.Report(task.ID, "running", k, 100, k+1, "", "", "", st)
+				for _, listed := range q.ListSlim() {
+					if listed.ImageStats != nil {
+						listed.ImageStats.FailedChapters = append(listed.ImageStats.FailedChapters, "x")
+					}
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
 }

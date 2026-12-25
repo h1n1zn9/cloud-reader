@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cloud-reader/internal/archiver"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
@@ -112,20 +113,22 @@ func (s *Server) handlePCQueueReport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		ID       string `json:"id"`
-		Status   string `json:"status"`
-		Done     int    `json:"done"`
-		Total    int    `json:"total"`
-		Cursor   int    `json:"cursor"`
-		Message  string `json:"message"`
-		Error    string `json:"error"`
-		BookName string `json:"bookName"`
+		ID           string                 `json:"id"`
+		Status       string                 `json:"status"`
+		Done         int                    `json:"done"`
+		Total        int                    `json:"total"`
+		Cursor       int                    `json:"cursor"`
+		Message      string                 `json:"message"`
+		Error        string                 `json:"error"`
+		BookName     string                 `json:"bookName"`
+		ImageStats   *archiver.ImageStats   `json:"imageStats,omitempty"`
+		ChapterStats *archiver.ChapterStats `json:"chapterStats,omitempty"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 32768)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json"})
 		return
 	}
-	task, err := s.pcQueue.Report(req.ID, req.Status, req.Done, req.Total, req.Cursor, req.Message, req.Error, req.BookName)
+	task, err := s.pcQueue.ReportWithStats(req.ID, req.Status, req.Done, req.Total, req.Cursor, req.Message, req.Error, req.BookName, pcqueue.ReportStats{Image: req.ImageStats, Chapter: req.ChapterStats})
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
 		return
@@ -195,4 +198,20 @@ func (s *Server) handlePCQueueShortcut(w http.ResponseWriter, r *http.Request) {
 		"format":       task.Format,
 		"workerOnline": online,
 	})
+}
+
+// handlePCQueueSourcePrefs lets the PC worker pull all cloud-saved
+// source prefs (cookie/UA and plugin settings) so its local engine
+// behaves like the cloud one.
+// Worker-secret (or logged-in) auth only; values are never logged.
+func (s *Server) handlePCQueueSourcePrefs(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	prefs := map[string]map[string]any{}
+	if s.sources != nil {
+		prefs = s.sources.AllPrefs()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "prefs": prefs})
 }
