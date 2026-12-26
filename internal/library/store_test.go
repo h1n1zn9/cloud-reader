@@ -96,6 +96,28 @@ func TestNaturalLessZeroAllocEdgeCases(t *testing.T) {
 	}
 }
 
+func TestCacheBudgetEvictsCoverMemAndTracksBytes(t *testing.T) {
+	dir := t.TempDir()
+	st, err := NewStore(dir, dir+"/cache", 1) // 1 MB budget
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := make([]byte, 200*1024)
+	for i := 0; i < 6; i++ {
+		st.WriteCoverCache(string(rune('a'+i)), payload, "image/jpeg")
+	}
+	st.enforceCacheBudget()
+	if got := st.CacheSizeBytes(); got > 1024*1024 {
+		t.Fatalf("expected cache bytes <= 1MB after eviction, got %d", got)
+	}
+	st.coverMemMu.Lock()
+	memCount := len(st.coverMem)
+	st.coverMemMu.Unlock()
+	if memCount >= 6 {
+		t.Fatalf("expected coverMem eviction when disk covers evicted, got %d", memCount)
+	}
+}
+
 func BenchmarkNaturalLess(b *testing.B) {
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {

@@ -4,9 +4,7 @@ import (
 	"archive/zip"
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"encoding/xml"
 	"flag"
 	"fmt"
@@ -56,12 +54,11 @@ type parsedChapter struct {
 }
 
 var (
-	chunkSuffixRe  = regexp.MustCompile(`(?i)_ch(\d+)-(\d+)$`)
-	chLeadNumRe    = regexp.MustCompile(`^\s*(\d{1,5})\s*[|｜]\s*`)
-	bodyExtractRe  = regexp.MustCompile(`(?is)<body[^>]*>(.*)</body>`)
-	imgTagRe       = regexp.MustCompile(`(?i)<img\b[^>]*\bsrc\s*=\s*["']([^"']+)["'][^>]*>`)
-	unsafeNameRe   = regexp.MustCompile(`[<>:"/\\|?*\x00-\x1f]+`)
-	alreadyVolRe   = regexp.MustCompile(`(?i)^.+_(?:第\d+(?:\.\d+)?[卷冊集部]|Ep\.\d+|Alter\.\d+|前日譚|SSS短篇集|SS短篇集|短篇集|生賀短篇|外[傳传]|番外|Web番外|Special book|單行本|[結新]\d+).*\.epub$`)
+	chunkSuffixRe = regexp.MustCompile(`(?i)_ch(\d+)-(\d+)$`)
+	chLeadNumRe   = regexp.MustCompile(`^\s*(\d{1,5})\s*[|｜]\s*`)
+	bodyExtractRe = regexp.MustCompile(`(?is)<body[^>]*>(.*)</body>`)
+	imgTagRe      = regexp.MustCompile(`(?i)<img\b[^>]*\bsrc\s*=\s*["']([^"']+)["'][^>]*>`)
+	alreadyVolRe  = regexp.MustCompile(`(?i)^.+_(?:第\d+(?:\.\d+)?[卷冊集部]|Ep\.\d+|Alter\.\d+|前日譚|SSS短篇集|SS短篇集|短篇集|生賀短篇|外[傳传]|番外|Web番外|Special book|單行本|[結新]\d+).*\.epub$`)
 )
 
 func main() {
@@ -188,7 +185,7 @@ func main() {
 		zc := reader.NewZipCache(client)
 		for _, relPath := range folders {
 			files := byBookFolder[relPath]
-			sort.Slice(files, func(i, j int) bool { return naturalLess(files[i].Name, files[j].Name) })
+			sort.Slice(files, func(i, j int) bool { return library.NaturalLess(files[i].Name, files[j].Name) })
 			fmt.Printf("\n=== %s (%d files) ===\n", relPath, len(files))
 			for fi, df := range files {
 				if len(files) > 4 && fi > 0 && fi < len(files)-2 && fi != len(files)/2 {
@@ -246,7 +243,7 @@ func main() {
 
 		// Sort files naturally so chunks are read in order
 		sort.Slice(files, func(i, j int) bool {
-			return naturalLess(files[i].Name, files[j].Name)
+			return library.NaturalLess(files[i].Name, files[j].Name)
 		})
 
 		tmpDir, err := os.MkdirTemp("", "cr_resplit_*")
@@ -342,7 +339,7 @@ func main() {
 			ImgCount int
 		}
 		var outputs []volOutput
-		safeBook := safeFileName(bookName)
+		safeBook := archiver.SafeFileName(bookName)
 		usedNames := map[string]int{}
 
 		for _, g := range groups {
@@ -361,7 +358,7 @@ func main() {
 				if usedNames[lbl] > 1 {
 					lbl = fmt.Sprintf("%s_%d", lbl, usedNames[lbl])
 				}
-				fname := safeBook + "_" + safeFileName(lbl) + ".epub"
+				fname := safeBook + "_" + archiver.SafeFileName(lbl) + ".epub"
 				imgCnt := 0
 				for _, c := range sub {
 					imgCnt += len(c.Images)
@@ -408,7 +405,7 @@ func main() {
 			fmt.Printf("   ⬆️  上傳 (%d/%d) %s (%.2f MB)...\n", oi+1, len(outputs), o.Filename, float64(st.Size())/1024/1024)
 			var upErr error
 			for attempt := 1; attempt <= 3; attempt++ {
-				upErr = uploadViaAppsScript(ctx, httpClient, cfg, outPath, relPath, o.Filename)
+				upErr = archiver.UploadFileToAppsScript(ctx, httpClient, cfg.GDriveUploadURL, cfg.GDriveUploadSecret, cfg.GDriveFolderID, relPath, o.Filename, "application/epub+zip", outPath)
 				if upErr == nil {
 					break
 				}
@@ -603,10 +600,10 @@ func readEPUBChapters(epubPath string, fileRank int) (string, embeddedImg, []par
 	if coverPath != "" {
 		if b, ok := readEntry(coverPath); ok && len(b) > 0 {
 			if coverMime == "" {
-				coverMime = mimeFromExt(path.Ext(coverPath))
+				coverMime = archiver.MimeFromExt(path.Ext(coverPath))
 			}
 			sum := sha256.Sum256(b)
-			cover = embeddedImg{Data: b, Mime: coverMime, Ext: extFromMime(coverMime), Hash: hex.EncodeToString(sum[:8])}
+			cover = embeddedImg{Data: b, Mime: coverMime, Ext: archiver.ExtFromMime(coverMime), Hash: hex.EncodeToString(sum[:8])}
 		}
 	}
 
@@ -659,13 +656,13 @@ func readEPUBChapters(epubPath string, fileRank int) (string, embeddedImg, []par
 			if !ok || len(data) == 0 {
 				return ""
 			}
-			mime := mimeFromExt(path.Ext(resolved))
+			mime := archiver.MimeFromExt(path.Ext(resolved))
 			sum := sha256.Sum256(data)
 			idx := len(imgs)
 			imgs = append(imgs, embeddedImg{
 				Data: data,
 				Mime: mime,
-				Ext:  extFromMime(mime),
+				Ext:  archiver.ExtFromMime(mime),
 				Hash: hex.EncodeToString(sum[:12]),
 			})
 			return fmt.Sprintf(`<img src="{{IMG:%d}}" alt="illustration"/>`, idx)
@@ -805,29 +802,38 @@ func buildVolumeEPUB(outPath, title, author string, cover embeddedImg, chs []par
 	}
 	defer f.Close()
 	zw := zip.NewWriter(f)
+	defer zw.Close()
 
 	mw, err := zw.CreateHeader(&zip.FileHeader{Name: "mimetype", Method: zip.Store})
 	if err != nil {
 		return err
 	}
-	_, _ = mw.Write([]byte("application/epub+zip"))
+	if _, err := mw.Write([]byte("application/epub+zip")); err != nil {
+		return err
+	}
 
-	writeZipStr(zw, "META-INF/container.xml", `<?xml version="1.0" encoding="UTF-8"?>
+	if err := archiver.WriteZipString(zw, "META-INF/container.xml", `<?xml version="1.0" encoding="UTF-8"?>
 <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
   <rootfiles>
     <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
   </rootfiles>
-</container>`)
+</container>`); err != nil {
+		return err
+	}
 
 	type manItem struct{ ID, Href, Mime, Prop string }
 	var manifest []manItem
 	type spItem struct{ ID, Href, Title string }
 	var spine []spItem
 
+	coverMeta := ""
 	if len(cover.Data) > 0 {
 		href := "Images/cover" + cover.Ext
-		writeZipStored(zw, "OEBPS/"+href, cover.Data)
+		if err := archiver.WriteZipBytes(zw, "OEBPS/"+href, cover.Data); err != nil {
+			return err
+		}
 		manifest = append(manifest, manItem{ID: "cover-img", Href: href, Mime: cover.Mime, Prop: "cover-image"})
+		coverMeta = `<meta name="cover" content="cover-img"/>`
 	}
 
 	imgHashToHref := map[string]string{}
@@ -839,7 +845,9 @@ func buildVolumeEPUB(outPath, title, author string, cover embeddedImg, chs []par
 			if !exists {
 				imgSeq++
 				href = fmt.Sprintf("Images/img_%03d%s", imgSeq, im.Ext)
-				writeZipStored(zw, "OEBPS/"+href, im.Data)
+				if err := archiver.WriteZipBytes(zw, "OEBPS/"+href, im.Data); err != nil {
+					return err
+				}
 				manifest = append(manifest, manItem{ID: fmt.Sprintf("img_%03d", imgSeq), Href: href, Mime: im.Mime})
 				imgHashToHref[im.Hash] = href
 			}
@@ -856,7 +864,9 @@ func buildVolumeEPUB(outPath, title, author string, cover embeddedImg, chs []par
 %s
 </body>
 </html>`, html.EscapeString(ch.Title), html.EscapeString(ch.Title), body)
-		writeZipStr(zw, "OEBPS/"+chHref, xhtml)
+		if err := archiver.WriteZipString(zw, "OEBPS/"+chHref, xhtml); err != nil {
+			return err
+		}
 		manifest = append(manifest, manItem{ID: chID, Href: chHref, Mime: "application/xhtml+xml"})
 		spine = append(spine, spItem{ID: chID, Href: chHref, Title: ch.Title})
 	}
@@ -865,133 +875,52 @@ func buildVolumeEPUB(outPath, title, author string, cover embeddedImg, chs []par
 	var ncxBuf strings.Builder
 	for i, s := range spine {
 		ncxBuf.WriteString(fmt.Sprintf(`    <navPoint id="np-%d" playOrder="%d"><navLabel><text>%s</text></navLabel><content src="%s"/></navPoint>`+"\n",
-			i+1, i+1, html.EscapeString(s.Title), s.Href))
+			i+1, i+1, html.EscapeString(s.Title), html.EscapeString(s.Href)))
 	}
-	writeZipStr(zw, "OEBPS/toc.ncx", fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?>
+	if err := archiver.WriteZipString(zw, "OEBPS/toc.ncx", fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?>
 <ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
   <head><meta name="dtb:uid" content="%s"/></head>
   <docTitle><text>%s</text></docTitle>
   <navMap>
 %s  </navMap>
-</ncx>`, uid, html.EscapeString(title), ncxBuf.String()))
+</ncx>`, uid, html.EscapeString(title), ncxBuf.String())); err != nil {
+		return err
+	}
 
 	var manBuf, spBuf strings.Builder
 	manBuf.WriteString(`    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>` + "\n")
 	for _, it := range manifest {
 		prop := ""
 		if it.Prop != "" {
-			prop = ` properties="` + it.Prop + `"`
+			prop = ` properties="` + html.EscapeString(it.Prop) + `"`
 		}
-		manBuf.WriteString(fmt.Sprintf(`    <item id="%s" href="%s" media-type="%s"%s/>`+"\n", it.ID, it.Href, it.Mime, prop))
+		manBuf.WriteString(fmt.Sprintf(`    <item id="%s" href="%s" media-type="%s"%s/>`+"\n",
+			html.EscapeString(it.ID), html.EscapeString(it.Href), html.EscapeString(it.Mime), prop))
 	}
 	for _, s := range spine {
-		spBuf.WriteString(fmt.Sprintf(`    <itemref idref="%s"/>`+"\n", s.ID))
+		spBuf.WriteString(fmt.Sprintf(`    <itemref idref="%s"/>`+"\n", html.EscapeString(s.ID)))
 	}
-	writeZipStr(zw, "OEBPS/content.opf", fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?>
+	if err := archiver.WriteZipString(zw, "OEBPS/content.opf", fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?>
 <package xmlns="http://www.idpf.org/opf" version="3.0" unique-identifier="uid">
   <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
     <dc:identifier id="uid">%s</dc:identifier>
     <dc:title>%s</dc:title>
     <dc:creator>%s</dc:creator>
     <dc:language>zh-Hant</dc:language>
-    <meta name="cover" content="cover-img"/>
+    %s
   </metadata>
   <manifest>
 %s  </manifest>
   <spine toc="ncx">
 %s  </spine>
-</package>`, uid, html.EscapeString(title), html.EscapeString(author), manBuf.String(), spBuf.String()))
-
-	return zw.Close()
-}
-
-func uploadViaAppsScript(ctx context.Context, httpClient *http.Client, cfg *config.Config, filePath, subPath, filename string) error {
-	info, err := os.Stat(filePath)
-	if err != nil {
+</package>`, uid, html.EscapeString(title), html.EscapeString(author), coverMeta, manBuf.String(), spBuf.String())); err != nil {
 		return err
 	}
-	if info.Size() > 35<<20 {
-		return fmt.Errorf("file too large (%d MB > 35 MB)", info.Size()/(1<<20))
-	}
-	hdrBytes, err := json.Marshal(map[string]string{
-		"secret":   cfg.GDriveUploadSecret,
-		"folderId": cfg.GDriveFolderID,
-		"subPath":  subPath,
-		"filename": filename,
-		"mimeType": "application/epub+zip",
-	})
-	if err != nil {
+
+	if err := zw.Close(); err != nil {
 		return err
 	}
-	prefix := append(hdrBytes[:len(hdrBytes)-1], []byte(`,"dataBase64":"`)...)
-	suffix := []byte(`"}`)
-	totalLen := int64(len(prefix)) + int64(base64.StdEncoding.EncodedLen(int(info.Size()))) + int64(len(suffix))
-
-	pr, pw := io.Pipe()
-	go func() {
-		f, openErr := os.Open(filePath)
-		if openErr != nil {
-			_ = pw.CloseWithError(openErr)
-			return
-		}
-		defer f.Close()
-		if _, err := pw.Write(prefix); err != nil {
-			_ = pw.CloseWithError(err)
-			return
-		}
-		enc := base64.NewEncoder(base64.StdEncoding, pw)
-		if _, err := io.Copy(enc, f); err != nil {
-			_ = enc.Close()
-			_ = pw.CloseWithError(err)
-			return
-		}
-		if err := enc.Close(); err != nil {
-			_ = pw.CloseWithError(err)
-			return
-		}
-		if _, err := pw.Write(suffix); err != nil {
-			_ = pw.CloseWithError(err)
-			return
-		}
-		_ = pw.Close()
-	}()
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.GDriveUploadURL, pr)
-	if err != nil {
-		_ = pr.Close()
-		return err
-	}
-	req.ContentLength = totalLen
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(body))
-	}
-	var out struct {
-		OK    bool   `json:"ok"`
-		Error string `json:"error"`
-	}
-	if json.Unmarshal(body, &out) != nil || !out.OK {
-		return fmt.Errorf("apps script error: %s", string(body))
-	}
-	return nil
-}
-
-func writeZipStr(zw *zip.Writer, name, content string) {
-	if w, err := zw.Create(name); err == nil {
-		_, _ = w.Write([]byte(content))
-	}
-}
-
-func writeZipStored(zw *zip.Writer, name string, data []byte) {
-	if w, err := zw.CreateHeader(&zip.FileHeader{Name: name, Method: zip.Store}); err == nil {
-		_, _ = w.Write(data)
-	}
+	return f.Close()
 }
 
 func splitNonEmpty(p string) []string {
@@ -1002,51 +931,4 @@ func splitNonEmpty(p string) []string {
 		}
 	}
 	return out
-}
-
-func safeFileName(s string) string {
-	s = unsafeNameRe.ReplaceAllString(strings.TrimSpace(s), "_")
-	s = strings.Trim(s, ". ")
-	if s == "" {
-		return "book"
-	}
-	r := []rune(s)
-	if len(r) > 70 {
-		return string(r[:70])
-	}
-	return s
-}
-
-func extFromMime(ct string) string {
-	switch strings.ToLower(strings.TrimSpace(ct)) {
-	case "image/png":
-		return ".png"
-	case "image/webp":
-		return ".webp"
-	case "image/gif":
-		return ".gif"
-	case "image/avif":
-		return ".avif"
-	default:
-		return ".jpg"
-	}
-}
-
-func mimeFromExt(ext string) string {
-	switch strings.ToLower(ext) {
-	case ".png":
-		return "image/png"
-	case ".webp":
-		return "image/webp"
-	case ".gif":
-		return "image/gif"
-	case ".avif":
-		return "image/avif"
-	default:
-		return "image/jpeg"
-	}
-}
-
-func naturalLess(a, b string) bool {
-	return strings.ToLower(a) < strings.ToLower(b)
 }

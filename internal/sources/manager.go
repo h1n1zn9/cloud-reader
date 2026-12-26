@@ -72,8 +72,6 @@ var DefaultCategories = []string{"追更中", "待看清單", "已看完"}
 
 var validUserIDRe = regexp.MustCompile(`^[a-zA-Z0-9_-]{6,36}$`)
 
-var writeJSONTmpSeq atomic.Int64
-
 type userShelf struct {
 	favorites  map[string]Favorite
 	categories []string
@@ -95,6 +93,7 @@ type Manager struct {
 	userShelves   map[string]*userShelf // bounded per-user cache (data/users/<uid>/)
 
 	// On-demand Node.js runner subprocess (auto-exits after 90s idle -> 0 MB RAM!)
+	writeMu       sync.Mutex // serializes stdin writes outside procMu
 	procMu        sync.Mutex
 	cmd           *exec.Cmd
 	stdin         io.WriteCloser
@@ -136,17 +135,9 @@ func NewManager(dataDir, runnerPath string) (*Manager, error) {
 		return nil, err
 	}
 	m := &Manager{
-		dataDir:    dataDir,
-		runnerPath: runnerPath,
-		httpClient: &http.Client{
-			Timeout: 25 * time.Second,
-			Transport: &http.Transport{
-				MaxIdleConns:        32,
-				MaxIdleConnsPerHost: 16,
-				IdleConnTimeout:     60 * time.Second,
-				ForceAttemptHTTP2:   true,
-			},
-		},
+		dataDir:       dataDir,
+		runnerPath:    runnerPath,
+		httpClient:    NewSafeHTTPClient(25 * time.Second),
 		repoURLs:      append([]string(nil), DefaultRepoURLs...),
 		sourceMap:     make(map[int64]SourceMeta),
 		prefs:         make(map[string]map[string]any),
@@ -243,25 +234,6 @@ func (m *Manager) loadFromDisk() {
 	}
 }
 
-func writeJSONFile(path string, v any) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	b, err := json.MarshalIndent(v, "", "  ")
-	if err != nil {
-		return err
-	}
-	tmp := path + ".tmp." + strconv.FormatInt(writeJSONTmpSeq.Add(1), 10)
-	if err := os.WriteFile(tmp, b, 0o644); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
-}
-
 func (m *Manager) GetRepoURLs() []string {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -278,20 +250,26 @@ func (m *Manager) SetRepoURLs(urls []string) error {
 		if u == "" || seen[u] {
 			continue
 		}
-		if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+		parsed, err := IsSafeExternalURL(u)
+		if err != nil {
+			return fmt.Errorf("unsafe repo url %q: %w", u, err)
+		}
+		norm := parsed.String()
+		if seen[norm] {
 			continue
 		}
-		seen[u] = true
-		clean = append(clean, u)
+		seen[norm] = true
+		clean = append(clean, norm)
 	}
 	if len(clean) == 0 {
 		clean = append([]string(nil), DefaultRepoURLs...)
 	}
+	dst := filepath.Join(m.dataDir, "sources_repos.json")
+	defer guard.Lock(dst)()
 	m.mu.Lock()
 	m.repoURLs = clean
-	defer guard.Lock(filepath.Join(m.dataDir, "sources_repos.json"))()
 	m.mu.Unlock()
-	return writeJSONFile(filepath.Join(m.dataDir, "sources_repos.json"), clean)
+	return guard.WriteJSON(dst, clean)
 }
 
 func (m *Manager) ListSources() []SourceMeta {
@@ -316,7 +294,11 @@ func (m *Manager) RefreshCatalog(ctx context.Context) (int, error) {
 	seen := make(map[int64]bool)
 
 	for _, repoURL := range repos {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, repoURL, nil)
+		u, err := IsSafeExternalURL(repoURL)
+		if err != nil {
+			continue
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 		if err != nil {
 			continue
 		}
@@ -362,16 +344,17 @@ func (m *Manager) RefreshCatalog(ctx context.Context) (int, error) {
 		}
 	}
 
+	dst := filepath.Join(m.dataDir, "sources_catalog.json")
+	defer guard.Lock(dst)()
 	m.mu.Lock()
 	m.sources = merged
 	m.sourceMap = make(map[int64]SourceMeta, len(merged))
 	for _, s := range merged {
 		m.sourceMap[s.ID] = s
 	}
-	defer guard.Lock(filepath.Join(m.dataDir, "sources_catalog.json"))()
 	m.mu.Unlock()
 
-	if err := writeJSONFile(filepath.Join(m.dataDir, "sources_catalog.json"), merged); err != nil {
+	if err := guard.WriteJSON(dst, merged); err != nil {
 		return 0, err
 	}
 	return len(merged), nil
@@ -403,7 +386,11 @@ func (m *Manager) getPluginCode(ctx context.Context, src SourceMeta, forceRefres
 		}
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, src.SourceCodeURL, nil)
+	u, err := IsSafeExternalURL(src.SourceCodeURL)
+	if err != nil {
+		return "", fmt.Errorf("unsafe plugin url %s: %w", src.Name, err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return "", err
 	}
@@ -478,6 +465,8 @@ func clonePrefValue(v any) any {
 
 func (m *Manager) SavePrefs(sourceID int64, updates map[string]any) error {
 	key := strconv.FormatInt(sourceID, 10)
+	dst := filepath.Join(m.dataDir, "source_prefs.json")
+	defer guard.Lock(dst)()
 	m.mu.Lock()
 	if m.prefs[key] == nil {
 		m.prefs[key] = make(map[string]any)
@@ -493,9 +482,8 @@ func (m *Manager) SavePrefs(sourceID int64, updates map[string]any) error {
 		}
 		copyAll[sid] = inner
 	}
-	defer guard.Lock(filepath.Join(m.dataDir, "source_prefs.json"))()
 	m.mu.Unlock()
-	return writeJSONFile(filepath.Join(m.dataDir, "source_prefs.json"), copyAll)
+	return guard.WriteJSON(dst, copyAll)
 }
 
 func cloneFavorite(f Favorite) Favorite {
@@ -532,21 +520,15 @@ func cleanCategories(cats []string) []string {
 	return clean
 }
 
-func (m *Manager) userFavoritesPath(uid string) string {
-	return filepath.Join(m.dataDir, "users", uid, "favorites.json")
+func (m *Manager) shelfPaths(uid string) (favPath, catPath string) {
+	if uid == "" {
+		return filepath.Join(m.dataDir, "favorites.json"), filepath.Join(m.dataDir, "categories.json")
+	}
+	return filepath.Join(m.dataDir, "users", uid, "favorites.json"), filepath.Join(m.dataDir, "users", uid, "categories.json")
 }
 
-func (m *Manager) userCategoriesPath(uid string) string {
-	return filepath.Join(m.dataDir, "users", uid, "categories.json")
-}
-
-func (m *Manager) userStateFileExists(uid string) bool {
-	_, err := os.Stat(filepath.Join(m.dataDir, "users", uid, "state.json"))
-	return err == nil
-}
-
-// loadUserShelfLocked ensures a per-user shelf is loaded into m.userShelves[uid].
-// Returns optional initial snapshots to persist to disk once m.mu is released.
+// loadUserShelfLocked ensures a per-user shelf is loaded into m.userShelves[uid]
+// without holding m.mu across disk I/O (atomic renames prevent torn reads).
 func (m *Manager) loadUserShelfLocked(uid string) (sh *userShelf, initFavs map[string]Favorite, initCats []string) {
 	if existing, ok := m.userShelves[uid]; ok {
 		if existing.favorites == nil {
@@ -558,14 +540,20 @@ func (m *Manager) loadUserShelfLocked(uid string) (sh *userShelf, initFavs map[s
 		return existing, nil, nil
 	}
 
-	sh = &userShelf{
+	favPath, catPath := m.shelfPaths(uid)
+	statePath := filepath.Join(m.dataDir, "users", uid, "state.json")
+	legacyFavs := cloneFavoriteMap(m.favorites)
+	legacyCats := append([]string(nil), m.categories...)
+	hasLegacyCats := m.hasLegacyCats
+	m.mu.Unlock()
+
+	_, stErr := os.Stat(statePath)
+	hasExistingProgress := stErr == nil
+	loaded := &userShelf{
 		favorites:  make(map[string]Favorite),
 		categories: append([]string(nil), DefaultCategories...),
 	}
-	hasExistingProgress := m.userStateFileExists(uid)
-
 	favMissing := false
-	favPath := m.userFavoritesPath(uid)
 	if b, err := os.ReadFile(favPath); err == nil {
 		var favs map[string]Favorite
 		if json.Unmarshal(b, &favs) == nil && favs != nil {
@@ -575,45 +563,43 @@ func (m *Manager) loadUserShelfLocked(uid string) (sh *userShelf, initFavs map[s
 				}
 				favs[k] = f
 			}
-			sh.favorites = favs
+			loaded.favorites = favs
 		}
 	} else if os.IsNotExist(err) {
 		favMissing = true
-		// One-time seamless migration for existing users who already had a per-user state.json
-		// before bookshelves were split per user; brand-new users start with an empty shelf.
-		if hasExistingProgress && len(m.favorites) > 0 {
-			sh.favorites = cloneFavoriteMap(m.favorites)
+		if hasExistingProgress && len(legacyFavs) > 0 {
+			loaded.favorites = legacyFavs
 		}
-		// Always persist the initial per-user favorites.json so new users never inherit legacy
-		// favorites later after they start reading and create state.json.
-		initFavs = cloneFavoriteMap(sh.favorites)
+		initFavs = cloneFavoriteMap(loaded.favorites)
 	}
-
-	catPath := m.userCategoriesPath(uid)
 	if b, err := os.ReadFile(catPath); err == nil {
 		var cats []string
 		if json.Unmarshal(b, &cats) == nil && len(cats) > 0 {
-			sh.categories = cats
+			loaded.categories = cats
 		}
-	} else if os.IsNotExist(err) && favMissing && hasExistingProgress && m.hasLegacyCats && len(m.categories) > 0 {
-		sh.categories = append([]string(nil), m.categories...)
-		initCats = append([]string(nil), sh.categories...)
+	} else if os.IsNotExist(err) && favMissing && hasExistingProgress && hasLegacyCats && len(legacyCats) > 0 {
+		loaded.categories = legacyCats
+		initCats = append([]string(nil), loaded.categories...)
 	}
 
-	// Keep in-memory user cache bounded on 256MB containers
+	m.mu.Lock()
+	if existing, ok := m.userShelves[uid]; ok {
+		return existing, nil, nil
+	}
 	if len(m.userShelves) > 32 {
 		m.userShelves = make(map[string]*userShelf)
 	}
-	m.userShelves[uid] = sh
-	return sh, initFavs, initCats
+	m.userShelves[uid] = loaded
+	return loaded, initFavs, initCats
 }
 
 func (m *Manager) persistInitShelf(uid string, initFavs map[string]Favorite, initCats []string) {
+	favPath, catPath := m.shelfPaths(uid)
 	if initFavs != nil {
-		_ = writeJSONFile(m.userFavoritesPath(uid), initFavs)
+		_ = guard.WriteJSON(favPath, initFavs)
 	}
 	if initCats != nil {
-		_ = writeJSONFile(m.userCategoriesPath(uid), initCats)
+		_ = guard.WriteJSON(catPath, initCats)
 	}
 }
 
@@ -638,11 +624,20 @@ func (m *Manager) ListAllUserIDs() []string {
 	return uids
 }
 
-// ImportLegacyShelf merges legacy global favorites.json and categories.json into a user's personal shelf.
+func (m *Manager) shelfTargetLocked(uid string) (favs map[string]Favorite, cats *[]string, initFavs map[string]Favorite, initCats []string) {
+	if uid == "" {
+		return m.favorites, &m.categories, nil, nil
+	}
+	sh, iFavs, iCats := m.loadUserShelfLocked(uid)
+	return sh.favorites, &sh.categories, iFavs, iCats
+}
+
 func (m *Manager) ImportLegacyShelf(uid string) (int, int, error) {
 	if !validUserIDRe.MatchString(uid) {
 		return 0, 0, nil
 	}
+	favPath, catPath := m.shelfPaths(uid)
+	defer guard.Lock(favPath)()
 	m.mu.Lock()
 	sh, _, _ := m.loadUserShelfLocked(uid)
 	favImported := 0
@@ -668,50 +663,24 @@ func (m *Manager) ImportLegacyShelf(uid string) (int, int, error) {
 	favCopy := cloneFavoriteMap(sh.favorites)
 	catCopy := append([]string(nil), sh.categories...)
 	writeCats := catImported > 0 || m.hasLegacyCats
-	defer guard.Lock(m.userFavoritesPath(uid))()
 	m.mu.Unlock()
 
-	if err := writeJSONFile(m.userFavoritesPath(uid), favCopy); err != nil {
+	if err := guard.WriteJSON(favPath, favCopy); err != nil {
 		return favImported, catImported, err
 	}
 	if writeCats {
-		if err := writeJSONFile(m.userCategoriesPath(uid), catCopy); err != nil {
+		if err := guard.WriteJSON(catPath, catCopy); err != nil {
 			return favImported, catImported, err
 		}
 	}
 	return favImported, catImported, nil
 }
 
-func (m *Manager) ListUserFavorites(uid string) []Favorite {
-	if uid == "" {
-		return m.ListFavorites()
-	}
-	if !validUserIDRe.MatchString(uid) {
-		return []Favorite{}
-	}
-	// Fast path: RLock when user shelf is already resident in RAM
-	m.mu.RLock()
-	if sh, ok := m.userShelves[uid]; ok {
-		out := make([]Favorite, 0, len(sh.favorites))
-		for _, f := range sh.favorites {
-			out = append(out, cloneFavorite(f))
-		}
-		m.mu.RUnlock()
-		return out
-	}
-	m.mu.RUnlock()
-
-	m.mu.Lock()
-	sh, initFavs, initCats := m.loadUserShelfLocked(uid)
-	out := make([]Favorite, 0, len(sh.favorites))
-	for _, f := range sh.favorites {
+func cloneFavoriteSlice(favs map[string]Favorite) []Favorite {
+	out := make([]Favorite, 0, len(favs))
+	for _, f := range favs {
 		out = append(out, cloneFavorite(f))
 	}
-	if initFavs != nil || initCats != nil {
-		defer guard.Lock(m.userFavoritesPath(uid))()
-	}
-	m.mu.Unlock()
-	m.persistInitShelf(uid, initFavs, initCats)
 	return out
 }
 
@@ -730,7 +699,6 @@ func normalizeFavoriteForSave(fav Favorite, existing Favorite, hasExisting bool)
 		if !existing.AddedAt.IsZero() && fav.AddedAt.IsZero() {
 			fav.AddedAt = existing.AddedAt
 		}
-		// Preserve update-tracking fields if caller didn't send them
 		if fav.TotalChapters == 0 && existing.TotalChapters > 0 {
 			fav.TotalChapters = existing.TotalChapters
 			fav.LastSeenChapters = existing.LastSeenChapters
@@ -743,20 +711,68 @@ func normalizeFavoriteForSave(fav Favorite, existing Favorite, hasExisting bool)
 	}
 	if fav.Rating < 0 {
 		fav.Rating = 0
-	}
-	if fav.Rating > 5 {
+	} else if fav.Rating > 5 {
 		fav.Rating = 5
 	}
 	return cloneFavorite(fav)
 }
 
-func (m *Manager) SaveUserFavorite(uid string, fav Favorite) error {
+func (m *Manager) validateUID(uid string) bool {
+	return uid == "" || validUserIDRe.MatchString(uid)
+}
+
+func (m *Manager) ListUserFavorites(uid string) []Favorite {
+	if !m.validateUID(uid) {
+		return []Favorite{}
+	}
 	if uid == "" {
-		return m.SaveFavorite(fav)
+		m.mu.RLock()
+		defer m.mu.RUnlock()
+		return cloneFavoriteSlice(m.favorites)
 	}
-	if !validUserIDRe.MatchString(uid) {
-		return fmt.Errorf("invalid user id")
+	m.mu.RLock()
+	if sh, ok := m.userShelves[uid]; ok {
+		out := cloneFavoriteSlice(sh.favorites)
+		m.mu.RUnlock()
+		return out
 	}
+	m.mu.RUnlock()
+
+	favPath, _ := m.shelfPaths(uid)
+	defer guard.Lock(favPath)()
+	m.mu.Lock()
+	sh, initFavs, initCats := m.loadUserShelfLocked(uid)
+	out := cloneFavoriteSlice(sh.favorites)
+	m.mu.Unlock()
+	m.persistInitShelf(uid, initFavs, initCats)
+	return out
+}
+
+func (m *Manager) mutateUserFavorites(uid string, fn func(favs map[string]Favorite) (changed bool, extra int)) (int, error) {
+	if !m.validateUID(uid) {
+		return 0, fmt.Errorf("invalid user id")
+	}
+	favPath, catPath := m.shelfPaths(uid)
+	defer guard.Lock(favPath)()
+	m.mu.Lock()
+	favs, _, initFavs, initCats := m.shelfTargetLocked(uid)
+	changed, extra := fn(favs)
+	if !changed {
+		m.mu.Unlock()
+		if uid != "" {
+			m.persistInitShelf(uid, initFavs, initCats)
+		}
+		return extra, nil
+	}
+	copyMap := cloneFavoriteMap(favs)
+	m.mu.Unlock()
+	if initCats != nil {
+		_ = guard.WriteJSON(catPath, initCats)
+	}
+	return extra, guard.WriteJSON(favPath, copyMap)
+}
+
+func (m *Manager) SaveUserFavorite(uid string, fav Favorite) error {
 	if fav.Kind == "" {
 		fav.Kind = "online"
 	}
@@ -767,279 +783,133 @@ func (m *Manager) SaveUserFavorite(uid string, fav Favorite) error {
 			fav.Key = fmt.Sprintf("%d:%s", fav.SourceID, fav.Link)
 		}
 	}
-	m.mu.Lock()
-	sh, _, initCats := m.loadUserShelfLocked(uid)
-	existing, hasExisting := sh.favorites[fav.Key]
-	fav = normalizeFavoriteForSave(fav, existing, hasExisting)
-	sh.favorites[fav.Key] = fav
-	copyMap := cloneFavoriteMap(sh.favorites)
-	defer guard.Lock(m.userFavoritesPath(uid))()
-	m.mu.Unlock()
-	if initCats != nil {
-		_ = writeJSONFile(m.userCategoriesPath(uid), initCats)
-	}
-	return writeJSONFile(m.userFavoritesPath(uid), copyMap)
+	_, err := m.mutateUserFavorites(uid, func(favs map[string]Favorite) (bool, int) {
+		existing, hasExisting := favs[fav.Key]
+		favs[fav.Key] = normalizeFavoriteForSave(fav, existing, hasExisting)
+		return true, 0
+	})
+	return err
 }
 
 func (m *Manager) DeleteUserFavorite(uid, key string) error {
-	if uid == "" {
-		return m.DeleteFavorite(key)
-	}
-	if !validUserIDRe.MatchString(uid) {
-		return fmt.Errorf("invalid user id")
-	}
-	m.mu.Lock()
-	sh, _, initCats := m.loadUserShelfLocked(uid)
-	delete(sh.favorites, key)
-	copyMap := cloneFavoriteMap(sh.favorites)
-	defer guard.Lock(m.userFavoritesPath(uid))()
-	m.mu.Unlock()
-	if initCats != nil {
-		_ = writeJSONFile(m.userCategoriesPath(uid), initCats)
-	}
-	return writeJSONFile(m.userFavoritesPath(uid), copyMap)
+	_, err := m.mutateUserFavorites(uid, func(favs map[string]Favorite) (bool, int) {
+		delete(favs, key)
+		return true, 0
+	})
+	return err
 }
 
 func (m *Manager) MarkUserFavoriteSeen(uid, key string, totalChapters int, latestChapter string) error {
-	if uid == "" {
-		return m.MarkFavoriteSeen(key, totalChapters, latestChapter)
-	}
-	if !validUserIDRe.MatchString(uid) {
-		return fmt.Errorf("invalid user id")
-	}
-	m.mu.Lock()
-	sh, initFavs, initCats := m.loadUserShelfLocked(uid)
-	fav, ok := sh.favorites[key]
-	if !ok {
-		if initFavs != nil || initCats != nil {
-			defer guard.Lock(m.userFavoritesPath(uid))()
+	_, err := m.mutateUserFavorites(uid, func(favs map[string]Favorite) (bool, int) {
+		fav, ok := favs[key]
+		if !ok {
+			return false, 0
 		}
-		m.mu.Unlock()
-		m.persistInitShelf(uid, initFavs, initCats)
-		return nil
-	}
-	if totalChapters > 0 {
-		fav.TotalChapters = totalChapters
-		fav.LastSeenChapters = totalChapters
-	} else {
-		fav.LastSeenChapters = fav.TotalChapters
-	}
-	if latestChapter != "" {
-		fav.LatestChapter = latestChapter
-	}
-	fav.UnreadCount = 0
-	sh.favorites[key] = fav
-	copyMap := cloneFavoriteMap(sh.favorites)
-	defer guard.Lock(m.userFavoritesPath(uid))()
-	m.mu.Unlock()
-	if initCats != nil {
-		_ = writeJSONFile(m.userCategoriesPath(uid), initCats)
-	}
-	return writeJSONFile(m.userFavoritesPath(uid), copyMap)
+		if totalChapters > 0 {
+			fav.TotalChapters = totalChapters
+			fav.LastSeenChapters = totalChapters
+		} else {
+			fav.LastSeenChapters = fav.TotalChapters
+		}
+		if latestChapter != "" {
+			fav.LatestChapter = latestChapter
+		}
+		fav.UnreadCount = 0
+		favs[key] = fav
+		return true, 0
+	})
+	return err
 }
 
 func (m *Manager) UpdateUserFavoriteCheckResult(uid, key string, totalChapters int, latestChapter string) (int, error) {
-	if uid == "" {
-		return m.UpdateFavoriteCheckResult(key, totalChapters, latestChapter)
-	}
-	if !validUserIDRe.MatchString(uid) {
-		return 0, fmt.Errorf("invalid user id")
-	}
-	m.mu.Lock()
-	sh, initFavs, initCats := m.loadUserShelfLocked(uid)
-	fav, ok := sh.favorites[key]
-	if !ok {
-		if initFavs != nil || initCats != nil {
-			defer guard.Lock(m.userFavoritesPath(uid))()
+	return m.mutateUserFavorites(uid, func(favs map[string]Favorite) (bool, int) {
+		fav, ok := favs[key]
+		if !ok {
+			return false, 0
 		}
-		m.mu.Unlock()
-		m.persistInitShelf(uid, initFavs, initCats)
-		return 0, nil
-	}
-	if fav.LastSeenChapters == 0 && fav.TotalChapters == 0 {
-		fav.LastSeenChapters = totalChapters
-	} else if fav.LastSeenChapters == 0 && fav.TotalChapters > 0 {
-		fav.LastSeenChapters = fav.TotalChapters
-	}
-	fav.TotalChapters = totalChapters
-	if latestChapter != "" {
-		fav.LatestChapter = latestChapter
-	}
-	unread := totalChapters - fav.LastSeenChapters
-	if unread < 0 {
-		unread = 0
-	}
-	fav.UnreadCount = unread
-	fav.LastCheckedAt = time.Now().UTC()
-	sh.favorites[key] = fav
-	copyMap := cloneFavoriteMap(sh.favorites)
-	defer guard.Lock(m.userFavoritesPath(uid))()
-	m.mu.Unlock()
-	if initCats != nil {
-		_ = writeJSONFile(m.userCategoriesPath(uid), initCats)
-	}
-	return unread, writeJSONFile(m.userFavoritesPath(uid), copyMap)
+		if fav.LastSeenChapters == 0 {
+			if fav.TotalChapters == 0 {
+				fav.LastSeenChapters = totalChapters
+			} else {
+				fav.LastSeenChapters = fav.TotalChapters
+			}
+		}
+		fav.TotalChapters = totalChapters
+		if latestChapter != "" {
+			fav.LatestChapter = latestChapter
+		}
+		unread := totalChapters - fav.LastSeenChapters
+		if unread < 0 {
+			unread = 0
+		}
+		fav.UnreadCount = unread
+		fav.LastCheckedAt = time.Now().UTC()
+		favs[key] = fav
+		return true, unread
+	})
 }
 
 func (m *Manager) GetUserCategories(uid string) []string {
-	if uid == "" {
-		return m.GetCategories()
-	}
-	if !validUserIDRe.MatchString(uid) {
+	if !m.validateUID(uid) {
 		return append([]string(nil), DefaultCategories...)
+	}
+	if uid == "" {
+		m.mu.RLock()
+		defer m.mu.RUnlock()
+		return append([]string(nil), m.categories...)
 	}
 	m.mu.RLock()
 	if sh, ok := m.userShelves[uid]; ok {
-		out := make([]string, len(sh.categories))
-		copy(out, sh.categories)
+		out := append([]string(nil), sh.categories...)
 		m.mu.RUnlock()
 		return out
 	}
 	m.mu.RUnlock()
 
+	favPath, _ := m.shelfPaths(uid)
+	defer guard.Lock(favPath)()
 	m.mu.Lock()
 	sh, initFavs, initCats := m.loadUserShelfLocked(uid)
-	out := make([]string, len(sh.categories))
-	copy(out, sh.categories)
-	if initFavs != nil || initCats != nil {
-		defer guard.Lock(m.userFavoritesPath(uid))()
-	}
+	out := append([]string(nil), sh.categories...)
 	m.mu.Unlock()
 	m.persistInitShelf(uid, initFavs, initCats)
 	return out
 }
 
 func (m *Manager) SaveUserCategories(uid string, cats []string) error {
-	if uid == "" {
-		return m.SaveCategories(cats)
-	}
-	if !validUserIDRe.MatchString(uid) {
+	if !m.validateUID(uid) {
 		return fmt.Errorf("invalid user id")
 	}
 	clean := cleanCategories(cats)
+	favPath, catPath := m.shelfPaths(uid)
+	lockPath := favPath
+	if uid == "" {
+		lockPath = catPath
+	}
+	defer guard.Lock(lockPath)()
 	m.mu.Lock()
-	sh, initFavs, _ := m.loadUserShelfLocked(uid)
-	sh.categories = clean
-	defer guard.Lock(m.userFavoritesPath(uid))()
+	_, dstCats, initFavs, _ := m.shelfTargetLocked(uid)
+	*dstCats = clean
+	if uid == "" {
+		m.hasLegacyCats = true
+	}
 	m.mu.Unlock()
 	if initFavs != nil {
-		_ = writeJSONFile(m.userFavoritesPath(uid), initFavs)
+		_ = guard.WriteJSON(favPath, initFavs)
 	}
-	return writeJSONFile(m.userCategoriesPath(uid), clean)
+	return guard.WriteJSON(catPath, clean)
 }
 
-func (m *Manager) ListFavorites() []Favorite {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	out := make([]Favorite, 0, len(m.favorites))
-	for _, f := range m.favorites {
-		out = append(out, cloneFavorite(f))
-	}
-	return out
+func (m *Manager) ListFavorites() []Favorite            { return m.ListUserFavorites("") }
+func (m *Manager) SaveFavorite(fav Favorite) error      { return m.SaveUserFavorite("", fav) }
+func (m *Manager) DeleteFavorite(key string) error      { return m.DeleteUserFavorite("", key) }
+func (m *Manager) GetCategories() []string              { return m.GetUserCategories("") }
+func (m *Manager) SaveCategories(cats []string) error   { return m.SaveUserCategories("", cats) }
+func (m *Manager) MarkFavoriteSeen(k string, n int, l string) error {
+	return m.MarkUserFavoriteSeen("", k, n, l)
 }
-
-func (m *Manager) SaveFavorite(fav Favorite) error {
-	if fav.Kind == "" {
-		fav.Kind = "online"
-	}
-	if fav.Key == "" {
-		if fav.Kind == "drive" {
-			fav.Key = "drive:" + fav.BookID
-		} else {
-			fav.Key = fmt.Sprintf("%d:%s", fav.SourceID, fav.Link)
-		}
-	}
-	m.mu.Lock()
-	existing, hasExisting := m.favorites[fav.Key]
-	fav = normalizeFavoriteForSave(fav, existing, hasExisting)
-	m.favorites[fav.Key] = fav
-	copyMap := cloneFavoriteMap(m.favorites)
-	defer guard.Lock(filepath.Join(m.dataDir, "favorites.json"))()
-	m.mu.Unlock()
-	return writeJSONFile(filepath.Join(m.dataDir, "favorites.json"), copyMap)
-}
-
-// MarkFavoriteSeen clears the unread badge on a favorite once the user opens its chapters.
-func (m *Manager) MarkFavoriteSeen(key string, totalChapters int, latestChapter string) error {
-	m.mu.Lock()
-	fav, ok := m.favorites[key]
-	if !ok {
-		m.mu.Unlock()
-		return nil
-	}
-	if totalChapters > 0 {
-		fav.TotalChapters = totalChapters
-		fav.LastSeenChapters = totalChapters
-	} else {
-		fav.LastSeenChapters = fav.TotalChapters
-	}
-	if latestChapter != "" {
-		fav.LatestChapter = latestChapter
-	}
-	fav.UnreadCount = 0
-	m.favorites[key] = fav
-	copyMap := cloneFavoriteMap(m.favorites)
-	defer guard.Lock(filepath.Join(m.dataDir, "favorites.json"))()
-	m.mu.Unlock()
-	return writeJSONFile(filepath.Join(m.dataDir, "favorites.json"), copyMap)
-}
-
-// UpdateFavoriteCheckResult updates a favorite's chapter count & unread badge after checking its source.
-func (m *Manager) UpdateFavoriteCheckResult(key string, totalChapters int, latestChapter string) (int, error) {
-	m.mu.Lock()
-	fav, ok := m.favorites[key]
-	if !ok {
-		m.mu.Unlock()
-		return 0, nil
-	}
-	if fav.LastSeenChapters == 0 && fav.TotalChapters == 0 {
-		// First baseline check: record current total without false-positive unread flood
-		fav.LastSeenChapters = totalChapters
-	} else if fav.LastSeenChapters == 0 && fav.TotalChapters > 0 {
-		fav.LastSeenChapters = fav.TotalChapters
-	}
-	fav.TotalChapters = totalChapters
-	if latestChapter != "" {
-		fav.LatestChapter = latestChapter
-	}
-	unread := totalChapters - fav.LastSeenChapters
-	if unread < 0 {
-		unread = 0
-	}
-	fav.UnreadCount = unread
-	fav.LastCheckedAt = time.Now().UTC()
-	m.favorites[key] = fav
-	copyMap := cloneFavoriteMap(m.favorites)
-	defer guard.Lock(filepath.Join(m.dataDir, "favorites.json"))()
-	m.mu.Unlock()
-	return unread, writeJSONFile(filepath.Join(m.dataDir, "favorites.json"), copyMap)
-}
-
-func (m *Manager) GetCategories() []string {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	out := make([]string, len(m.categories))
-	copy(out, m.categories)
-	return out
-}
-
-func (m *Manager) SaveCategories(cats []string) error {
-	clean := cleanCategories(cats)
-	m.mu.Lock()
-	m.categories = clean
-	m.hasLegacyCats = true
-	defer guard.Lock(filepath.Join(m.dataDir, "categories.json"))()
-	m.mu.Unlock()
-	return writeJSONFile(filepath.Join(m.dataDir, "categories.json"), clean)
-}
-
-func (m *Manager) DeleteFavorite(key string) error {
-	m.mu.Lock()
-	delete(m.favorites, key)
-	copyMap := cloneFavoriteMap(m.favorites)
-	defer guard.Lock(filepath.Join(m.dataDir, "favorites.json"))()
-	m.mu.Unlock()
-	return writeJSONFile(filepath.Join(m.dataDir, "favorites.json"), copyMap)
+func (m *Manager) UpdateFavoriteCheckResult(k string, n int, l string) (int, error) {
+	return m.UpdateUserFavoriteCheckResult("", k, n, l)
 }
 
 // --- On-demand Node.js Subprocess Management ---
@@ -1049,17 +919,28 @@ func (m *Manager) ensureRunnerLocked() error {
 		m.resetIdleTimerLocked()
 		return nil
 	}
-	if _, err := os.Stat(m.runnerPath); err != nil {
+	absRunner, err := filepath.Abs(m.runnerPath)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(absRunner); err != nil {
 		return fmt.Errorf("plugin runner not found at %s: %w", m.runnerPath, err)
 	}
+	absData, err := filepath.Abs(m.dataDir)
+	if err != nil {
+		return err
+	}
+	safeCwd := filepath.Join(absData, "runner-cwd")
+	_ = os.MkdirAll(safeCwd, 0o700)
 
 	maxOldSpace := strings.TrimSpace(os.Getenv("NODE_MAX_OLD_SPACE_MB"))
 	if n, err := strconv.Atoi(maxOldSpace); err != nil || n < 64 || n > 1024 {
 		maxOldSpace = "96"
 	}
-	cmd := exec.Command("node", "--max-old-space-size="+maxOldSpace, m.runnerPath)
-	cmd.Env = []string{"DATA_DIR=" + m.dataDir}
-	for _, k := range []string{"PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "COMSPEC", "TEMP", "TMP", "NODE_ENV", "TZ", "NODE_MAX_OLD_SPACE_MB"} {
+	cmd := exec.Command("node", "--max-old-space-size="+maxOldSpace, absRunner)
+	cmd.Dir = safeCwd
+	cmd.Env = []string{"DATA_DIR=" + absData}
+	for _, k := range []string{"PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "COMSPEC", "TEMP", "TMP", "NODE_ENV", "TZ"} {
 		if v, ok := os.LookupEnv(k); ok {
 			cmd.Env = append(cmd.Env, k+"="+v)
 		}
@@ -1251,32 +1132,44 @@ func (m *Manager) Call(ctx context.Context, sourceID int64, action string, param
 		m.callFlight[cacheKey] = call
 		m.cacheMu.Unlock()
 
-		data, err := m.callRunnerWithCodeCache(ctx, src, action, params)
+		// Detach flight context so cancelling the first caller doesn't poison coalesced waiters.
+		flightBase := context.WithoutCancel(ctx)
+		go func() {
+			flightCtx, cancel := context.WithTimeout(flightBase, 60*time.Second)
+			defer cancel()
+			data, err := m.callRunnerWithCodeCache(flightCtx, src, action, params)
 
-		m.cacheMu.Lock()
-		if err == nil && len(data) > 0 {
-			if _, exists := m.respCache[cacheKey]; !exists {
-				if len(m.cacheOrder) >= 30 {
-					evict := m.cacheOrder[0]
-					copy(m.cacheOrder, m.cacheOrder[1:])
-					m.cacheOrder = m.cacheOrder[:len(m.cacheOrder)-1]
-					delete(m.respCache, evict)
+			m.cacheMu.Lock()
+			if err == nil && len(data) > 0 {
+				if _, exists := m.respCache[cacheKey]; !exists {
+					if len(m.cacheOrder) >= 30 {
+						evict := m.cacheOrder[0]
+						copy(m.cacheOrder, m.cacheOrder[1:])
+						m.cacheOrder = m.cacheOrder[:len(m.cacheOrder)-1]
+						delete(m.respCache, evict)
+					}
+					m.cacheOrder = append(m.cacheOrder, cacheKey)
+				} else {
+					m.touchCacheLocked(cacheKey)
 				}
-				m.cacheOrder = append(m.cacheOrder, cacheKey)
-			} else {
-				m.touchCacheLocked(cacheKey)
+				m.respCache[cacheKey] = cachedResponse{
+					data:      data,
+					expiresAt: time.Now().Add(5 * time.Minute),
+				}
 			}
-			m.respCache[cacheKey] = cachedResponse{
-				data:      data,
-				expiresAt: time.Now().Add(5 * time.Minute),
-			}
+			call.data = data
+			call.err = err
+			delete(m.callFlight, cacheKey)
+			close(call.done)
+			m.cacheMu.Unlock()
+		}()
+
+		select {
+		case <-call.done:
+			return call.data, call.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
 		}
-		call.data = data
-		call.err = err
-		delete(m.callFlight, cacheKey)
-		close(call.done)
-		m.cacheMu.Unlock()
-		return data, err
 	}
 
 	return m.callRunnerWithCodeCache(ctx, src, action, params)
@@ -1329,28 +1222,42 @@ func (m *Manager) callRunnerOnce(ctx context.Context, src SourceMeta, pluginKey,
 
 	ch := make(chan runnerResp, 1)
 
+	// Serialize stdin writes under writeMu so procMu is never held across blocking pipe I/O.
+	m.writeMu.Lock()
 	m.procMu.Lock()
 	if err := m.ensureRunnerLocked(); err != nil {
 		m.procMu.Unlock()
+		m.writeMu.Unlock()
 		return nil, err
 	}
 	// If runner just started freshly and we didn't include code, load code now before sending
 	if !sendCode && !m.loadedPlugins[pluginKey] {
 		m.procMu.Unlock()
+		m.writeMu.Unlock()
 		return m.callRunnerOnce(ctx, src, pluginKey, action, params, true)
 	}
+	stdin := m.stdin
+	cmd := m.cmd
 	m.pending[reqID] = ch
-	_, writeErr := m.stdin.Write(payload)
-	if writeErr != nil {
-		delete(m.pending, reqID)
-		m.procMu.Unlock()
-		return nil, writeErr
-	}
-	if sendCode {
-		m.loadedPlugins[pluginKey] = true
-	}
 	m.resetIdleTimerLocked()
 	m.procMu.Unlock()
+
+	_, writeErr := stdin.Write(payload)
+	m.procMu.Lock()
+	if writeErr != nil {
+		delete(m.pending, reqID)
+		if len(m.pending) == 0 {
+			m.resetIdleTimerLocked()
+		}
+		m.procMu.Unlock()
+		m.writeMu.Unlock()
+		return nil, writeErr
+	}
+	if sendCode && m.cmd == cmd {
+		m.loadedPlugins[pluginKey] = true
+	}
+	m.procMu.Unlock()
+	m.writeMu.Unlock()
 
 	select {
 	case resp := <-ch:
@@ -1364,6 +1271,9 @@ func (m *Manager) callRunnerOnce(ctx context.Context, src SourceMeta, pluginKey,
 	case <-ctx.Done():
 		m.procMu.Lock()
 		delete(m.pending, reqID)
+		if len(m.pending) == 0 {
+			m.resetIdleTimerLocked()
+		}
 		m.procMu.Unlock()
 		return nil, ctx.Err()
 	}
@@ -1379,8 +1289,8 @@ func IsSafeExternalURL(raw string) (*url.URL, error) {
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return nil, errors.New("only http/https allowed")
 	}
-	host := u.Hostname()
-	if u.User != nil || host == "" || strings.EqualFold(host, "localhost") {
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if u.User != nil || host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") {
 		return nil, errors.New("disallowed host")
 	}
 	if ip := net.ParseIP(host); ip != nil {
@@ -1518,7 +1428,7 @@ func RewriteNovelHTML(rawHTML string, sourceID int64, chapterURL, baseURL string
 		}
 		orig := strings.TrimSpace(sub[3])
 		if orig == "" || strings.HasPrefix(strings.ToLower(orig), "data:") || strings.HasPrefix(orig, "/api/") {
-			return match
+			return ""
 		}
 		if strings.HasPrefix(orig, "//") {
 			orig = "https:" + orig

@@ -353,10 +353,6 @@ func headerCI(m map[string]string, name string) string {
 	return ""
 }
 
-func makeFavKey(sourceID int64, link string) string {
-	return fmt.Sprintf("%d:%s", sourceID, link)
-}
-
 func (s *Server) handleArchiveStart(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)

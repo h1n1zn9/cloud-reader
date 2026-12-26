@@ -176,6 +176,122 @@ func trimExt(name string) string {
 	return strings.TrimSuffix(name, ext)
 }
 
+type dirBatch struct {
+	source       string
+	dirID        string
+	folderName   string
+	parentPath   string
+	depth        int
+	modTime      string
+	groupMDChunk bool
+	books        []Book
+	images       []ImageRef
+	mdFiles      []ImageRef
+	audioFiles   []ImageRef
+	metadataRef  string
+	timingFiles  map[string]string
+}
+
+func (d *dirBatch) classifyFile(refID, name string, size int64, modTime string) {
+	ext := strings.ToLower(path.Ext(name))
+	switch {
+	case ext == ".cbz" || ext == ".zip":
+		d.books = append(d.books, Book{
+			ID: MakeBookID(d.source, refID), Title: trimExt(name), FolderPath: d.parentPath,
+			Type: "manga", Format: "cbz", Source: d.source, SourceID: refID, Size: size, ModifiedTime: modTime,
+		})
+	case ext == ".epub":
+		title := trimExt(name)
+		d.books = append(d.books, Book{
+			ID: MakeBookID(d.source, refID), Title: title, FolderPath: groupChunkFolderPath(d.parentPath, title),
+			Type: "novel", Format: "epub", Source: d.source, SourceID: refID, Size: size, ModifiedTime: modTime,
+		})
+	case ext == ".txt":
+		d.books = append(d.books, Book{
+			ID: MakeBookID(d.source, refID), Title: trimExt(name), FolderPath: d.parentPath,
+			Type: "novel", Format: "txt", Source: d.source, SourceID: refID, Size: size, ModifiedTime: modTime,
+		})
+	case ext == ".md":
+		d.mdFiles = append(d.mdFiles, ImageRef{ID: refID, Name: name, Size: size})
+	case IsAudioExt(name):
+		d.audioFiles = append(d.audioFiles, ImageRef{ID: refID, Name: name, Size: size})
+	case strings.EqualFold(name, "metadata.json"):
+		d.metadataRef = refID
+	case IsTimingFile(name):
+		if d.timingFiles == nil {
+			d.timingFiles = make(map[string]string)
+		}
+		d.timingFiles[name] = refID
+	case IsImageExt(name):
+		d.images = append(d.images, ImageRef{ID: refID, Name: name, Size: size})
+	default:
+		return
+	}
+	if modTime > d.modTime {
+		d.modTime = modTime
+	}
+}
+
+func (d *dirBatch) finalize(hasImgSubdir bool, loadSubImages func() map[string]string) []Book {
+	if len(d.mdFiles) > 0 {
+		if d.depth > 0 && (len(d.mdFiles) > 1 || hasImgSubdir) {
+			sort.Slice(d.mdFiles, func(i, j int) bool { return NaturalLess(d.mdFiles[i].Name, d.mdFiles[j].Name) })
+			assets := make(map[string]string, len(d.images))
+			for _, im := range d.images {
+				assets[im.Name] = im.ID
+			}
+			if hasImgSubdir && loadSubImages != nil {
+				for k, v := range loadSubImages() {
+					assets[k] = v
+				}
+			}
+			var totalSize int64
+			for _, mf := range d.mdFiles {
+				totalSize += mf.Size
+			}
+			d.books = append(d.books, Book{
+				ID: MakeBookID(d.source+"-md-folder", d.dirID), Title: d.folderName,
+				FolderPath: parentFolderPath(d.parentPath), Type: "novel", Format: "md-folder",
+				Source: d.source, SourceID: d.dirID, Size: totalSize, ModifiedTime: d.modTime,
+				PageCount: len(d.mdFiles), ChapterFiles: d.mdFiles, AssetFiles: assets,
+			})
+			d.images = nil // images belong to md-folder novel
+		} else {
+			for _, mf := range d.mdFiles {
+				title := trimExt(mf.Name)
+				fp := d.parentPath
+				if d.groupMDChunk {
+					fp = groupChunkFolderPath(fp, title)
+				}
+				d.books = append(d.books, Book{
+					ID: MakeBookID(d.source, mf.ID), Title: title, FolderPath: fp,
+					Type: "novel", Format: "md", Source: d.source, SourceID: mf.ID, Size: mf.Size, ModifiedTime: d.modTime,
+				})
+			}
+		}
+	}
+
+	if len(d.audioFiles) > 0 && d.depth > 0 {
+		d.books = append(d.books, buildAudioFolderBook(d.source, d.dirID, d.folderName, d.parentPath, d.modTime, d.audioFiles, d.images, d.metadataRef, d.timingFiles))
+		d.images = nil // cover belongs to audiobook
+	}
+
+	if len(d.images) > 0 && d.depth > 0 {
+		sort.Slice(d.images, func(i, j int) bool { return NaturalLess(d.images[i].Name, d.images[j].Name) })
+		var totalSize int64
+		for _, im := range d.images {
+			totalSize += im.Size
+		}
+		d.books = append(d.books, Book{
+			ID: MakeBookID(d.source+"-folder", d.dirID), Title: d.folderName,
+			FolderPath: parentFolderPath(d.parentPath), Type: "manga", Format: "folder",
+			Source: d.source, SourceID: d.dirID, Size: totalSize, ModifiedTime: d.modTime,
+			PageCount: len(d.images), ImageFiles: d.images,
+		})
+	}
+	return d.books
+}
+
 func ScanGDrive(ctx context.Context, client *gdrive.Client, rootFolderID string) ([]Book, error) {
 	return scanGDrive(ctx, client, rootFolderID)
 }
@@ -190,7 +306,7 @@ func scanGDrive(ctx context.Context, client gdriveLister, rootFolderID string) (
 		visited  = make(map[string]bool)
 		firstErr error
 		wg       sync.WaitGroup
-		sem      = make(chan struct{}, 6) // Bounded concurrency: 4-6x faster scan, polite to Drive API & 256MB RAM
+		sem      = make(chan struct{}, 6)
 	)
 
 	setErr := func(err error) {
@@ -211,7 +327,6 @@ func scanGDrive(ctx context.Context, client gdriveLister, rootFolderID string) (
 		if depth > 10 || ctx.Err() != nil {
 			return
 		}
-
 		mu.Lock()
 		if visited[folderID] {
 			mu.Unlock()
@@ -220,7 +335,6 @@ func scanGDrive(ctx context.Context, client gdriveLister, rootFolderID string) (
 		visited[folderID] = true
 		mu.Unlock()
 
-		// Acquire worker slot only around Drive network I/O so parent goroutines never deadlock waiting on children
 		select {
 		case sem <- struct{}{}:
 		case <-ctx.Done():
@@ -233,216 +347,56 @@ func scanGDrive(ctx context.Context, client gdriveLister, rootFolderID string) (
 			return
 		}
 
-		var localBooks []Book
-		var images []ImageRef
-		var mdFiles []ImageRef
-		var audioFiles []ImageRef
-		var metadataID string
-		var timingFiles map[string]string
+		batch := dirBatch{source: "gdrive", dirID: folderID, folderName: folderName, parentPath: parentPath, depth: depth, groupMDChunk: true}
 		var subfolders []gdrive.FileMeta
-		var modTime string
-
 		for _, f := range children {
 			if strings.HasPrefix(f.Name, ".") {
 				continue
 			}
-			targetID := f.ID
-			mime := f.MimeType
+			targetID, mime := f.ID, f.MimeType
 			if mime == gdrive.ShortcutMimeType && f.ShortcutDetails != nil {
-				targetID = f.ShortcutDetails.TargetID
-				mime = f.ShortcutDetails.TargetMimeType
+				targetID, mime = f.ShortcutDetails.TargetID, f.ShortcutDetails.TargetMimeType
 			}
-
 			if mime == gdrive.FolderMimeType {
-				sf := f
-				sf.ID = targetID
-				sf.MimeType = mime
-				subfolders = append(subfolders, sf)
+				f.ID, f.MimeType = targetID, mime
+				subfolders = append(subfolders, f)
 				continue
 			}
-
-			ext := strings.ToLower(path.Ext(f.Name))
-			switch {
-			case ext == ".cbz" || ext == ".zip":
-				localBooks = append(localBooks, Book{
-					ID:           MakeBookID("gdrive", targetID),
-					Title:        trimExt(f.Name),
-					FolderPath:   parentPath,
-					Type:         "manga",
-					Format:       "cbz",
-					Source:       "gdrive",
-					SourceID:     targetID,
-					Size:         f.Size,
-					ModifiedTime: f.ModifiedTime,
-				})
-			case ext == ".epub":
-				title := trimExt(f.Name)
-				localBooks = append(localBooks, Book{
-					ID:           MakeBookID("gdrive", targetID),
-					Title:        title,
-					FolderPath:   groupChunkFolderPath(parentPath, title),
-					Type:         "novel",
-					Format:       "epub",
-					Source:       "gdrive",
-					SourceID:     targetID,
-					Size:         f.Size,
-					ModifiedTime: f.ModifiedTime,
-				})
-			case ext == ".txt":
-				localBooks = append(localBooks, Book{
-					ID:           MakeBookID("gdrive", targetID),
-					Title:        trimExt(f.Name),
-					FolderPath:   parentPath,
-					Type:         "novel",
-					Format:       "txt",
-					Source:       "gdrive",
-					SourceID:     targetID,
-					Size:         f.Size,
-					ModifiedTime: f.ModifiedTime,
-				})
-			case ext == ".md":
-				mdFiles = append(mdFiles, ImageRef{
-					ID:   targetID,
-					Name: f.Name,
-					Size: f.Size,
-				})
-				if f.ModifiedTime > modTime {
-					modTime = f.ModifiedTime
-				}
-			case IsAudioExt(f.Name):
-				audioFiles = append(audioFiles, ImageRef{ID: targetID, Name: f.Name, Size: f.Size})
-				if f.ModifiedTime > modTime {
-					modTime = f.ModifiedTime
-				}
-			case strings.EqualFold(f.Name, "metadata.json"):
-				metadataID = targetID
-			case IsTimingFile(f.Name):
-				if timingFiles == nil {
-					timingFiles = make(map[string]string)
-				}
-				timingFiles[f.Name] = targetID
-			case IsImageExt(f.Name):
-				images = append(images, ImageRef{
-					ID:   targetID,
-					Name: f.Name,
-					Size: f.Size,
-				})
-				if f.ModifiedTime > modTime {
-					modTime = f.ModifiedTime
-				}
-			}
+			batch.classifyFile(targetID, f.Name, f.Size, f.ModifiedTime)
 		}
 
-		// Handle Markdown files: if multiple chapter .md files OR a sibling images/ folder exists at depth > 0,
-		// group them as one md-folder novel book; otherwise register individual .md novel books!
-		if len(mdFiles) > 0 {
-			var imgSubfolder *gdrive.FileMeta
-			var remainingSubs []gdrive.FileMeta
+		var imgSubfolder *gdrive.FileMeta
+		if len(batch.mdFiles) > 0 && depth > 0 {
+			var remaining []gdrive.FileMeta
 			for i := range subfolders {
 				if strings.EqualFold(subfolders[i].Name, "images") {
 					imgSubfolder = &subfolders[i]
 				} else {
-					remainingSubs = append(remainingSubs, subfolders[i])
+					remaining = append(remaining, subfolders[i])
 				}
 			}
-			isChapterFolder := depth > 0 && (len(mdFiles) > 1 || imgSubfolder != nil)
-			if isChapterFolder {
-				sort.Slice(mdFiles, func(i, j int) bool {
-					return NaturalLess(mdFiles[i].Name, mdFiles[j].Name)
-				})
-				assets := make(map[string]string)
-				for _, im := range images {
-					assets[im.Name] = im.ID
-				}
-				if imgSubfolder != nil {
-					select {
-					case sem <- struct{}{}:
-						imgKids, err := client.ListChildren(ctx, imgSubfolder.ID)
-						<-sem
-						if err == nil {
-							for _, ik := range imgKids {
-								if IsImageExt(ik.Name) {
-									assets["images/"+ik.Name] = ik.ID
-								}
-							}
+			if imgSubfolder != nil {
+				subfolders = remaining
+			}
+		}
+
+		localBooks := batch.finalize(imgSubfolder != nil, func() map[string]string {
+			assets := make(map[string]string)
+			select {
+			case sem <- struct{}{}:
+				imgKids, err := client.ListChildren(ctx, imgSubfolder.ID)
+				<-sem
+				if err == nil {
+					for _, ik := range imgKids {
+						if IsImageExt(ik.Name) {
+							assets["images/"+ik.Name] = ik.ID
 						}
-					case <-ctx.Done():
 					}
-					subfolders = remainingSubs
 				}
-				var totalSize int64
-				for _, mf := range mdFiles {
-					totalSize += mf.Size
-				}
-				grandParent := ""
-				if idx := strings.LastIndex(parentPath, "/"); idx >= 0 {
-					grandParent = parentPath[:idx]
-				}
-				localBooks = append(localBooks, Book{
-					ID:           MakeBookID("gdrive-md-folder", folderID),
-					Title:        folderName,
-					FolderPath:   grandParent,
-					Type:         "novel",
-					Format:       "md-folder",
-					Source:       "gdrive",
-					SourceID:     folderID,
-					Size:         totalSize,
-					ModifiedTime: modTime,
-					PageCount:    len(mdFiles),
-					ChapterFiles: mdFiles,
-					AssetFiles:   assets,
-				})
-				images = nil // images belong to md-folder novel, don't also create a manga book
-			} else {
-				for _, mf := range mdFiles {
-					title := trimExt(mf.Name)
-					localBooks = append(localBooks, Book{
-						ID:           MakeBookID("gdrive", mf.ID),
-						Title:        title,
-						FolderPath:   groupChunkFolderPath(parentPath, title),
-						Type:         "novel",
-						Format:       "md",
-						Source:       "gdrive",
-						SourceID:     mf.ID,
-						Size:         mf.Size,
-						ModifiedTime: modTime,
-					})
-				}
+			case <-ctx.Done():
 			}
-		}
-
-		if len(audioFiles) > 0 && depth > 0 {
-			localBooks = append(localBooks, buildAudioFolderBook("gdrive", folderID, folderName, parentPath, modTime, audioFiles, images, metadataID, timingFiles))
-			images = nil // cover belongs to audiobook, don't also create a manga book
-		}
-
-		// If this folder contains images directly, register it as a folder-manga book.
-		if len(images) > 0 && depth > 0 {
-			sort.Slice(images, func(i, j int) bool {
-				return NaturalLess(images[i].Name, images[j].Name)
-			})
-			var totalSize int64
-			for _, im := range images {
-				totalSize += im.Size
-			}
-			grandParent := ""
-			if idx := strings.LastIndex(parentPath, "/"); idx >= 0 {
-				grandParent = parentPath[:idx]
-			}
-			localBooks = append(localBooks, Book{
-				ID:           MakeBookID("gdrive-folder", folderID),
-				Title:        folderName,
-				FolderPath:   grandParent,
-				Type:         "manga",
-				Format:       "folder",
-				Source:       "gdrive",
-				SourceID:     folderID,
-				Size:         totalSize,
-				ModifiedTime: modTime,
-				PageCount:    len(images),
-				ImageFiles:   images,
-			})
-		}
+			return assets
+		})
 
 		if len(localBooks) > 0 {
 			mu.Lock()
@@ -466,11 +420,9 @@ func scanGDrive(ctx context.Context, client gdriveLister, rootFolderID string) (
 	wg.Add(1)
 	go walk(rootFolderID, "Root", "", 0)
 	wg.Wait()
-
 	if firstErr != nil {
 		return nil, firstErr
 	}
-
 	sortBooks(books)
 	return books, nil
 }
@@ -492,19 +444,12 @@ func ScanLocal(rootDir string) ([]Book, error) {
 			return err
 		}
 
-		var images []ImageRef
-		var mdFiles []ImageRef
-		var audioFiles []ImageRef
-		var metadataPath string
-		var timingFiles map[string]string
+		batch := dirBatch{source: "local", dirID: dir, folderName: folderName, parentPath: parentPath, depth: depth}
 		var subdirs []os.DirEntry
-		var newest time.Time
-
 		for _, e := range entries {
 			if strings.HasPrefix(e.Name(), ".") {
 				continue
 			}
-			full := filepath.Join(dir, e.Name())
 			if e.IsDir() {
 				subdirs = append(subdirs, e)
 				continue
@@ -513,185 +458,38 @@ func ScanLocal(rootDir string) ([]Book, error) {
 			if err != nil {
 				continue
 			}
-			modStr := info.ModTime().UTC().Format(time.RFC3339)
-			ext := strings.ToLower(filepath.Ext(e.Name()))
-
-			switch {
-			case ext == ".cbz" || ext == ".zip":
-				books = append(books, Book{
-					ID:           MakeBookID("local", full),
-					Title:        trimExt(e.Name()),
-					FolderPath:   parentPath,
-					Type:         "manga",
-					Format:       "cbz",
-					Source:       "local",
-					SourceID:     full,
-					Size:         info.Size(),
-					ModifiedTime: modStr,
-				})
-			case ext == ".epub":
-				title := trimExt(e.Name())
-				books = append(books, Book{
-					ID:           MakeBookID("local", full),
-					Title:        title,
-					FolderPath:   groupChunkFolderPath(parentPath, title),
-					Type:         "novel",
-					Format:       "epub",
-					Source:       "local",
-					SourceID:     full,
-					Size:         info.Size(),
-					ModifiedTime: modStr,
-				})
-			case ext == ".txt":
-				books = append(books, Book{
-					ID:           MakeBookID("local", full),
-					Title:        trimExt(e.Name()),
-					FolderPath:   parentPath,
-					Type:         "novel",
-					Format:       "txt",
-					Source:       "local",
-					SourceID:     full,
-					Size:         info.Size(),
-					ModifiedTime: modStr,
-				})
-			case ext == ".md":
-				mdFiles = append(mdFiles, ImageRef{
-					ID:   full,
-					Name: e.Name(),
-					Size: info.Size(),
-				})
-				if info.ModTime().After(newest) {
-					newest = info.ModTime()
-				}
-			case IsAudioExt(e.Name()):
-				audioFiles = append(audioFiles, ImageRef{ID: full, Name: e.Name(), Size: info.Size()})
-				if info.ModTime().After(newest) {
-					newest = info.ModTime()
-				}
-			case strings.EqualFold(e.Name(), "metadata.json"):
-				metadataPath = full
-			case IsTimingFile(e.Name()):
-				if timingFiles == nil {
-					timingFiles = make(map[string]string)
-				}
-				timingFiles[e.Name()] = full
-			case IsImageExt(e.Name()):
-				images = append(images, ImageRef{
-					ID:   full,
-					Name: e.Name(),
-					Size: info.Size(),
-				})
-				if info.ModTime().After(newest) {
-					newest = info.ModTime()
-				}
-			}
+			batch.classifyFile(filepath.Join(dir, e.Name()), e.Name(), info.Size(), info.ModTime().UTC().Format(time.RFC3339))
 		}
 
-		if len(mdFiles) > 0 {
-			var imgSubDir os.DirEntry
-			var remainingSubs []os.DirEntry
+		var imgSubDir os.DirEntry
+		if len(batch.mdFiles) > 0 && depth > 0 {
+			var remaining []os.DirEntry
 			for _, sd := range subdirs {
 				if strings.EqualFold(sd.Name(), "images") {
 					imgSubDir = sd
 				} else {
-					remainingSubs = append(remainingSubs, sd)
+					remaining = append(remaining, sd)
 				}
 			}
-			isChapterFolder := depth > 0 && (len(mdFiles) > 1 || imgSubDir != nil)
-			if isChapterFolder {
-				sort.Slice(mdFiles, func(i, j int) bool {
-					return NaturalLess(mdFiles[i].Name, mdFiles[j].Name)
-				})
-				assets := make(map[string]string)
-				for _, im := range images {
-					assets[im.Name] = im.ID
-				}
-				if imgSubDir != nil {
-					imgDirPath := filepath.Join(dir, imgSubDir.Name())
-					if imgKids, err := os.ReadDir(imgDirPath); err == nil {
-						for _, ik := range imgKids {
-							if !ik.IsDir() && IsImageExt(ik.Name()) {
-								assets["images/"+ik.Name()] = filepath.Join(imgDirPath, ik.Name())
-							}
-						}
+			if imgSubDir != nil {
+				subdirs = remaining
+			}
+		}
+
+		books = append(books, batch.finalize(imgSubDir != nil, func() map[string]string {
+			assets := make(map[string]string)
+			imgDirPath := filepath.Join(dir, imgSubDir.Name())
+			if imgKids, err := os.ReadDir(imgDirPath); err == nil {
+				for _, ik := range imgKids {
+					if !ik.IsDir() && IsImageExt(ik.Name()) {
+						assets["images/"+ik.Name()] = filepath.Join(imgDirPath, ik.Name())
 					}
-					subdirs = remainingSubs
-				}
-				var totalSize int64
-				for _, mf := range mdFiles {
-					totalSize += mf.Size
-				}
-				grandParent := ""
-				if idx := strings.LastIndex(parentPath, "/"); idx >= 0 {
-					grandParent = parentPath[:idx]
-				}
-				books = append(books, Book{
-					ID:           MakeBookID("local-md-folder", dir),
-					Title:        folderName,
-					FolderPath:   grandParent,
-					Type:         "novel",
-					Format:       "md-folder",
-					Source:       "local",
-					SourceID:     dir,
-					Size:         totalSize,
-					ModifiedTime: newest.UTC().Format(time.RFC3339),
-					PageCount:    len(mdFiles),
-					ChapterFiles: mdFiles,
-					AssetFiles:   assets,
-				})
-				images = nil
-			} else {
-				for _, mf := range mdFiles {
-					books = append(books, Book{
-						ID:           MakeBookID("local", mf.ID),
-						Title:        trimExt(mf.Name),
-						FolderPath:   parentPath,
-						Type:         "novel",
-						Format:       "md",
-						Source:       "local",
-						SourceID:     mf.ID,
-						Size:         mf.Size,
-						ModifiedTime: newest.UTC().Format(time.RFC3339),
-					})
 				}
 			}
-		}
+			return assets
+		})...)
 
-		if len(audioFiles) > 0 && depth > 0 {
-			books = append(books, buildAudioFolderBook("local", dir, folderName, parentPath, newest.UTC().Format(time.RFC3339), audioFiles, images, metadataPath, timingFiles))
-			images = nil
-		}
-
-		if len(images) > 0 && depth > 0 {
-			sort.Slice(images, func(i, j int) bool {
-				return NaturalLess(images[i].Name, images[j].Name)
-			})
-			var totalSize int64
-			for _, im := range images {
-				totalSize += im.Size
-			}
-			grandParent := ""
-			if idx := strings.LastIndex(parentPath, "/"); idx >= 0 {
-				grandParent = parentPath[:idx]
-			}
-			books = append(books, Book{
-				ID:           MakeBookID("local-folder", dir),
-				Title:        folderName,
-				FolderPath:   grandParent,
-				Type:         "manga",
-				Format:       "folder",
-				Source:       "local",
-				SourceID:     dir,
-				Size:         totalSize,
-				ModifiedTime: newest.UTC().Format(time.RFC3339),
-				PageCount:    len(images),
-				ImageFiles:   images,
-			})
-		}
-
-		sort.Slice(subdirs, func(i, j int) bool {
-			return NaturalLess(subdirs[i].Name(), subdirs[j].Name())
-		})
+		sort.Slice(subdirs, func(i, j int) bool { return NaturalLess(subdirs[i].Name(), subdirs[j].Name()) })
 		for _, sd := range subdirs {
 			nextPath := sd.Name()
 			if parentPath != "" {

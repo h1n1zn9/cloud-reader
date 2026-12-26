@@ -496,25 +496,23 @@ func (m *Manager) worker() {
 	}
 }
 
-func (m *Manager) archiveNovelEPUB(ctx context.Context, j *Job, req StartRequest) error {
-	shouldSplit := req.SplitByVolume == nil || *req.SplitByVolume
+func (m *Manager) runVolumeSplit(ctx context.Context, j *Job, req StartRequest, allowSplit bool, partialMsg string, runOne func(context.Context, *Job, StartRequest, int, int, int, int) (bool, int, error)) error {
+	shouldSplit := allowSplit && (req.SplitByVolume == nil || *req.SplitByVolume)
 	if req.VolumeLabel == "" && shouldSplit {
 		if groups, hasVols := GroupChaptersByVolume(req.Chapters); hasVols {
 			if len(groups) > 1 {
-				totalAll := len(req.Chapters)
-				doneOffset := 0
-				archivedVols := 0
+				totalAll, doneOffset, archivedVols := len(req.Chapters), 0, 0
 				for gi, grp := range groups {
 					subReq := req
 					subReq.Chapters = grp.Chapters
 					subReq.VolumeLabel = grp.Label
-					stoppedEarly, volDone, err := m.archiveSingleNovelEPUB(ctx, j, subReq, doneOffset, totalAll, gi+1, len(groups))
+					stoppedEarly, volDone, err := runOne(ctx, j, subReq, doneOffset, totalAll, gi+1, len(groups))
 					doneOffset += volDone
 					if err != nil {
 						if archivedVols > 0 {
 							m.updateJob(j, func(x *Job) {
 								x.Done = doneOffset
-								x.PartialNote = fmt.Sprintf("⚠️ 已完成前 %d 卷，第 %s 抓取失敗（%v）；該卷未上傳未覆蓋，稍後重派即可。", archivedVols, grp.Label, err)
+								x.PartialNote = fmt.Sprintf(partialMsg, archivedVols, grp.Label, err)
 							})
 							return nil
 						}
@@ -532,8 +530,14 @@ func (m *Manager) archiveNovelEPUB(ctx context.Context, j *Job, req StartRequest
 			}
 		}
 	}
-	_, _, err := m.archiveSingleNovelEPUB(ctx, j, req, 0, len(req.Chapters), 1, 1)
+	_, _, err := runOne(ctx, j, req, 0, len(req.Chapters), 1, 1)
 	return err
+}
+
+func (m *Manager) archiveNovelEPUB(ctx context.Context, j *Job, req StartRequest) error {
+	return m.runVolumeSplit(ctx, j, req, true,
+		"⚠️ 已完成前 %d 卷，第 %s 抓取失敗（%v）；該卷未上傳未覆蓋，稍後重派即可。",
+		m.archiveSingleNovelEPUB)
 }
 
 func (m *Manager) archiveSingleNovelEPUB(ctx context.Context, j *Job, req StartRequest, doneOffset, totalAll, volNo, volTotal int) (bool, int, error) {
@@ -569,14 +573,12 @@ func (m *Manager) archiveSingleNovelEPUB(ctx context.Context, j *Job, req StartR
 	mimeHdr := &zip.FileHeader{Name: "mimetype", Method: zip.Store}
 	mw, err := zw.CreateHeader(mimeHdr)
 	if err != nil {
-		zw.Close()
-		f.Close()
 		return false, 0, err
 	}
 	if _, e := mw.Write([]byte("application/epub+zip")); e != nil {
 		return false, 0, e
 	}
-	if e := writeZipString(zw, "META-INF/container.xml", "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\">\n  <rootfiles>\n    <rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/>\n  </rootfiles>\n</container>"); e != nil {
+	if e := WriteZipString(zw, "META-INF/container.xml", "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\">\n  <rootfiles>\n    <rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/>\n  </rootfiles>\n</container>"); e != nil {
 		return false, 0, e
 	}
 	type manifestItem struct {
@@ -599,9 +601,9 @@ func (m *Manager) archiveSingleNovelEPUB(ctx context.Context, j *Job, req StartR
 	if req.CoverURL != "" {
 		stats.CoverExpected = 1
 		if data, ct, err := m.fetchRemoteBytes(ctx, req.CoverURL, req.SourceID, src.BaseURL+"/"); err == nil && len(data) > 0 {
-			ext := extFromMime(ct)
+			ext := ExtFromMime(ct)
 			href := "Images/cover" + ext
-			if e := writeZipBytes(zw, "OEBPS/"+href, data); e != nil {
+			if e := WriteZipBytes(zw, "OEBPS/"+href, data); e != nil {
 				return false, 0, e
 			}
 			manifest = append(manifest, manifestItem{ID: "cover-img", Href: href, Mime: ct, Prop: "cover-image"})
@@ -671,8 +673,8 @@ func (m *Manager) archiveSingleNovelEPUB(ctx context.Context, j *Job, req StartR
 				return ""
 			}
 			imgSeq++
-			href := fmt.Sprintf("Images/img_%03d%s", imgSeq, extFromMime(ct))
-			if e := writeZipBytes(zw, "OEBPS/"+href, data); e != nil {
+			href := fmt.Sprintf("Images/img_%03d%s", imgSeq, ExtFromMime(ct))
+			if e := WriteZipBytes(zw, "OEBPS/"+href, data); e != nil {
 				imgErr = e
 				stats.addFailure(ch.Name, e.Error())
 				return ""
@@ -713,7 +715,7 @@ func (m *Manager) archiveSingleNovelEPUB(ctx context.Context, j *Job, req StartR
 			return false, 0, imgErr
 		}
 
-		if e := writeZipString(zw, "OEBPS/"+chHref, xhtml); e != nil {
+		if e := WriteZipString(zw, "OEBPS/"+chHref, xhtml); e != nil {
 			return false, 0, e
 		}
 		manifest = append(manifest, manifestItem{ID: chID, Href: chHref, Mime: "application/xhtml+xml"})
@@ -722,26 +724,18 @@ func (m *Manager) archiveSingleNovelEPUB(ctx context.Context, j *Job, req StartR
 
 		select {
 		case <-ctx.Done():
-			zw.Close()
-			f.Close()
 			return false, successCount, ctx.Err()
 		case <-time.After(baseDelay):
 		}
 	}
 
 	if err := chStats.err(); err != nil {
-		zw.Close()
-		f.Close()
 		return stoppedEarly, successCount, err
 	}
 	if successCount == 0 {
-		zw.Close()
-		f.Close()
 		return stoppedEarly, 0, fmt.Errorf("沒有任何章節成功抓到內容（該來源可能被網站擋住或需要登入）")
 	}
 	if err := stats.err(); err != nil {
-		zw.Close()
-		f.Close()
 		return stoppedEarly, successCount, err
 	}
 
@@ -753,7 +747,7 @@ func (m *Manager) archiveSingleNovelEPUB(ctx context.Context, j *Job, req StartR
 	var ncxNav strings.Builder
 	for i, s := range spine {
 		ncxNav.WriteString(fmt.Sprintf(`    <navPoint id="np-%d" playOrder="%d"><navLabel><text>%s</text></navLabel><content src="%s"/></navPoint>`+"\n",
-			i+1, i+1, html.EscapeString(s.Title), s.Href))
+			i+1, i+1, html.EscapeString(s.Title), html.EscapeString(s.Href)))
 	}
 	ncx := fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?>
 <ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
@@ -761,9 +755,9 @@ func (m *Manager) archiveSingleNovelEPUB(ctx context.Context, j *Job, req StartR
   <docTitle><text>%s</text></docTitle>
   <navMap>
 %s  </navMap>
-</ncx>`, j.ID, html.EscapeString(epubTitle), ncxNav.String())
+</ncx>`, html.EscapeString(j.ID), html.EscapeString(epubTitle), ncxNav.String())
 
-	if e := writeZipString(zw, "OEBPS/toc.ncx", ncx); e != nil {
+	if e := WriteZipString(zw, "OEBPS/toc.ncx", ncx); e != nil {
 		return false, 0, e
 	}
 
@@ -772,12 +766,13 @@ func (m *Manager) archiveSingleNovelEPUB(ctx context.Context, j *Job, req StartR
 	for _, it := range manifest {
 		propAttr := ""
 		if it.Prop != "" {
-			propAttr = ` properties="` + it.Prop + `"`
+			propAttr = ` properties="` + html.EscapeString(it.Prop) + `"`
 		}
-		manBuf.WriteString(fmt.Sprintf(`    <item id="%s" href="%s" media-type="%s"%s/>`+"\n", it.ID, it.Href, it.Mime, propAttr))
+		manBuf.WriteString(fmt.Sprintf(`    <item id="%s" href="%s" media-type="%s"%s/>`+"\n",
+			html.EscapeString(it.ID), html.EscapeString(it.Href), html.EscapeString(it.Mime), propAttr))
 	}
 	for _, s := range spine {
-		spBuf.WriteString(fmt.Sprintf(`    <itemref idref="%s"/>`+"\n", s.ID))
+		spBuf.WriteString(fmt.Sprintf(`    <itemref idref="%s"/>`+"\n", html.EscapeString(s.ID)))
 	}
 	coverMeta := ""
 	for _, it := range manifest {
@@ -798,14 +793,13 @@ func (m *Manager) archiveSingleNovelEPUB(ctx context.Context, j *Job, req StartR
 %s  </manifest>
   <spine toc="ncx">
 %s  </spine>
-</package>`, j.ID, html.EscapeString(epubTitle), html.EscapeString(req.Author), coverMeta, manBuf.String(), spBuf.String())
+</package>`, html.EscapeString(j.ID), html.EscapeString(epubTitle), html.EscapeString(req.Author), coverMeta, manBuf.String(), spBuf.String())
 
-	if e := writeZipString(zw, "OEBPS/content.opf", opf); e != nil {
+	if e := WriteZipString(zw, "OEBPS/content.opf", opf); e != nil {
 		return false, 0, e
 	}
 
 	if err := zw.Close(); err != nil {
-		f.Close()
 		return stoppedEarly, successCount, err
 	}
 	if err := f.Close(); err != nil {
@@ -848,44 +842,9 @@ func (m *Manager) archiveSingleNovelEPUB(ctx context.Context, j *Job, req StartR
 // --- Markdown Archiver (Separated under 輕小說-MD/<來源>/; supports single .md OR chapter folder + images/) ---
 
 func (m *Manager) archiveNovelMarkdown(ctx context.Context, j *Job, req StartRequest) error {
-	isChapters := req.Format == "md-chapters"
-	shouldSplit := req.SplitByVolume == nil || *req.SplitByVolume
-	if !isChapters && req.VolumeLabel == "" && shouldSplit {
-		if groups, hasVols := GroupChaptersByVolume(req.Chapters); hasVols {
-			if len(groups) > 1 {
-				totalAll := len(req.Chapters)
-				doneOffset := 0
-				archivedVols := 0
-				for gi, grp := range groups {
-					subReq := req
-					subReq.Chapters = grp.Chapters
-					subReq.VolumeLabel = grp.Label
-					stoppedEarly, volDone, err := m.archiveSingleNovelMarkdown(ctx, j, subReq, doneOffset, totalAll, gi+1, len(groups))
-					doneOffset += volDone
-					if err != nil {
-						if archivedVols > 0 {
-							m.updateJob(j, func(x *Job) {
-								x.Done = doneOffset
-								x.PartialNote = fmt.Sprintf("⚠️ 已完成前 %d 卷，第 %s 抓取中斷（%v）；稍後點「⚡ 只補抓未歸檔」即可接續。", archivedVols, grp.Label, err)
-							})
-							return nil
-						}
-						return err
-					}
-					archivedVols++
-					if stoppedEarly {
-						return nil
-					}
-				}
-				return nil
-			}
-			if len(groups) == 1 && groups[0].Label != "" {
-				req.VolumeLabel = groups[0].Label
-			}
-		}
-	}
-	_, _, err := m.archiveSingleNovelMarkdown(ctx, j, req, 0, len(req.Chapters), 1, 1)
-	return err
+	return m.runVolumeSplit(ctx, j, req, req.Format != "md-chapters",
+		"⚠️ 已完成前 %d 卷，第 %s 抓取中斷（%v）；稍後點「⚡ 只補抓未歸檔」即可接續。",
+		m.archiveSingleNovelMarkdown)
 }
 
 func (m *Manager) archiveSingleNovelMarkdown(ctx context.Context, j *Job, req StartRequest, doneOffset, totalAll, volNo, volTotal int) (bool, int, error) {
@@ -948,7 +907,7 @@ func (m *Manager) archiveSingleNovelMarkdown(ctx context.Context, j *Job, req St
 	if isChapters && req.CoverURL != "" {
 		stats.CoverExpected = 1
 		if data, ct, err := m.fetchRemoteBytes(ctx, req.CoverURL, req.SourceID, src.BaseURL+"/"); err == nil && len(data) > 0 {
-			if err := stage.write(data, imgSubPath, "cover"+extFromMime(ct), ct); err != nil {
+			if err := stage.write(data, imgSubPath, "cover"+ExtFromMime(ct), ct); err != nil {
 				stats.CoverFailed = 1
 				stats.Warnings = append(stats.Warnings, fmt.Sprintf("封面暫存失敗: %v", err))
 			} else {
@@ -1018,7 +977,7 @@ func (m *Manager) archiveSingleNovelMarkdown(ctx context.Context, j *Job, req St
 				return ""
 			}
 			imgSeq++
-			imgName := fmt.Sprintf("img_%03d%s", imgSeq, extFromMime(ct))
+			imgName := fmt.Sprintf("img_%03d%s", imgSeq, ExtFromMime(ct))
 			if err := stage.write(data, imgSubPath, imgName, ct); err != nil {
 				stats.addFailure(ch.Name, "圖片暫存寫入失敗: "+err.Error())
 				return ""
@@ -1145,10 +1104,7 @@ func (m *Manager) archiveManga(ctx context.Context, j *Job, req StartRequest) er
 			chStats.addFailure(ch.Name, err.Error())
 			continue
 		}
-		var pages []struct {
-			URL     string            `json:"url"`
-			Headers map[string]string `json:"headers"`
-		}
+		var pages []mangaPageSpec
 		if json.Unmarshal(raw, &pages) != nil || len(pages) == 0 {
 			stats.Expected++
 			stats.addFailure(ch.Name, "漫畫頁面清單為空")
@@ -1157,112 +1113,21 @@ func (m *Manager) archiveManga(ctx context.Context, j *Job, req StartRequest) er
 		}
 		stats.Expected += len(pages)
 
-		tmpPath := filepath.Join(os.TempDir(), fmt.Sprintf("cr_cbz_%s_%d.cbz", j.ID, i))
-		f, err := os.Create(tmpPath)
+		tmpPath, err := m.buildMangaCBZ(ctx, j, req, src.BaseURL, i, pages)
 		if err != nil {
-			continue
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return err
 		}
-		zw := zip.NewWriter(f)
-		okPages := 0
-		conc := imgConcurrency()
-		if conc <= 1 {
-			for pi, pg := range pages {
-				rawURL := pg.URL
-				if hi := strings.Index(rawURL, "#"); hi >= 0 {
-					rawURL = rawURL[:hi]
-				}
-				ref := src.BaseURL + "/"
-				for k, v := range pg.Headers {
-					if strings.EqualFold(k, "referer") && v != "" {
-						ref = v
-					}
-				}
-				data, ct, err := m.fetchRemoteBytes(ctx, rawURL, req.SourceID, ref)
-				if err != nil || len(data) == 0 {
-					continue
-				}
-				okPages++
-				ext := extFromMime(ct)
-				hdr := &zip.FileHeader{Name: fmt.Sprintf("%04d%s", pi+1, ext), Method: zip.Store}
-				if e := writeZipBytes(zw, hdr.Name, data); e != nil {
-					f.Close()
-					os.Remove(tmpPath)
-					return e
-				}
-			}
-		} else {
-			// Bounded-window concurrent page fetcher (3-4x faster on home PC while capping RAM!)
-			type fetchedPage struct {
-				data []byte
-				ct   string
-			}
-			window := conc * 2
-			for start := 0; start < len(pages); start += window {
-				end := start + window
-				if end > len(pages) {
-					end = len(pages)
-				}
-				results := make([]fetchedPage, end-start)
-				sem := make(chan struct{}, conc)
-				var wg sync.WaitGroup
-				for offset := 0; offset < end-start; offset++ {
-					pi := start + offset
-					pg := pages[pi]
-					wg.Add(1)
-					sem <- struct{}{}
-					go func(slot int, pURL string, pHdrs map[string]string) {
-						defer wg.Done()
-						defer func() {
-							<-sem
-						}()
-						rawURL := pURL
-						if hi := strings.Index(rawURL, "#"); hi >= 0 {
-							rawURL = rawURL[:hi]
-						}
-						ref := src.BaseURL + "/"
-						for k, v := range pHdrs {
-							if strings.EqualFold(k, "referer") && v != "" {
-								ref = v
-							}
-						}
-						if data, ct, err := m.fetchRemoteBytes(ctx, rawURL, req.SourceID, ref); err == nil && len(data) > 0 {
-							results[slot] = fetchedPage{data: data, ct: ct}
-						}
-					}(offset, pg.URL, pg.Headers)
-				}
-				wg.Wait()
-				for offset, fp := range results {
-					if len(fp.data) == 0 {
-						continue
-					}
-					okPages++
-					ext := extFromMime(fp.ct)
-					hdr := &zip.FileHeader{Name: fmt.Sprintf("%04d%s", start+offset+1, ext), Method: zip.Store}
-					if e := writeZipBytes(zw, hdr.Name, fp.data); e != nil {
-						f.Close()
-						os.Remove(tmpPath)
-						return e
-					}
-				}
-			}
-		}
-		zipErr := zw.Close()
-		fileErr := f.Close()
-		if zipErr != nil || fileErr != nil {
-			os.Remove(tmpPath)
-			if zipErr != nil {
-				return zipErr
-			}
-			return fileErr
-		}
-
+		okPages := tmpPath.okPages
 		stats.Succeeded += okPages
 		if okPages != len(pages) {
 			for k := 0; k < len(pages)-okPages; k++ {
 				stats.addFailure(ch.Name, "漫畫頁下載失敗")
 			}
 			chStats.addFailure(ch.Name, "漫畫頁下載不完整")
-			_ = os.Remove(tmpPath)
+			_ = os.Remove(tmpPath.path)
 			continue
 		}
 
@@ -1271,11 +1136,11 @@ func (m *Manager) archiveManga(ctx context.Context, j *Job, req StartRequest) er
 			chNum = i + 1
 		}
 		filename := fmt.Sprintf("%03d_%s.cbz", chNum, safeFileName(ch.Name))
-		if err := m.deliverFile(ctx, j, tmpPath, subPath, filename, "application/vnd.comicbook+zip"); err != nil {
-			_ = os.Remove(tmpPath)
+		if err := m.deliverFile(ctx, j, tmpPath.path, subPath, filename, "application/vnd.comicbook+zip"); err != nil {
+			_ = os.Remove(tmpPath.path)
 			return err
 		}
-		_ = os.Remove(tmpPath)
+		_ = os.Remove(tmpPath.path)
 		archived = append(archived, ch.URL)
 		archivedAny = true
 		chStats.Succeeded++
@@ -1334,6 +1199,11 @@ func (m *Manager) deliverFileResult(ctx context.Context, j *Job, localTmp, subPa
 }
 
 func (m *Manager) uploadViaAppsScript(ctx context.Context, filePath, subPath, filename, mimeType string) error {
+	return UploadFileToAppsScript(ctx, m.httpClient, m.cfg.GDriveUploadURL, m.cfg.GDriveUploadSecret, m.cfg.GDriveFolderID, subPath, filename, mimeType, filePath)
+}
+
+// UploadFileToAppsScript streams a local file as base64 JSON to the Apps Script upload bridge.
+func UploadFileToAppsScript(ctx context.Context, httpClient *http.Client, uploadURL, secret, folderID, subPath, filename, mimeType, filePath string) error {
 	info, err := os.Stat(filePath)
 	if err != nil {
 		return err
@@ -1342,11 +1212,9 @@ func (m *Manager) uploadViaAppsScript(ctx context.Context, filePath, subPath, fi
 		return fmt.Errorf("file too large for Apps Script upload (%d MB > 35 MB)", info.Size()/(1<<20))
 	}
 
-	// Build JSON envelope prefix with standard Marshal (properly escapes all metadata fields),
-	// then stream file bytes through base64.NewEncoder over io.Pipe -> <128 KB RAM even for 35 MB uploads!
 	headerBytes, err := json.Marshal(map[string]string{
-		"secret":   m.cfg.GDriveUploadSecret,
-		"folderId": m.cfg.GDriveFolderID,
+		"secret":   secret,
+		"folderId": folderID,
 		"subPath":  subPath,
 		"filename": filename,
 		"mimeType": mimeType,
@@ -1359,8 +1227,7 @@ func (m *Manager) uploadViaAppsScript(ctx context.Context, filePath, subPath, fi
 	}
 	prefix := append(headerBytes[:len(headerBytes)-1], []byte(`,"dataBase64":"`)...)
 	suffix := []byte(`"}`)
-	b64Len := int64(base64.StdEncoding.EncodedLen(int(info.Size())))
-	totalLen := int64(len(prefix)) + b64Len + int64(len(suffix))
+	totalLen := int64(len(prefix)) + int64(base64.StdEncoding.EncodedLen(int(info.Size()))) + int64(len(suffix))
 
 	pr, pw := io.Pipe()
 	go func() {
@@ -1370,7 +1237,6 @@ func (m *Manager) uploadViaAppsScript(ctx context.Context, filePath, subPath, fi
 			return
 		}
 		defer f.Close()
-
 		if _, wErr := pw.Write(prefix); wErr != nil {
 			_ = pw.CloseWithError(wErr)
 			return
@@ -1395,7 +1261,7 @@ func (m *Manager) uploadViaAppsScript(ctx context.Context, filePath, subPath, fi
 		_ = pw.Close()
 	}()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, m.cfg.GDriveUploadURL, pr)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, uploadURL, pr)
 	if err != nil {
 		_ = pr.Close()
 		return err
@@ -1403,7 +1269,7 @@ func (m *Manager) uploadViaAppsScript(ctx context.Context, filePath, subPath, fi
 	req.ContentLength = totalLen
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := m.httpClient.Do(req)
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return err
 	}
@@ -1422,11 +1288,139 @@ func (m *Manager) uploadViaAppsScript(ctx context.Context, filePath, subPath, fi
 	return nil
 }
 
+type cbzResult struct {
+	path    string
+	okPages int
+}
+
+type mangaPageSpec struct {
+	URL     string            `json:"url"`
+	Headers map[string]string `json:"headers"`
+}
+
+func (m *Manager) fetchMangaPage(ctx context.Context, sourceID int64, baseURL string, pg mangaPageSpec) ([]byte, string) {
+	rawURL := pg.URL
+	if hi := strings.Index(rawURL, "#"); hi >= 0 {
+		rawURL = rawURL[:hi]
+	}
+	ref := baseURL + "/"
+	for k, v := range pg.Headers {
+		if strings.EqualFold(k, "referer") && v != "" {
+			ref = v
+		}
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		if ctx.Err() != nil {
+			return nil, ""
+		}
+		data, ct, err := m.fetchRemoteBytes(ctx, rawURL, sourceID, ref)
+		if err == nil && len(data) > 0 {
+			return data, ct
+		}
+		if attempt == 0 {
+			select {
+			case <-ctx.Done():
+				return nil, ""
+			case <-time.After(1 * time.Second):
+			}
+		}
+	}
+	return nil, ""
+}
+
+func (m *Manager) buildMangaCBZ(ctx context.Context, j *Job, req StartRequest, baseURL string, chIdx int, pages []mangaPageSpec) (cbzResult, error) {
+	tmpPath := filepath.Join(os.TempDir(), fmt.Sprintf("cr_cbz_%s_%d.cbz", j.ID, chIdx))
+	f, err := os.Create(tmpPath)
+	if err != nil {
+		return cbzResult{}, err
+	}
+	zw := zip.NewWriter(f)
+	closed := false
+	defer func() {
+		if !closed {
+			_ = zw.Close()
+			_ = f.Close()
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	okPages := 0
+	conc := imgConcurrency()
+	if conc <= 1 {
+		for pi, pg := range pages {
+			data, ct := m.fetchMangaPage(ctx, req.SourceID, baseURL, pg)
+			if len(data) == 0 {
+				if ctx.Err() != nil {
+					return cbzResult{}, ctx.Err()
+				}
+				continue
+			}
+			okPages++
+			if e := WriteZipBytes(zw, fmt.Sprintf("%04d%s", pi+1, ExtFromMime(ct)), data); e != nil {
+				return cbzResult{}, e
+			}
+		}
+	} else {
+		type fetchedPage struct {
+			data []byte
+			ct   string
+		}
+		window := conc * 2
+		for start := 0; start < len(pages); start += window {
+			end := start + window
+			if end > len(pages) {
+				end = len(pages)
+			}
+			results := make([]fetchedPage, end-start)
+			sem := make(chan struct{}, conc)
+			var wg sync.WaitGroup
+			for offset := 0; offset < end-start; offset++ {
+				select {
+				case sem <- struct{}{}:
+				case <-ctx.Done():
+					wg.Wait()
+					return cbzResult{}, ctx.Err()
+				}
+				wg.Add(1)
+				go func(slot int, pg mangaPageSpec) {
+					defer wg.Done()
+					defer func() { <-sem }()
+					if data, ct := m.fetchMangaPage(ctx, req.SourceID, baseURL, pg); len(data) > 0 {
+						results[slot] = fetchedPage{data: data, ct: ct}
+					}
+				}(offset, pages[start+offset])
+			}
+			wg.Wait()
+			if ctx.Err() != nil {
+				return cbzResult{}, ctx.Err()
+			}
+			for offset, fp := range results {
+				if len(fp.data) == 0 {
+					continue
+				}
+				okPages++
+				if e := WriteZipBytes(zw, fmt.Sprintf("%04d%s", start+offset+1, ExtFromMime(fp.ct)), fp.data); e != nil {
+					return cbzResult{}, e
+				}
+			}
+		}
+	}
+
+	if err := zw.Close(); err != nil {
+		return cbzResult{}, err
+	}
+	if err := f.Close(); err != nil {
+		return cbzResult{}, err
+	}
+	closed = true
+	return cbzResult{path: tmpPath, okPages: okPages}, nil
+}
+
 func (m *Manager) fetchRemoteBytes(ctx context.Context, targetURL string, sourceID int64, referer string) ([]byte, string, error) {
 	return m.fetchImageCandidates(ctx, []string{targetURL}, sourceID, referer)
 }
 
-func writeZipString(zw *zip.Writer, name, content string) error {
+func WriteZipString(zw *zip.Writer, name, content string) error {
 	w, e := zw.Create(name)
 	if e != nil {
 		return e
@@ -1435,7 +1429,7 @@ func writeZipString(zw *zip.Writer, name, content string) error {
 	return e
 }
 
-func writeZipBytes(zw *zip.Writer, name string, data []byte) error {
+func WriteZipBytes(zw *zip.Writer, name string, data []byte) error {
 	w, e := zw.CreateHeader(&zip.FileHeader{Name: name, Method: zip.Store})
 	if e != nil {
 		return e
@@ -1476,7 +1470,7 @@ func resolveAbsURL(orig, chURL, baseURL string) string {
 	return ""
 }
 
-func extFromMime(ct string) string {
+func ExtFromMime(ct string) string {
 	switch strings.ToLower(strings.TrimSpace(ct)) {
 	case "image/png":
 		return ".png"
@@ -1491,7 +1485,7 @@ func extFromMime(ct string) string {
 	}
 }
 
-func mimeFromExt(ext string) string {
+func MimeFromExt(ext string) string {
 	switch strings.ToLower(ext) {
 	case ".png":
 		return "image/png"
@@ -1508,7 +1502,9 @@ func mimeFromExt(ext string) string {
 
 var unsafeNameRe = regexp.MustCompile(`[<>:"/\\|?*\x00-\x1f]+`)
 
-func safeFileName(s string) string {
+func safeFileName(s string) string { return SafeFileName(s) }
+
+func SafeFileName(s string) string {
 	s = unsafeNameRe.ReplaceAllString(strings.TrimSpace(s), "_")
 	s = strings.Trim(s, ". ")
 	if s == "" {
@@ -1552,14 +1548,7 @@ func imgConcurrency() int {
 	return 1
 }
 
-// Unused helper guard for strconv import if needed later
-var _ = strconv.Itoa
-
 func (m *Manager) Close() {
 	m.cancel()
 	<-m.done
-}
-
-func (m *Manager) recordChapterArchived(key, name, u string) {
-	m.recordChaptersArchived(key, name, []string{u})
 }

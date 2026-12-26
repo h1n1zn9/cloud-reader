@@ -4,8 +4,6 @@ import (
 	"context"
 	"fmt"
 	"html"
-	"io"
-	"os"
 	"regexp"
 	"strings"
 	"unicode/utf8"
@@ -23,31 +21,7 @@ type TXTChapter struct {
 var txtHeadingRe = regexp.MustCompile(`^\s*(?:第[零〇一二三四五六七八九十百千萬兩0-9]+[章回話節卷部集篇].*|序章.*|楔子.*|終章.*|尾聲.*|番外.*|後記.*|Prologue.*|Epilogue.*|Chapter\s+[0-9]+.*)$`)
 
 func LoadTXTChapters(ctx context.Context, drive *gdrive.Client, book library.Book) ([]TXTChapter, error) {
-	var raw []byte
-	var err error
-	const maxTXT = 16 << 20 // 16 MB safety cap
-
-	switch book.Source {
-	case "gdrive":
-		if drive == nil {
-			return nil, fmt.Errorf("google drive not configured")
-		}
-		rc, _, _, errOpen := drive.OpenStream(ctx, book.SourceID)
-		if errOpen != nil {
-			return nil, errOpen
-		}
-		defer rc.Close()
-		raw, err = io.ReadAll(io.LimitReader(rc, maxTXT))
-	case "local":
-		f, errOpen := os.Open(book.SourceID)
-		if errOpen != nil {
-			return nil, errOpen
-		}
-		defer f.Close()
-		raw, err = io.ReadAll(io.LimitReader(f, maxTXT))
-	default:
-		return nil, fmt.Errorf("unsupported source: %s", book.Source)
-	}
+	raw, err := readRefBytes(ctx, drive, book.Source, book.SourceID, 16<<20)
 	if err != nil {
 		return nil, err
 	}

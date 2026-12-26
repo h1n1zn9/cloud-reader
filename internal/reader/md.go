@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"net/url"
 	"os"
 	"path"
 	"regexp"
@@ -186,9 +187,24 @@ func formatMDInline(s, bookID string) string {
 
 func renderMDImage(alt, rawURL, bookID string) string {
 	u := strings.TrimSpace(rawURL)
-	lower := strings.ToLower(u)
-	if !strings.HasPrefix(lower, "http://") && !strings.HasPrefix(lower, "https://") && !strings.HasPrefix(lower, "data:") && !strings.HasPrefix(u, "/") {
-		clean := strings.TrimPrefix(path.Clean(strings.ReplaceAll(u, "\\", "/")), "/")
+	if u == "" || strings.ContainsAny(u, "\x00\r\n\t\\") || strings.HasPrefix(u, "//") || strings.HasPrefix(u, "/") {
+		return ""
+	}
+	parsed, err := url.Parse(u)
+	if err != nil {
+		return ""
+	}
+	if parsed.Scheme != "" {
+		if !strings.EqualFold(parsed.Scheme, "http") && !strings.EqualFold(parsed.Scheme, "https") {
+			return ""
+		}
+	} else if parsed.Host != "" {
+		return ""
+	} else {
+		clean := strings.TrimPrefix(path.Clean(u), "/")
+		if clean == "" || clean == "." || strings.HasPrefix(clean, "..") || strings.HasPrefix(strings.ToLower(clean), "api/") {
+			return ""
+		}
 		u = "/api/books/" + bookID + "/md-asset/" + escapePathSegments(clean)
 	}
 	return fmt.Sprintf(`<img src="%s" alt="%s"/>`, html.EscapeString(u), html.EscapeString(alt))

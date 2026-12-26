@@ -48,6 +48,12 @@ type coverFlightCall struct {
 	err  error
 }
 
+type loginEntry struct {
+	count    int
+	resetAt  time.Time
+	lastSeen time.Time
+}
+
 type Server struct {
 	cfg                    *config.Config
 	drive                  *gdrive.Client
@@ -59,9 +65,10 @@ type Server struct {
 	pcQueue                *pcqueue.Manager
 	tunnel                 atomic.Pointer[tunnel.Manager]
 	warming, rescanPending atomic.Bool
+	bgCtx                  context.Context
+	bgCancel               context.CancelFunc
 	loginMu                sync.Mutex
-	failures               map[string]int
-	reset                  time.Time
+	failures               map[string]loginEntry
 	missing                sync.Map
 	zipCache               *reader.ZipCache
 	startedAt              time.Time
@@ -84,12 +91,15 @@ type Server struct {
 }
 
 func New(cfg *config.Config, drive *gdrive.Client, store *library.Store, srcMgr *sources.Manager, tun *tunnel.Manager) *Server {
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	s := &Server{
-		cfg:     cfg,
-		drive:   drive,
-		store:   store,
-		sources: srcMgr,
-
+		cfg:         cfg,
+		drive:       drive,
+		store:       store,
+		sources:     srcMgr,
+		bgCtx:       bgCtx,
+		bgCancel:    bgCancel,
+		failures:    make(map[string]loginEntry),
 		zipCache:    reader.NewZipCache(drive),
 		startedAt:   time.Now(),
 		coverFlight: make(map[string]*coverFlightCall),
@@ -139,8 +149,12 @@ func (s *Server) ScanLibrary(ctx context.Context) (int, error) {
 		s.scanning = false
 		again := s.rescanPending.Swap(false)
 		s.scanMu.Unlock()
-		if again {
-			go s.ScanLibrary(context.Background())
+		if again && s.bgCtx.Err() == nil {
+			go func() {
+				rCtx, cancel := context.WithTimeout(s.bgCtx, 2*time.Minute)
+				defer cancel()
+				_, _ = s.ScanLibrary(rCtx)
+			}()
 		}
 	}()
 
@@ -228,7 +242,7 @@ func (s *Server) prewarmCoversAsync(books []library.Book) {
 	defer s.warming.Store(false)
 	warmed := 0
 	for _, b := range books {
-		if warmed >= 20 {
+		if warmed >= 20 || s.bgCtx.Err() != nil {
 			return
 		}
 		if s.archiver != nil && s.archiver.IsBusy() {
@@ -237,13 +251,17 @@ func (s *Server) prewarmCoversAsync(books []library.Book) {
 		if s.store.HasCoverCache(coverKey(b)) {
 			continue
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		ctx, cancel := context.WithTimeout(s.bgCtx, 20*time.Second)
 		data, _, err := s.loadAndCacheCover(ctx, b)
 		cancel()
 		if err == nil && len(data) > 0 {
 			warmed++
 		}
-		time.Sleep(150 * time.Millisecond)
+		select {
+		case <-s.bgCtx.Done():
+			return
+		case <-time.After(150 * time.Millisecond):
+		}
 	}
 }
 
@@ -305,7 +323,99 @@ func (s *Server) Handler() http.Handler {
 	staticSrv := newEmbeddedStaticServer(webSub)
 	mux.Handle("/", staticSrv)
 
-	return withGzip(mux)
+	return withGzip(s.withCSRF(mux))
+}
+
+func firstCSV(v string) string {
+	if i := strings.IndexByte(v, ','); i >= 0 {
+		v = v[:i]
+	}
+	return strings.TrimSpace(v)
+}
+
+func isHTTPS(r *http.Request) bool {
+	return r.TLS != nil || strings.EqualFold(firstCSV(r.Header.Get("X-Forwarded-Proto")), "https")
+}
+
+func normalizeOriginHost(scheme, host string) string {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if scheme == "https" {
+		return strings.TrimSuffix(h, ":443")
+	}
+	if scheme == "http" {
+		return strings.TrimSuffix(h, ":80")
+	}
+	return h
+}
+
+func (s *Server) sameOriginURL(raw string, r *http.Request) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return false
+	}
+	reqScheme := "http"
+	if isHTTPS(r) {
+		reqScheme = "https"
+	}
+	if !strings.EqualFold(u.Scheme, reqScheme) {
+		return false
+	}
+	gotHost := normalizeOriginHost(reqScheme, u.Host)
+	if gotHost == normalizeOriginHost(reqScheme, r.Host) {
+		return true
+	}
+	if xfh := firstCSV(r.Header.Get("X-Forwarded-Host")); xfh != "" {
+		return gotHost == normalizeOriginHost(reqScheme, xfh)
+	}
+	return false
+}
+
+var bodylessPostPaths = map[string]bool{
+	"/api/scan":                 true,
+	"/api/sources/refresh":      true,
+	"/api/backup/now":           true,
+	"/api/profile/import-legacy": true,
+	"/api/auth/logout":          true,
+	"/api/pc-queue/shortcut":    true,
+	"/api/pc-queue/delete":      true,
+}
+
+func (s *Server) withCSRF(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.URL.Path, "/api/") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		switch r.Method {
+		case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		default:
+			next.ServeHTTP(w, r)
+			return
+		}
+		if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" && sfs != "same-origin" && sfs != "none" {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-site request blocked"})
+			return
+		}
+		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+			if strings.EqualFold(origin, "null") || !s.sameOriginURL(origin, r) {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "origin mismatch"})
+				return
+			}
+		} else if sfs := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); sfs == "" {
+			if ref := strings.TrimSpace(r.Header.Get("Referer")); ref != "" && !s.sameOriginURL(ref, r) {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "referer mismatch"})
+				return
+			}
+		}
+		if r.Method != http.MethodDelete && !bodylessPostPaths[r.URL.Path] && !s.hasValidWorkerSecret(r) {
+			ct := strings.ToLower(r.Header.Get("Content-Type"))
+			if !strings.Contains(ct, "application/json") && strings.TrimSpace(r.Header.Get("X-Requested-With")) == "" {
+				writeJSON(w, http.StatusUnsupportedMediaType, map[string]string{"error": "application/json or X-Requested-With required"})
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // --- Auth ---
@@ -459,21 +569,50 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid request"})
 		return
 	}
-	ip, _, _ := net.SplitHostPort(r.RemoteAddr)
-	s.loginMu.Lock()
-	if time.Now().After(s.reset) {
-		s.failures = map[string]int{}
-		s.reset = time.Now().Add(time.Minute)
+	ip, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil || ip == "" {
+		ip = strings.TrimSpace(r.RemoteAddr)
 	}
-	if s.failures[ip] >= 8 {
+	now := time.Now()
+	s.loginMu.Lock()
+	if s.failures == nil {
+		s.failures = make(map[string]loginEntry)
+	}
+	ent := s.failures[ip]
+	if now.After(ent.resetAt) {
+		ent = loginEntry{resetAt: now.Add(time.Minute), lastSeen: now}
+	}
+	if ent.count >= 8 {
+		ent.lastSeen = now
+		s.failures[ip] = ent
 		s.loginMu.Unlock()
-		writeJSON(w, 429, map[string]string{"error": "too many attempts"})
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many attempts"})
 		return
 	}
 	if s.cfg.AppPassword != "" && subtle.ConstantTimeCompare([]byte(req.Password), []byte(s.cfg.AppPassword)) != 1 {
-		if len(s.failures) < 4096 || s.failures[ip] > 0 {
-			s.failures[ip]++
+		if _, exists := s.failures[ip]; !exists && len(s.failures) >= 4096 {
+			for k, v := range s.failures {
+				if now.After(v.resetAt) {
+					delete(s.failures, k)
+				}
+			}
+			if len(s.failures) >= 4096 {
+				var evictKey string
+				var evictEnt loginEntry
+				first := true
+				for k, v := range s.failures {
+					if first || v.count < evictEnt.count || (v.count == evictEnt.count && v.lastSeen.Before(evictEnt.lastSeen)) {
+						evictKey, evictEnt, first = k, v, false
+					}
+				}
+				if !first {
+					delete(s.failures, evictKey)
+				}
+			}
 		}
+		ent.count++
+		ent.lastSeen = now
+		s.failures[ip] = ent
 		s.loginMu.Unlock()
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "密碼錯誤"})
 		return
@@ -482,7 +621,7 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	s.loginMu.Unlock()
 	http.SetCookie(w, &http.Cookie{
 		Name:     "cr_session",
-		Secure:   r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"),
+		Secure:   isHTTPS(r),
 		Value:    s.authToken(),
 		Path:     "/",
 		MaxAge:   86400 * 30,
@@ -499,11 +638,12 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     "cr_session",
-		Secure:   r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"),
+		Secure:   isHTTPS(r),
 		Value:    "",
 		Path:     "/",
 		MaxAge:   -1,
 		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
 	})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -583,9 +723,10 @@ func generateUserID() string {
 	return hex.EncodeToString(b[:])
 }
 
-func (s *Server) setUserIDCookie(w http.ResponseWriter, uid string) {
+func (s *Server) setUserIDCookie(w http.ResponseWriter, r *http.Request, uid string) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     "cr_uid",
+		Secure:   isHTTPS(r),
 		Value:    uid,
 		Path:     "/",
 		MaxAge:   86400 * 365 * 2, // 2 years persistent per browser/device
@@ -599,7 +740,7 @@ func (s *Server) ensureUserID(w http.ResponseWriter, r *http.Request) string {
 		return c.Value
 	}
 	uid := generateUserID()
-	s.setUserIDCookie(w, uid)
+	s.setUserIDCookie(w, r, uid)
 	return uid
 }
 
@@ -645,7 +786,7 @@ func (s *Server) handleProfileSwitch(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "同步碼格式無效（僅限 6~36 碼英數字、- 或 _）"})
 		return
 	}
-	s.setUserIDCookie(w, uid)
+	s.setUserIDCookie(w, r, uid)
 	prog := s.store.GetUserProgress(uid)
 	favs := []sources.Favorite{}
 	cats := append([]string(nil), sources.DefaultCategories...)
@@ -771,7 +912,7 @@ func (s *Server) handleMobileConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	if targetURL == "" {
 		scheme := "http"
-		if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+		if isHTTPS(r) {
 			scheme = "https"
 		}
 		targetURL = scheme + "://" + r.Host
@@ -1307,10 +1448,12 @@ func (s *Server) serveNovelMeta(w http.ResponseWriter, r *http.Request, book lib
 }
 
 func (s *Server) prewarmNextEPUBChapter(book library.Book, meta *reader.EPUBMeta, nextIdx int) {
-	if meta == nil || nextIdx < 0 || nextIdx >= len(meta.Chapters) {
+	if meta == nil || nextIdx < 0 || nextIdx >= len(meta.Chapters) || s.bgCtx.Err() != nil {
 		return
 	}
-	_, _ = s.getEPUBChapterHTML(context.Background(), book, meta.Chapters[nextIdx].Href)
+	ctx, cancel := context.WithTimeout(s.bgCtx, 30*time.Second)
+	defer cancel()
+	_, _ = s.getEPUBChapterHTML(ctx, book, meta.Chapters[nextIdx].Href)
 }
 
 // serveNovelOpen combines novel/meta + initial chapter HTML into ONE single round-trip!
@@ -1667,6 +1810,9 @@ func coverKey(b library.Book) string {
 }
 
 func (s *Server) Close() {
+	if s.bgCancel != nil {
+		s.bgCancel()
+	}
 	s.zipCache.CloseAll()
 }
 

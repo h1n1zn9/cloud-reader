@@ -84,18 +84,18 @@ func writeTestEPUB(t *testing.T, imgHref string, withImage bool) string {
 	zw := zip.NewWriter(f)
 	mw, _ := zw.CreateHeader(&zip.FileHeader{Name: "mimetype", Method: zip.Store})
 	mw.Write([]byte("application/epub+zip"))
-	writeZipString(zw, "META-INF/container.xml", "<container/>")
-	writeZipString(zw, "OEBPS/toc.ncx", "<ncx/>")
+	WriteZipString(zw, "META-INF/container.xml", "<container/>")
+	WriteZipString(zw, "OEBPS/toc.ncx", "<ncx/>")
 	if withImage {
-		writeZipBytes(zw, "OEBPS/Images/img_001.png", testPNG(t))
+		WriteZipBytes(zw, "OEBPS/Images/img_001.png", testPNG(t))
 	}
-	writeZipString(zw, "OEBPS/Text/ch_0001.xhtml", `<html><body><img src="`+imgHref+`"/></body></html>`)
+	WriteZipString(zw, "OEBPS/Text/ch_0001.xhtml", `<html><body><img src="`+imgHref+`"/></body></html>`)
 	opf := `<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf"><manifest>` +
 		`<item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>` +
 		`<item id="img_001" href="Images/img_001.png" media-type="image/png"/>` +
 		`<item id="ch_0001" href="Text/ch_0001.xhtml" media-type="application/xhtml+xml"/>` +
 		`</manifest><spine toc="ncx"><itemref idref="ch_0001"/></spine></package>`
-	writeZipString(zw, "OEBPS/content.opf", opf)
+	WriteZipString(zw, "OEBPS/content.opf", opf)
 	zw.Close()
 	f.Close()
 	return path

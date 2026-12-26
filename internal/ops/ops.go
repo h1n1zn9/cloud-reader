@@ -142,16 +142,19 @@ func (m *Manager) ExportSnapshot() ([]byte, int, error) {
 		ExportedAt: time.Now().UTC(),
 		Files:      make(map[string]json.RawMessage),
 	}
-	for _, name := range backupAllowlist {
-		p := filepath.Join(m.cfg.DataDir, name)
+	readValidJSON := func(p string) (json.RawMessage, bool) {
+		unlock := guard.Lock(p)
 		b, err := os.ReadFile(p)
-		if err != nil || len(bytes.TrimSpace(b)) == 0 {
-			continue
+		unlock()
+		if err != nil || len(bytes.TrimSpace(b)) == 0 || !json.Valid(b) {
+			return nil, false
 		}
-		if !json.Valid(b) {
-			continue
+		return json.RawMessage(b), true
+	}
+	for _, name := range backupAllowlist {
+		if raw, ok := readValidJSON(filepath.Join(m.cfg.DataDir, name)); ok {
+			snap.Files[name] = raw
 		}
-		snap.Files[name] = json.RawMessage(b)
 	}
 	// Also include all per-user Cookie data files (data/users/<uid>/{state,favorites,categories}.json)
 	usersDir := filepath.Join(m.cfg.DataDir, "users")
@@ -161,12 +164,9 @@ func (m *Manager) ExportSnapshot() ([]byte, int, error) {
 				continue
 			}
 			for _, fname := range validUserDataFiles {
-				p := filepath.Join(usersDir, e.Name(), fname)
-				b, err := os.ReadFile(p)
-				if err != nil || len(bytes.TrimSpace(b)) == 0 || !json.Valid(b) {
-					continue
+				if raw, ok := readValidJSON(filepath.Join(usersDir, e.Name(), fname)); ok {
+					snap.Files["users/"+e.Name()+"/"+fname] = raw
 				}
-				snap.Files["users/"+e.Name()+"/"+fname] = json.RawMessage(b)
 			}
 		}
 	}
@@ -200,17 +200,14 @@ func (m *Manager) RestoreSnapshot(data []byte) (int, error) {
 	for name, raw := range snap.Files {
 		norm := filepath.ToSlash(name)
 		isAllowed := backupAllowSet[norm] || validUserFileRelRe.MatchString(norm)
-		if !isAllowed {
-			continue
-		}
-		if !json.Valid(raw) {
+		if !isAllowed || !json.Valid(raw) {
 			continue
 		}
 		dst := filepath.Join(m.cfg.DataDir, filepath.FromSlash(norm))
-		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-			return restored, err
-		}
-		if err := guard.Write(dst, bytes.NewReader(raw)); err != nil {
+		unlock := guard.Lock(dst)
+		err := guard.Write(dst, bytes.NewReader(raw))
+		unlock()
+		if err != nil {
 			return restored, err
 		}
 		restored++
@@ -238,7 +235,7 @@ func (m *Manager) BackupToDrive(ctx context.Context) error {
 	}
 
 	// Always save local snapshot copy too
-	_ = os.WriteFile(filepath.Join(m.cfg.DataDir, "last-backup.json"), data, 0o644)
+	_ = guard.Write(filepath.Join(m.cfg.DataDir, "last-backup.json"), bytes.NewReader(data))
 
 	if m.cfg.GDriveUploadURL == "" || m.cfg.GDriveFolderID == "" {
 		return fmt.Errorf("尚未設定 GDRIVE_UPLOAD_URL 或 GDRIVE_FOLDER_ID")

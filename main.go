@@ -63,9 +63,12 @@ func main() {
 	}
 	defer srcMgr.ShutdownRunner()
 
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+	defer bgCancel()
+
 	if len(srcMgr.ListSources()) == 0 {
 		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			ctx, cancel := context.WithTimeout(bgCtx, 30*time.Second)
 			defer cancel()
 			if n, err := srcMgr.RefreshCatalog(ctx); err != nil {
 				log.Printf("[Sources] 初次同步 Mangayomi-Plugins 失敗: %v", err)
@@ -114,10 +117,10 @@ func main() {
 	if (driveClient != nil && cfg.GDriveFolderID != "") || cfg.LocalLibraryDir != "" {
 		go func() {
 			runScan := func(label string) {
-				if archMgr.IsBusy() {
+				if archMgr.IsBusy() || bgCtx.Err() != nil {
 					return
 				}
-				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+				ctx, cancel := context.WithTimeout(bgCtx, 2*time.Minute)
 				defer cancel()
 				n, err := srv.ScanLibrary(ctx)
 				if err != nil {
@@ -129,8 +132,13 @@ func main() {
 			runScan("啟動自動")
 			ticker := time.NewTicker(10 * time.Minute)
 			defer ticker.Stop()
-			for range ticker.C {
-				runScan("定時背景")
+			for {
+				select {
+				case <-ticker.C:
+					runScan("定時背景")
+				case <-bgCtx.Done():
+					return
+				}
 			}
 		}()
 	}
@@ -160,6 +168,7 @@ func main() {
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	<-stop
 	log.Printf("正在優雅關閉伺服器...")
+	bgCancel()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = httpServer.Shutdown(ctx)

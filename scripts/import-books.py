@@ -20,54 +20,27 @@ import subprocess
 import sys
 import tempfile
 import time
-import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
 
-BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+import cr_common
+
+BASE_DIR = cr_common.BASE_DIR
 BOOK_DIR = os.path.join(BASE_DIR, "book")
 DONE_DIR = os.path.join(BOOK_DIR, "_done")
-DATA_LOCAL_DIR = os.path.join(BASE_DIR, "data_local")
+DATA_LOCAL_DIR = cr_common.DATA_LOCAL_DIR
 OPENCC_BUNDLE = os.path.join(BASE_DIR, "internal", "server", "web", "vendor", "opencc.js")
-DEFAULT_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+DEFAULT_UA = cr_common.DEFAULT_UA
 
-
-def load_dotenv():
-    env = {}
-    p = os.path.join(BASE_DIR, ".env")
-    if not os.path.exists(p):
-        return env
-    try:
-        with open(p, "r", encoding="utf-8") as f:
-            for line in f:
-                s = line.strip()
-                if not s or s.startswith("#") or "=" not in s:
-                    continue
-                k, v = s.split("=", 1)
-                env[k.strip()] = v.strip().strip('"').strip("'")
-    except Exception:
-        pass
-    return env
-
-
-def extract_folder_id(raw):
-    raw = (raw or "").strip()
-    if "/folders/" in raw:
-        rest = raw.split("/folders/", 1)[1]
-        for sep in ("?", "/", "#"):
-            if sep in rest:
-                rest = rest.split(sep, 1)[0]
-        return rest.strip()
-    return raw
-
-
-def safe_name(s, max_len=70):
-    s = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", (s or "").strip())
-    s = s.strip(". ")
-    if not s:
-        return "book"
-    return s[:max_len]
+load_dotenv = cr_common.load_dotenv
+extract_folder_id = cr_common.extract_folder_id
+safe_name = cr_common.safe_name
+ext_from_mime = cr_common.ext_from_mime
+cn_to_int = cr_common.cn_to_int
 
 
 def decode_text_bytes(raw):
@@ -79,55 +52,41 @@ def decode_text_bytes(raw):
     return raw.decode("utf-8", errors="replace"), "utf-8-fallback"
 
 
-def opencc_cn_to_twp(text):
-    """Run genuine OpenCC (cn -> twp) via local node + embedded opencc.js in one fast call."""
-    if not text or not os.path.exists(OPENCC_BUNDLE):
-        return text
+def opencc_convert_lines(lines):
+    """Stream lines as JSON through a single local node + opencc.js process (bounded RAM, no delimiter collisions)."""
+    if not lines or not os.path.exists(OPENCC_BUNDLE):
+        return lines
     node_bin = shutil.which("node") or os.path.join(BASE_DIR, "bin", "node")
     if not node_bin or not os.path.exists(node_bin):
-        return text
+        return lines
     script = (
-        f"const fs=require('fs');"
+        "const rl=require('readline').createInterface({input:process.stdin,crlfDelay:Infinity});"
         "const OpenCC=require(process.argv[1]);"
-        f"const conv=OpenCC.Converter({{from:'cn',to:'twp'}});"
-        f"const input=fs.readFileSync(0,'utf8');"
-        f"process.stdout.write(conv(input));"
+        "const conv=OpenCC.Converter({from:'cn',to:'twp'});"
+        "rl.on('line',(l)=>{try{process.stdout.write(JSON.stringify(conv(JSON.parse(l)))+'\\n');}"
+        "catch{process.stdout.write(l+'\\n');}});"
     )
     try:
+        payload = "\n".join(json.dumps(s, ensure_ascii=False) for s in lines).encode("utf-8") + b"\n"
         proc = subprocess.run(
             [node_bin, "-e", script, OPENCC_BUNDLE],
-            input=text.encode("utf-8"),
+            input=payload,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            timeout=30,
+            timeout=120,
             check=True,
         )
-        return proc.stdout.decode("utf-8")
+        out_lines = proc.stdout.decode("utf-8").splitlines()
+        if len(out_lines) != len(lines):
+            return lines
+        return [json.loads(line) for line in out_lines]
     except Exception as e:
         print(f"  [WARN] OpenCC 轉換略過 ({e})，保留原文", flush=True)
-        return text
+        return lines
 
 
-CN_DIGITS = {"零": 0, "一": 1, "二": 2, "兩": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
-
-
-def cn_to_int(s):
-    s = (s or "").strip()
-    if s.isdigit():
-        return int(s)
-    total = 0
-    num = 0
-    for ch in s:
-        if ch in CN_DIGITS:
-            num = CN_DIGITS[ch]
-        elif ch == "十":
-            total += (num if num > 0 else 1) * 10
-            num = 0
-        elif ch == "百":
-            total += (num if num > 0 else 1) * 100
-            num = 0
-    total += num
-    return total
+def opencc_cn_to_twp(text):
+    return opencc_convert_lines([text])[0] if text else text
 
 
 def parse_volume_number(text):
@@ -352,63 +311,21 @@ def collect_local_illustrations(txt_path):
 
 
 def _api_local(base_url, path, timeout=30):
-    req = urllib.request.Request(base_url + path, headers={"Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read().decode("utf-8"))
+    return cr_common.api_json(base_url, path, timeout=timeout)
 
 
 def _ensure_temp_local_server(port=13055):
     """Reuse running local CloudReader (3045) or spawn a brief isolated local server for Layer 3 illustration lookup."""
     for p in (3045, port):
-        try:
-            _api_local(f"http://127.0.0.1:{p}", "/api/stats", timeout=2)
+        if cr_common.is_server_alive(f"http://127.0.0.1:{p}"):
             return f"http://127.0.0.1:{p}", None, None
-        except Exception:
-            pass
-
-    exe = os.path.join(BASE_DIR, "cloud-reader.exe" if os.name == "nt" else "cloud-reader-linux-amd64")
-    if not os.path.exists(exe):
+    try:
+        proc, log_f = cr_common.start_local_server(
+            port, log_name="importer_helper.log", data_dir=DATA_LOCAL_DIR, retries=25, poll_interval=0.4, label="Helper",
+        )
+        return f"http://127.0.0.1:{port}", proc, log_f
+    except Exception:
         return None, None, None
-
-    os.makedirs(DATA_LOCAL_DIR, exist_ok=True)
-    src_data = os.path.join(BASE_DIR, "data")
-    for fname in ("sources_catalog.json", "sources_repos.json"):
-        src = os.path.join(src_data, fname)
-        dst = os.path.join(DATA_LOCAL_DIR, fname)
-        if os.path.exists(src) and not os.path.exists(dst):
-            shutil.copy2(src, dst)
-    src_plugins = os.path.join(src_data, "plugins")
-    dst_plugins = os.path.join(DATA_LOCAL_DIR, "plugins")
-    if os.path.isdir(src_plugins) and not os.path.exists(dst_plugins):
-        shutil.copytree(src_plugins, dst_plugins)
-
-    env = os.environ.copy()
-    env["TS_DISABLE"] = "true"
-    env["TS_FUNNEL"] = "false"
-    env["PORT"] = str(port)
-    env["BIND_ADDR"] = "127.0.0.1"
-    env["DATA_DIR"] = DATA_LOCAL_DIR
-    env["CACHE_DIR"] = os.path.join(DATA_LOCAL_DIR, "cache")
-    env["AUTO_CHECK_HOURS"] = "0"
-    env["AUTO_BACKUP_HOURS"] = "0"
-    env["APP_PASSWORD"] = ""
-    env["NODE_MAX_OLD_SPACE_MB"] = "256"
-
-    log_f = open(os.path.join(DATA_LOCAL_DIR, "importer_helper.log"), "ab")
-    proc = subprocess.Popen([exe], cwd=BASE_DIR, env=env, stdout=log_f, stderr=subprocess.STDOUT)
-    base_url = f"http://127.0.0.1:{port}"
-    for _ in range(25):
-        if proc.poll() is not None:
-            log_f.close()
-            return None, None, None
-        try:
-            _api_local(base_url, "/api/stats", timeout=2)
-            return base_url, proc, log_f
-        except Exception:
-            time.sleep(0.4)
-    proc.terminate()
-    log_f.close()
-    return None, None, None
 
 
 def fetch_cross_source_illustrations(book_title, wanted_vols):
@@ -511,17 +428,6 @@ def fetch_cross_source_illustrations(book_title, wanted_vols):
     return by_vol, cover_bytes, cover_ct
 
 
-def ext_from_mime(ct):
-    ct = (ct or "").lower()
-    if "png" in ct:
-        return ".png"
-    if "webp" in ct:
-        return ".webp"
-    if "gif" in ct:
-        return ".gif"
-    return ".jpg"
-
-
 def build_epub(epub_path, title, author, chapters, cover_bytes=None, cover_ct="image/jpeg"):
     # Drop empty illustration chapters that still have neither text nor images
     valid_chapters = [ch for ch in chapters if ch.get("paras") or ch.get("images")]
@@ -550,7 +456,7 @@ def build_epub(epub_path, title, author, chapters, cover_bytes=None, cover_ct="i
             ci = zipfile.ZipInfo("OEBPS/" + href)
             ci.compress_type = zipfile.ZIP_STORED
             zf.writestr(ci, cover_bytes)
-            manifest_items.append(f'    <item id="cover-img" href="{href}" media-type="{cover_ct}" properties="cover-image"/>')
+            manifest_items.append(f'    <item id="cover-img" href="{html.escape(href, quote=True)}" media-type="{html.escape(cover_ct, quote=True)}" properties="cover-image"/>')
 
         for idx, ch in enumerate(valid_chapters, 1):
             ch_id = f"ch_{idx:04d}"
@@ -573,7 +479,7 @@ def build_epub(epub_path, title, author, chapters, cover_bytes=None, cover_ct="i
                 zi = zipfile.ZipInfo("OEBPS/" + img_href)
                 zi.compress_type = zipfile.ZIP_STORED
                 zf.writestr(zi, img_data)
-                manifest_items.append(f'    <item id="img_{img_seq:03d}" href="{img_href}" media-type="{img_ct}"/>')
+                manifest_items.append(f'    <item id="img_{img_seq:03d}" href="{html.escape(img_href, quote=True)}" media-type="{html.escape(img_ct, quote=True)}"/>')
                 parts.append(f'<div class="illus"><img src="../{img_href}" alt="illustration"/></div>')
 
             xhtml = f"""<?xml version="1.0" encoding="utf-8"?>
@@ -662,15 +568,8 @@ def trigger_remote_scan(env):
         return
     secret = env.get("PC_WORKER_SECRET") or env.get("GDRIVE_UPLOAD_SECRET") or env.get("APP_PASSWORD") or ""
     try:
-        req = urllib.request.Request(
-            remote + "/api/scan",
-            data=b"{}",
-            headers={"Content-Type": "application/json", "X-Worker-Secret": secret},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            if resp.status == 200:
-                print(f"  [Remote] ✅ 已通知 {remote} 立即重掃 Google Drive 書庫！", flush=True)
+        cr_common.api_json(remote, "/api/scan", method="POST", payload={}, secret=secret, timeout=30)
+        print(f"  [Remote] ✅ 已通知 {remote} 立即重掃 Google Drive 書庫！", flush=True)
     except Exception:
         pass
 
@@ -703,12 +602,11 @@ def process_one_file(file_path, env, opencc_enabled=True, fetch_images=True, dry
         chapters = parsed["chapters"]
 
         if opencc_enabled:
-            sep = "\n<<<CR_SPLIT_MARK>>>\n"
             flat_parts = [title]
             for ch in chapters:
                 flat_parts.append(ch["title"])
                 flat_parts.append("\n".join(ch["paras"]))
-            converted = opencc_cn_to_twp(sep.join(flat_parts)).split(sep)
+            converted = opencc_convert_lines(flat_parts)
             if len(converted) == len(flat_parts):
                 title = converted[0].strip() or title
                 pos = 1

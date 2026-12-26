@@ -118,7 +118,7 @@ func TestMarkdownSingleAndFolderReaders(t *testing.T) {
 	bookDir := filepath.Join(tmp, "輕小說-MD", "嗶哩", "測試分章")
 	imgDir := filepath.Join(bookDir, "images")
 	_ = os.MkdirAll(imgDir, 0o755)
-	_ = os.WriteFile(filepath.Join(bookDir, "001_序章.md"), []byte("# 序章\n\n內容段落\n\n![插圖](images/img_001.jpg)\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(bookDir, "001_序章.md"), []byte("# 序章\n\n內容段落\n\n![插圖](images/img_001.jpg)\n\n![x](//evil.com/a.jpg) ![y](data:image/svg+xml,1) ![z](/api/backup/download) ![w](../secret.jpg)\n"), 0o644)
 	_ = os.WriteFile(filepath.Join(bookDir, "002_第一章.md"), []byte("# 第一章\n\n第二章正文"), 0o644)
 	_ = os.WriteFile(filepath.Join(imgDir, "img_001.jpg"), []byte("JPGDATA"), 0o644)
 
@@ -139,6 +139,11 @@ func TestMarkdownSingleAndFolderReaders(t *testing.T) {
 	title, body, err := RenderMDFolderChapter(context.Background(), nil, *mdFolder, 0)
 	if err != nil || title != "001_序章" || !strings.Contains(body, "/api/books/"+mdFolder.ID+"/md-asset/images/img_001.jpg") {
 		t.Fatalf("RenderMDFolderChapter unexpected: title=%q body=%q err=%v", title, body, err)
+	}
+	for _, bad := range []string{"evil.com", "data:", "/api/backup/download", "secret.jpg"} {
+		if strings.Contains(body, bad) {
+			t.Fatalf("renderMDImage leaked unsafe URL %q in %s", bad, body)
+		}
 	}
 }
 

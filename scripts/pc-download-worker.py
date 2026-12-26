@@ -14,23 +14,45 @@ CloudReader — 家用電腦高速下載 Worker（支援遠端 POST 派單 + 本
 
 import argparse
 import importlib.util
-import json
 import os
 import platform
 import re
-import shutil
 import signal
-import subprocess
-import threading
 import sys
+import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 
-BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DATA_DIR = os.path.join(BASE_DIR, "data_local")
+_SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+import cr_common
+
+BASE_DIR = cr_common.BASE_DIR
+DATA_DIR = cr_common.DATA_LOCAL_DIR
 STOP_REQUESTED = False
+
+load_dotenv = cr_common.load_dotenv
+is_server_alive = cr_common.is_server_alive
+seed_local_catalog = cr_common.seed_local_catalog
+parse_partial_last_chapter = cr_common.parse_partial_last_chapter
+extract_volume_label = cr_common.extract_volume_label
+compute_chapter_volume_labels = cr_common.compute_chapter_volume_labels
+
+
+def api_json(base_url, path, method="GET", payload=None, secret="", timeout=45):
+    return cr_common.api_json(base_url, path, method=method, payload=payload, secret=secret, timeout=timeout, user_agent="CloudReader-PCWorker/2.0")
+
+
+def trim_server_log(stream):
+    return cr_common.trim_server_log(stream, live=True)
+
+
+def start_local_server(port):
+    return cr_common.start_local_server(
+        port, log_name="pc_worker_server.log", data_dir=DATA_DIR,
+        extra_env={"ARCHIVER_IMG_CONCURRENCY": "4"}, label="Local",
+    )
 
 
 def _on_sigint(_sig, _frame):
@@ -40,68 +62,6 @@ def _on_sigint(_sig, _frame):
 
 
 signal.signal(signal.SIGINT, _on_sigint)
-
-
-def load_dotenv():
-    env = {}
-    p = os.path.join(BASE_DIR, ".env")
-    if not os.path.exists(p):
-        return env
-    try:
-        with open(p, "r", encoding="utf-8") as f:
-            for line in f:
-                s = line.strip()
-                if not s or s.startswith("#") or "=" not in s:
-                    continue
-                k, v = s.split("=", 1)
-                env[k.strip()] = v.strip().strip('"').strip("'")
-    except Exception:
-        pass
-    return env
-
-
-def api_json(base_url, path, method="GET", payload=None, secret="", timeout=45):
-    url = base_url.rstrip("/") + path
-    data = None
-    headers = {"Accept": "application/json", "User-Agent": "CloudReader-PCWorker/2.0"}
-    if secret:
-        headers["X-Worker-Secret"] = secret
-    if payload is not None:
-        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as e:
-        raw = e.read().decode("utf-8", errors="replace")
-        try:
-            msg = json.loads(raw).get("error", raw)
-        except Exception:
-            msg = raw
-        raise RuntimeError(f"HTTP {e.code}: {msg}") from None
-
-
-def is_server_alive(base_url):
-    try:
-        api_json(base_url, "/api/stats", timeout=3)
-        return True
-    except Exception:
-        return False
-
-
-def seed_local_catalog():
-    os.makedirs(DATA_DIR, exist_ok=True)
-    src_data = os.path.join(BASE_DIR, "data")
-    for fname in ("sources_catalog.json", "sources_repos.json"):
-        src = os.path.join(src_data, fname)
-        dst = os.path.join(DATA_DIR, fname)
-        if os.path.exists(src) and not os.path.exists(dst):
-            shutil.copy2(src, dst)
-    src_plugins = os.path.join(src_data, "plugins")
-    dst_plugins = os.path.join(DATA_DIR, "plugins")
-    if os.path.isdir(src_plugins) and not os.path.exists(dst_plugins):
-        shutil.copytree(src_plugins, dst_plugins)
 
 
 def sync_source_prefs(local_url, remote_url, secret, fetch=None, post=None):
@@ -139,48 +99,6 @@ def sync_source_prefs(local_url, remote_url, secret, fetch=None, post=None):
         print(f"[Prefs] 已同步 {synced} 個來源的設定到本機引擎", flush=True)
     return synced
 
-def trim_server_log(stream):
-    if os.fstat(stream.fileno()).st_size >= 5 * 1024 * 1024:
-        stream.truncate(0)
-
-
-
-def start_local_server(port):
-    exe = os.path.join(BASE_DIR, "cloud-reader.exe" if os.name == "nt" else "cloud-reader-linux-amd64")
-    if not os.path.exists(exe):
-        raise RuntimeError(f"找不到主程式 {exe}")
-    seed_local_catalog()
-    env = os.environ.copy()
-    env["TS_DISABLE"] = "true"
-    env["TS_FUNNEL"] = "false"
-    env["PORT"] = str(port)
-    env["BIND_ADDR"] = "127.0.0.1"
-    env["DATA_DIR"] = DATA_DIR
-    env["CACHE_DIR"] = os.path.join(DATA_DIR, "cache")
-    env["AUTO_CHECK_HOURS"] = "0"
-    env["AUTO_BACKUP_HOURS"] = "0"
-    env["APP_PASSWORD"] = ""
-    env["NODE_MAX_OLD_SPACE_MB"] = "256"
-    env["ARCHIVER_IMG_CONCURRENCY"] = "4"
-
-    log_path = os.path.join(DATA_DIR, "pc_worker_server.log")
-    log_f = open(log_path, "ab")
-    trim_server_log(log_f)
-    print(f"[Local] 啟動本機 CloudReader 下載引擎 (127.0.0.1:{port}, TS_DISABLE=true)...", flush=True)
-    proc = subprocess.Popen([exe], cwd=BASE_DIR, env=env, stdout=log_f, stderr=subprocess.STDOUT)
-    base_url = f"http://127.0.0.1:{port}"
-    for _ in range(30):
-        if proc.poll() is not None:
-            log_f.close()
-            raise RuntimeError(f"本機引擎啟動失敗，請查看 {log_path}")
-        if is_server_alive(base_url):
-            print(f"[Local] ✅ 本機下載引擎已就緒 ({base_url})", flush=True)
-            return proc, log_f
-        time.sleep(0.5)
-    proc.terminate()
-    log_f.close()
-    raise RuntimeError("本機下載引擎啟動逾時")
-
 
 def detect_source_for_url(local_url, link):
     low = (link or "").lower()
@@ -200,149 +118,6 @@ def detect_source_for_url(local_url, link):
     if "esjzone" in low:
         return 900000001, 2
     return 0, 2
-
-
-def parse_partial_last_chapter(partial_note):
-    if not partial_note:
-        return None
-    m = re.search(r"第\s*(\d+)\s*~\s*(\d+)\s*章", partial_note)
-    return int(m.group(2)) if m else None
-
-
-_CH_NUM_PREFIX_RE = re.compile(r"^\s*\d+\s*[|｜]\s*")
-_VOL_NUMBERED_RE = re.compile(
-    r"^第\s*([0-9０-９零〇一二三四五六七八九十百兩两]+(?:\.[0-9０-９]+)?)\s*([卷巻冊册集部])"
-    r"([-－]?(?:上|中|下|前篇|後篇|后篇|完|after|before|extra|ex|sp|番外|外傳|外传))?"
-    r"(?:\s|$|[：:·\-—_【（(\[])",
-    re.I,
-)
-_VOL_PREFIX_RE = re.compile(
-    r"^(?:卷|巻)\s*([0-9０-９零〇一二三四五六七八九十百兩两]+(?:\.[0-9０-９]+)?)\s*(上|中|下)?(?:\s|$|[：:·\-—_【（(\[])"
-)
-_VOL_ENGLISH_RE = re.compile(
-    r"^(?:vol\.?|volume)\s*([0-9０-９]+(?:\.[0-9０-９]+)?)\s*(上|中|下|after|before|extra|ex|sp)?(?:\s|$|[：:·\-—_【（(\[])",
-    re.I,
-)
-_VOL_DECIMAL_RE = re.compile(r"^([0-9０-９]{1,2}\.[0-9０-９]+)\s+\S+")
-_VOL_EP_RE = re.compile(r"^(Ep|Alter)\.?\s*([0-9０-９]+(?:\.[0-9０-９]+)?)(?:\s|$)", re.I)
-_VOL_PRESTORY_RE = re.compile(r"^(前日[譚谭])(?:[^\n]*?(〈[上中下]〉|（[上中下]）|\([上中下]\)))?\s+\S+")
-_VOL_SHORTSEQ_RE = re.compile(r"^(?:(?:DB|BD)特典\s+\S+\s+)?(結|新)\s*([0-9０-９]+)\s+\S+")
-_VOL_NAMED_RE = re.compile(
-    r"^(SSS短篇集|SS短篇集|短篇集[0-9０-９零一二三四五六七八九十]*|生賀短篇|外[傳传][0-9０-９零一二三四五六七八九十]*|"
-    r"番外篇?[0-9０-９零一二三四五六七八九十]*|Web番外(?:\s+\S+)?|Special\s+book|"
-    r"特典集?[0-9０-９零一二三四五六七八九十]*|單行本|单行本|Web版|文[庫库]版|書[籍书]版)\s+\S+",
-    re.I,
-)
-
-
-def _to_halfwidth_digits(s):
-    return "".join(chr(ord("0") + ord(c) - ord("０")) if "０" <= c <= "９" else c for c in s)
-
-
-def _parse_cn_or_arabic_num(raw):
-    s = _to_halfwidth_digits(raw or "").strip()
-    if not s:
-        return None, ""
-    if "." in s:
-        a, b = s.split(".", 1)
-        n, _ = _parse_cn_or_arabic_num(a)
-        if n is None:
-            return None, ""
-        return n, ("." + b.strip()) if b.strip() else ""
-    if s.isdigit():
-        return int(s), ""
-    digits = {"零": 0, "〇": 0, "一": 1, "二": 2, "兩": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
-    units = {"十": 10, "百": 100, "千": 1000}
-    total, cur, seen = 0, 0, False
-    for ch in s:
-        if ch in digits:
-            cur = digits[ch]
-            seen = True
-        elif ch in units:
-            seen = True
-            total += (cur or 1) * units[ch]
-            cur = 0
-        else:
-            return None, ""
-    return (total + cur, "") if seen else (None, "")
-
-
-def _format_zero_padded_vol(num, frac, unit, sub):
-    unit = {"巻": "卷", "册": "冊", "": "卷"}.get(unit, unit)
-    sub = (sub or "").strip().replace("－", "-").replace(" ", "").replace("后篇", "後篇").replace("外传", "外傳")
-    if sub:
-        low = sub.lower()
-        if any(low.startswith(p) for p in ("after", "before", "extra")) or low in ("ex", "sp"):
-            sub = "-" + low
-        elif any(low.startswith(p) for p in ("-after", "-before", "-extra")) or low in ("-ex", "-sp"):
-            sub = low
-    return f"第{num:02d}{frac}{unit}{sub}"
-
-
-def extract_volume_label(ch_name):
-    s = _CH_NUM_PREFIX_RE.sub("", (ch_name or "").strip()).strip()
-    if not s:
-        return ""
-    m = _VOL_NUMBERED_RE.match(s)
-    if m:
-        num, frac = _parse_cn_or_arabic_num(m.group(1))
-        if num is not None:
-            return _format_zero_padded_vol(num, frac, m.group(2), m.group(3) or "")
-    m = _VOL_PREFIX_RE.match(s)
-    if m:
-        num, frac = _parse_cn_or_arabic_num(m.group(1))
-        if num is not None:
-            return _format_zero_padded_vol(num, frac, "卷", m.group(2) or "")
-    m = _VOL_ENGLISH_RE.match(s)
-    if m:
-        num, frac = _parse_cn_or_arabic_num(m.group(1))
-        if num is not None:
-            return _format_zero_padded_vol(num, frac, "卷", m.group(2) or "")
-    m = _VOL_DECIMAL_RE.match(s)
-    if m:
-        num, frac = _parse_cn_or_arabic_num(m.group(1))
-        if num is not None and frac:
-            return _format_zero_padded_vol(num, frac, "卷", "")
-    m = _VOL_EP_RE.match(s)
-    if m:
-        num, frac = _parse_cn_or_arabic_num(m.group(2))
-        if num is not None:
-            pfx = "Alter." if m.group(1).lower() == "alter" else "Ep."
-            return f"{pfx}{num:02d}{frac}"
-    m = _VOL_PRESTORY_RE.match(s)
-    if m:
-        return "前日譚" + (m.group(2) or "").strip()
-    m = _VOL_SHORTSEQ_RE.match(s)
-    if m:
-        num, _ = _parse_cn_or_arabic_num(m.group(2))
-        if num is not None:
-            return f"{m.group(1)}{num:02d}"
-    m = _VOL_NAMED_RE.match(s)
-    if m:
-        lbl = m.group(1).strip().replace("外传", "外傳").replace("文库版", "文庫版").replace("书籍版", "書籍版").replace("单行本", "單行本")
-        low = lbl.lower()
-        if low == "web版":
-            return "Web版"
-        if low.startswith("special"):
-            return "Special book"
-        if low.startswith("web番外"):
-            return ("Web番外" + lbl[5:]).replace(" ", "_")
-        return lbl
-    return ""
-
-
-def compute_chapter_volume_labels(chapters):
-    raw = [extract_volume_label(c.get("name") or "") for c in chapters]
-    if not any(raw):
-        return [""] * len(chapters), False
-    first = next(lbl for lbl in raw if lbl)
-    out = []
-    cur = first
-    for lbl in raw:
-        if lbl:
-            cur = lbl
-        out.append(cur)
-    return out, True
 
 
 def sleep_interruptible(seconds, label="", tick_cb=None):
@@ -708,7 +483,7 @@ def main():
         # Ensure local catalog is synced
         srcs = api_json(local_url, "/api/sources", timeout=20).get("sources") or []
         if len(srcs) <= 1:
-            api_json(local_url, "/api/sources/refresh", method="POST", timeout=60)
+            api_json(local_url, "/api/sources/refresh", method="POST", payload={}, timeout=60)
 
         sync_source_prefs(local_url, args.remote, args.secret)
         stats = api_json(local_url, "/api/stats", timeout=10)

@@ -19,25 +19,35 @@ CloudReader — 嗶哩輕小說最熱門 100 部自動批次歸檔至 Google Dri
 """
 
 import argparse
-import json
 import os
-import re
-import shutil
 import signal
-import subprocess
 import sys
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
+
+_SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+import cr_common
 
 SOURCE_ID = 1827634460  # 嗶哩輕小說（繁體）
-BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DATA_DIR = os.path.join(BASE_DIR, "data_local")
+BASE_DIR = cr_common.BASE_DIR
+DATA_DIR = cr_common.DATA_LOCAL_DIR
 QUEUE_PATH = os.path.join(DATA_DIR, "linovelib_top100_queue.json")
 STATE_PATH = os.path.join(DATA_DIR, "linovelib_top100_state.json")
 
+api_json = cr_common.api_json
+is_server_alive = cr_common.is_server_alive
+seed_local_catalog = cr_common.seed_local_catalog
+load_json = cr_common.load_json
+save_json_atomic = cr_common.save_json_atomic
+parse_partial_last_chapter = cr_common.parse_partial_last_chapter
+
 STOP_REQUESTED = False
+
+
+def start_local_server(port):
+    return cr_common.start_local_server(port, log_name="crawler_server.log", data_dir=DATA_DIR, label="Server")
 
 
 def _on_sigint(_sig, _frame):
@@ -47,110 +57,6 @@ def _on_sigint(_sig, _frame):
 
 
 signal.signal(signal.SIGINT, _on_sigint)
-
-
-def api_json(base_url, path, method="GET", payload=None, timeout=60):
-    url = base_url.rstrip("/") + path
-    data = None
-    headers = {"Accept": "application/json"}
-    if payload is not None:
-        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as e:
-        raw = e.read().decode("utf-8", errors="replace")
-        try:
-            msg = json.loads(raw).get("error", raw)
-        except Exception:
-            msg = raw
-        raise RuntimeError(f"HTTP {e.code}: {msg}") from None
-
-
-def is_server_alive(base_url):
-    try:
-        api_json(base_url, "/api/stats", timeout=3)
-        return True
-    except Exception:
-        return False
-
-
-def seed_local_catalog():
-    """Reuse existing plugin catalog/files from data/ into data_local/ so boot is instant."""
-    os.makedirs(DATA_DIR, exist_ok=True)
-    src_data = os.path.join(BASE_DIR, "data")
-    for fname in ("sources_catalog.json", "sources_repos.json"):
-        src = os.path.join(src_data, fname)
-        dst = os.path.join(DATA_DIR, fname)
-        if os.path.exists(src) and not os.path.exists(dst):
-            shutil.copy2(src, dst)
-    src_plugins = os.path.join(src_data, "plugins")
-    dst_plugins = os.path.join(DATA_DIR, "plugins")
-    if os.path.isdir(src_plugins) and not os.path.exists(dst_plugins):
-        shutil.copytree(src_plugins, dst_plugins)
-
-
-def start_local_server(port):
-    """Auto-start local cloud-reader.exe with Tailscale strictly disabled."""
-    exe = os.path.join(BASE_DIR, "cloud-reader.exe" if os.name == "nt" else "cloud-reader-linux-amd64")
-    if not os.path.exists(exe):
-        raise RuntimeError(f"找不到主程式 {exe}，請先確認程式位於專案目錄中。")
-
-    seed_local_catalog()
-    env = os.environ.copy()
-    env["TS_DISABLE"] = "true"
-    env["TS_FUNNEL"] = "false"
-    env["PORT"] = str(port)
-    env["BIND_ADDR"] = "127.0.0.1"
-    env["DATA_DIR"] = DATA_DIR
-    env["CACHE_DIR"] = os.path.join(DATA_DIR, "cache")
-    env["AUTO_CHECK_HOURS"] = "0"
-    env["AUTO_BACKUP_HOURS"] = "0"
-    env["APP_PASSWORD"] = ""
-    env["NODE_MAX_OLD_SPACE_MB"] = "256"
-
-    log_path = os.path.join(DATA_DIR, "crawler_server.log")
-    log_f = open(log_path, "ab")
-    print(f"[Server] 正在背景啟動本機 CloudReader (127.0.0.1:{port}, TS_DISABLE=true)...", flush=True)
-    proc = subprocess.Popen(
-        [exe],
-        cwd=BASE_DIR,
-        env=env,
-        stdout=log_f,
-        stderr=subprocess.STDOUT,
-    )
-    base_url = f"http://127.0.0.1:{port}"
-    for _ in range(30):
-        if proc.poll() is not None:
-            log_f.close()
-            raise RuntimeError(f"本機 CloudReader 啟動失敗，請查看 {log_path}")
-        if is_server_alive(base_url):
-            print(f"[Server] ✅ 本機 CloudReader 已就緒 ({base_url})", flush=True)
-            return proc, log_f
-        time.sleep(0.5)
-    proc.terminate()
-    log_f.close()
-    raise RuntimeError("本機 CloudReader 啟動逾時")
-
-
-def load_json(path, default):
-    if not os.path.exists(path):
-        return default
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return default
-
-
-def save_json_atomic(path, data):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
 
 
 def sleep_countdown(seconds, reason):
@@ -223,8 +129,11 @@ def fetch_top_books(base_url, target_count, refresh=False):
 
 def wait_for_job(base_url, job_id, label):
     last_msg = ""
-    while True:
-        time.sleep(3)
+    while not STOP_REQUESTED:
+        for _ in range(3):
+            if STOP_REQUESTED:
+                return {"status": "stopped", "error": "stopped by user"}
+            time.sleep(1)
         data = api_json(base_url, "/api/archive/jobs", timeout=20)
         jobs = data.get("jobs") or []
         job = next((j for j in jobs if j.get("id") == job_id), None)
@@ -236,16 +145,7 @@ def wait_for_job(base_url, job_id, label):
             last_msg = msg
         if job.get("status") in ("done", "error"):
             return job
-
-
-def parse_partial_last_chapter(partial_note):
-    """Extract B from '已安全打包並上傳第 A~B 章' if circuit breaker triggered."""
-    if not partial_note:
-        return None
-    m = re.search(r"第\s*(\d+)\s*~\s*(\d+)\s*章", partial_note)
-    if m:
-        return int(m.group(2))
-    return None
+    return {"status": "stopped", "error": "stopped by user"}
 
 
 def main():
@@ -321,7 +221,7 @@ def main():
         srcs = api_json(base_url, "/api/sources", timeout=20).get("sources") or []
         if not any(s.get("id") == SOURCE_ID for s in srcs):
             print("[Sources] 同步 Mangayomi-Plugins 來源清單中...", flush=True)
-            api_json(base_url, "/api/sources/refresh", method="POST", timeout=60)
+            api_json(base_url, "/api/sources/refresh", method="POST", payload={}, timeout=60)
 
         stats = api_json(base_url, "/api/stats", timeout=10)
         upload_ready = bool(stats.get("driveUploadReady"))
@@ -437,6 +337,9 @@ def main():
 
                     job_id = res["job"]["id"]
                     job = wait_for_job(base_url, job_id, label)
+                    if job.get("status") == "stopped":
+                        save_json_atomic(STATE_PATH, state)
+                        break
 
                     if job.get("status") == "done":
                         partial_note = job.get("partialNote") or ""

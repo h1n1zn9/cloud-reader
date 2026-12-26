@@ -26,8 +26,7 @@ func TestArchiveHistoryAndRangeSuffix(t *testing.T) {
 
 	am := NewManager(cfg, srcMgr, nil)
 	key := MakeBookKey(1827634460, "https://example.com/n/42", "Demo Novel")
-	am.recordChapterArchived(key, "Demo Novel", "https://example.com/n/42/ch1")
-	am.recordChapterArchived(key, "Demo Novel", "https://example.com/n/42/ch2")
+	am.recordChaptersArchived(key, "Demo Novel", []string{"https://example.com/n/42/ch1", "https://example.com/n/42/ch2"})
 
 	// Reload from disk and verify persistence
 	am.ReloadHistory()

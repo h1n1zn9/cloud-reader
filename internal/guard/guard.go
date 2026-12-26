@@ -1,18 +1,28 @@
 package guard
 
 import (
-	"golang.org/x/net/html"
-	"golang.org/x/net/html/atom"
+	"bytes"
+	"encoding/json"
 	"hash/fnv"
 	"io"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
+
+	"golang.org/x/net/html"
+	"golang.org/x/net/html/atom"
 )
 
+var safeReaderAssetRe = regexp.MustCompile(`^/api/books/[A-Za-z0-9_-]+/(?:epub-asset|md-asset)/`)
+
 func Write(path string, r io.Reader) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
 	f, e := os.CreateTemp(filepath.Dir(path), ".*.tmp")
 	if e != nil {
 		return e
@@ -27,6 +37,56 @@ func Write(path string, r io.Reader) error {
 		return ce
 	}
 	return os.Rename(f.Name(), path)
+}
+
+func WriteJSON(dst string, v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	return Write(dst, bytes.NewReader(b))
+}
+
+func isSafeReaderAssetPath(raw string) bool {
+	if !strings.HasPrefix(raw, "/api/") || strings.Contains(raw, "..") || strings.ContainsRune(raw, '\\') {
+		return false
+	}
+	if strings.HasPrefix(raw, "/api/img-proxy?") {
+		return true
+	}
+	if u, err := url.Parse(raw); err == nil && u.Scheme == "" && u.Host == "" {
+		clean := path.Clean(u.Path)
+		return safeReaderAssetRe.MatchString(clean)
+	}
+	return false
+}
+
+func isSafeHTMLURL(key, raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.ContainsAny(s, "\x00\r\n\t\\") {
+		return false
+	}
+	if strings.HasPrefix(s, "//") {
+		return false
+	}
+	if key == "href" && strings.HasPrefix(s, "#") {
+		return true
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return false
+	}
+	if u.Scheme != "" {
+		return strings.EqualFold(u.Scheme, "http") || strings.EqualFold(u.Scheme, "https")
+	}
+	if u.Host != "" {
+		return false
+	}
+	if strings.HasPrefix(s, "/") {
+		return isSafeReaderAssetPath(s)
+	}
+	// Block relative /api/ bypasses or traversal in src/href
+	return !strings.HasPrefix(strings.ToLower(s), "api/") && !strings.HasPrefix(path.Clean(s), "..")
 }
 
 func Clean(s string) string {
@@ -47,8 +107,8 @@ func Clean(s string) string {
 		if n.Namespace == "svg" {
 			if n.Data == "image" {
 				for _, a := range n.Attr {
-					if a.Key == "href" && strings.HasPrefix(a.Val, "/api/books/") {
-						b.WriteString("<img src=\"" + html.EscapeString(a.Val) + "\">")
+					if a.Key == "href" && isSafeReaderAssetPath(strings.TrimSpace(a.Val)) {
+						b.WriteString("<img src=\"" + html.EscapeString(strings.TrimSpace(a.Val)) + "\">")
 						break
 					}
 				}
@@ -73,8 +133,7 @@ func Clean(s string) string {
 			for _, a := range n.Attr {
 				switch a.Key {
 				case "src", "href":
-					u, e := url.Parse(strings.TrimSpace(a.Val))
-					if e != nil || u.Scheme != "" && u.Scheme != "http" && u.Scheme != "https" {
+					if !isSafeHTMLURL(a.Key, a.Val) {
 						continue
 					}
 				case "class", "id", "title", "alt", "width", "height", "lang", "dir", "colspan", "rowspan", "align", "loading", "decoding":

@@ -13,13 +13,10 @@ import (
 	"cloud-reader/internal/pcqueue"
 )
 
-func (s *Server) isWorkerAuthorized(r *http.Request) bool {
-	if s.isAuthed(r) {
-		return true
-	}
+func (s *Server) hasValidWorkerSecret(r *http.Request) bool {
 	want := strings.TrimSpace(s.cfg.PCWorkerSecret)
 	if want == "" {
-		return s.cfg.AppPassword == ""
+		return false
 	}
 	got := strings.TrimSpace(r.Header.Get("X-Worker-Secret"))
 	if got == "" {
@@ -32,6 +29,13 @@ func (s *Server) isWorkerAuthorized(r *http.Request) bool {
 		}
 	}
 	return subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1
+}
+
+func (s *Server) isWorkerAuthorized(r *http.Request) bool {
+	if s.isAuthed(r) || s.hasValidWorkerSecret(r) {
+		return true
+	}
+	return strings.TrimSpace(s.cfg.PCWorkerSecret) == "" && s.cfg.AppPassword == ""
 }
 
 func (s *Server) requireAuthOrWorker(next http.HandlerFunc) http.HandlerFunc {
@@ -134,9 +138,9 @@ func (s *Server) handlePCQueueReport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// When PC finishes uploading to Google Drive, automatically rescan Drive so iPhone sees the book immediately!
-	if req.Status == "done" {
+	if req.Status == "done" && s.bgCtx.Err() == nil {
 		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			ctx, cancel := context.WithTimeout(s.bgCtx, 2*time.Minute)
 			defer cancel()
 			_, _ = s.ScanLibrary(ctx)
 		}()
@@ -159,7 +163,13 @@ func (s *Server) handlePCQueueDelete(w http.ResponseWriter, r *http.Request) {
 }
 
 // handlePCQueueShortcut accepts ultra-simple iOS Shortcuts Share-Sheet requests (JSON, form, or query params).
+// GET is permitted ONLY when explicitly authenticated with the worker secret to block cookie-only GET CSRF.
 func (s *Server) handlePCQueueShortcut(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost && !(r.Method == http.MethodGet && s.hasValidWorkerSecret(r)) {
+		w.Header().Set("Allow", "POST")
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "POST required unless authenticated with worker secret"})
+		return
+	}
 	if s.pcQueue == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "pc queue not initialized"})
 		return

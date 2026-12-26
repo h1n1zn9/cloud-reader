@@ -1,9 +1,13 @@
-const SHELL_CACHE = 'cr-shell-v36';
+const SHELL_CACHE = 'cr-shell-v37';
 const APP_VERSION = '51';
 const VENDOR_CACHE = 'cr-vendor-v1';
 const MEDIA_CACHE = 'cr-media-v1';
 const OFFLINE_CACHE = 'cr-offline-v1';
 const SHELL_NET_TIMEOUT_MS = 1500;
+
+function clearPrivateCaches() {
+  return Promise.allSettled([caches.delete(MEDIA_CACHE), caches.delete(OFFLINE_CACHE)]);
+}
 
 const PRECACHE_ASSETS = [
   '/',
@@ -28,6 +32,16 @@ self.addEventListener('message', (event) => {
   if (!data || typeof data !== 'object') return;
   if (data.type === 'SKIP_WAITING') {
     self.skipWaiting();
+    return;
+  }
+  if (data.type === 'CLEAR_PRIVATE_CACHES') {
+    event.waitUntil(
+      clearPrivateCaches().then(() => {
+        const reply = { type: 'PRIVATE_CACHES_CLEARED', ok: true };
+        if (event.ports && event.ports[0]) event.ports[0].postMessage(reply);
+        else if (event.source && typeof event.source.postMessage === 'function') event.source.postMessage(reply);
+      })
+    );
     return;
   }
   if (data.type === 'GET_VERSION') {
@@ -111,10 +125,19 @@ async function trimMediaCacheIfNeeded(cache) {
 self.addEventListener('fetch', (event) => {
   const req = event.request;
   if (req.headers.has('range')) return; // audio/video Range streaming: native handling, never SW cache
-  if (req.method !== 'GET') return;
 
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
+  if (req.method === 'POST' && url.pathname === '/api/auth/logout') {
+    event.respondWith(
+      fetch(req).then((resp) => {
+        if (resp && resp.ok) event.waitUntil(clearPrivateCaches());
+        return resp;
+      })
+    );
+    return;
+  }
+  if (req.method !== 'GET') return;
   if (url.pathname.includes('/audio/stream/')) return;
   if (url.pathname === '/vendor/opencc.js') {
     event.respondWith((async () => {

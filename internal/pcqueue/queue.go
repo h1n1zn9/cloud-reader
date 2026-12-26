@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"cloud-reader/internal/archiver"
+	"cloud-reader/internal/guard"
 )
 
 type EnqueueRequest struct {
@@ -88,14 +89,7 @@ func (m *Manager) loadFromDisk() {
 }
 
 func (m *Manager) saveLocked() {
-	b, err := json.Marshal(m.tasks)
-	if err != nil {
-		return
-	}
-	tmp := m.filePath + ".tmp"
-	if os.WriteFile(tmp, b, 0o644) == nil {
-		_ = os.Rename(tmp, m.filePath)
-	}
+	_ = guard.WriteJSON(m.filePath, m.tasks)
 }
 
 func newTaskID() string {

@@ -8,6 +8,6 @@
     "undici": "^7.19.0"
   },
   "scripts": {
-    "test": "node --test srcset.test.mjs cookie.test.mjs"
+    "test": "node --test srcset.test.mjs cookie.test.mjs runner.test.mjs"
   }
 }
