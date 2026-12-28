@@ -135,7 +135,7 @@ func (s *Server) handleAudioStream(w http.ResponseWriter, r *http.Request, book 
 			http.NotFound(w, r)
 			return
 		}
-		w.Header().Set("Content-Type", mimeType)
+		setAssetHeaders(w, mimeType)
 		w.Header().Set("Accept-Ranges", "bytes")
 		w.Header().Set("Cache-Control", "private, max-age=3600")
 		http.ServeContent(w, r, track.Name, stat.ModTime(), f)
@@ -151,7 +151,7 @@ func (s *Server) serveGDriveAudioStream(w http.ResponseWriter, r *http.Request, 
 	rng := r.Header.Get("Range")
 	if r.Method == "HEAD" {
 		w.Header().Set("Accept-Ranges", "bytes")
-		w.Header().Set("Content-Type", mimeType)
+		setAssetHeaders(w, mimeType)
 		if track.Size > 0 {
 			w.Header().Set("Content-Length", strconv.FormatInt(track.Size, 10))
 			w.WriteHeader(200)
@@ -190,7 +190,7 @@ func (s *Server) serveGDriveAudioStream(w http.ResponseWriter, r *http.Request, 
 		http.Error(w, "upstream audio stream error", http.StatusBadGateway)
 		return
 	}
-	w.Header().Set("Content-Type", mimeType)
+	setAssetHeaders(w, mimeType)
 	w.Header().Set("Accept-Ranges", "bytes")
 	w.Header().Set("Cache-Control", "private, max-age=3600")
 	if r.Method == "HEAD" {
@@ -318,7 +318,7 @@ func (s *Server) handleAudioTiming(w http.ResponseWriter, r *http.Request, book 
 		}
 	}
 	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	setAssetHeaders(w, "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "private, max-age=3600")
 	if r.Method != "HEAD" {
 		_, _ = w.Write(data)

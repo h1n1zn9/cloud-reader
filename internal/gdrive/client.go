@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -208,6 +209,8 @@ func (c *Client) ListChildren(ctx context.Context, folderID string) ([]FileMeta,
 	return all, nil
 }
 
+var contentRangePattern = regexp.MustCompile("^bytes ([0-9]+)-([0-9]+)/([0-9]+)$")
+
 // FetchRange fetches [start, end] inclusive bytes of a Google Drive file.
 func (c *Client) FetchRange(ctx context.Context, fileID string, start, end int64) ([]byte, error) {
 	if start < 0 || end < start || end-start == 1<<63-1 {
@@ -238,6 +241,23 @@ func (c *Client) FetchRange(ctx context.Context, fileID string, start, end int64
 		return nil, fmt.Errorf("drive range error (%d): %s", resp.StatusCode, string(errBody))
 	}
 
+	if resp.StatusCode == http.StatusPartialContent {
+		headers := resp.Header.Values("Content-Range")
+		if len(headers) != 1 {
+			return nil, fmt.Errorf("expected one Content-Range header")
+		}
+		parts := contentRangePattern.FindStringSubmatch(headers[0])
+		if parts == nil {
+			return nil, fmt.Errorf("invalid Content-Range: %q", headers[0])
+		}
+		lo, e1 := strconv.ParseInt(parts[1], 10, 64)
+		hi, e2 := strconv.ParseInt(parts[2], 10, 64)
+		total, e3 := strconv.ParseInt(parts[3], 10, 64)
+		if e1 != nil || e2 != nil || e3 != nil || lo != start || total <= start || hi != min(end, total-1) {
+			return nil, fmt.Errorf("unexpected Content-Range %q for %s", headers[0], rangeHdr)
+		}
+		end = hi
+	}
 	// Pre-allocate exact expected slice capacity to avoid repeated io.ReadAll doublings
 	wantCap := end - start + 1
 	if resp.ContentLength > 0 && resp.ContentLength < wantCap {
@@ -251,6 +271,14 @@ func (c *Client) FetchRange(ctx context.Context, fileID string, start, end int64
 		return nil, err
 	}
 	data := buf.Bytes()
+	if int64(len(data)) != end-start+1 {
+		return nil, fmt.Errorf("short range body: got %d, want %d", len(data), end-start+1)
+	}
+	if resp.StatusCode == http.StatusPartialContent {
+		if _, err := io.ReadFull(resp.Body, make([]byte, 1)); err != io.EOF {
+			return nil, fmt.Errorf("response exceeds Content-Range or failed to end cleanly")
+		}
+	}
 	c.rangeCalls.Add(1)
 	c.rangeBytes.Add(int64(len(data)))
 	return data, nil

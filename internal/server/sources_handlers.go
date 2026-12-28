@@ -172,13 +172,21 @@ func (s *Server) handleSourceSubroutes(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid source id"})
 		return
 	}
+	action := rest[slash+1:]
+
+	mode := r.URL.Query().Get("mode")
+	if mode == "" {
+		mode = "popular"
+	}
+	if action == "browse" && mode != "popular" && mode != "latest" && mode != "search" {
+		writeJSON(w, 400, map[string]string{"error": "invalid browse mode"})
+		return
+	}
 	src, ok := s.sources.GetSource(sid)
 	if !ok {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "source not found"})
 		return
 	}
-	action := rest[slash+1:]
-
 	timeout := 35 * time.Second
 	if action == "pages" {
 		timeout = 65 * time.Second
@@ -188,10 +196,6 @@ func (s *Server) handleSourceSubroutes(w http.ResponseWriter, r *http.Request) {
 
 	switch action {
 	case "browse":
-		mode := r.URL.Query().Get("mode")
-		if mode == "" {
-			mode = "popular"
-		}
 		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
 		if page < 1 {
 			page = 1
@@ -535,7 +539,7 @@ func (s *Server) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "ops not initialized"})
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, 20<<20))
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 20<<20))
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return

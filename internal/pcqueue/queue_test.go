@@ -1,8 +1,11 @@
 package pcqueue
 
 import (
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"cloud-reader/internal/archiver"
 )
@@ -35,10 +38,10 @@ func TestPCQueueLifecycleAndPersistence(t *testing.T) {
 		t.Fatalf("expected nil on empty pending queue, got %+v", second)
 	}
 
-	if _, err := q.Report(task.ID, "running", 15, 30, 16, "下載中", "", "Silent Witch"); err != nil {
+	if _, err := q.ReportWithStats(task.ID, "running", 15, 30, 16, "下載中", "", "Silent Witch", ReportStats{ClaimToken: claimed.ClaimToken}); err != nil {
 		t.Fatalf("Report running: %v", err)
 	}
-	if _, err := q.Report(task.ID, "done", 30, 30, 31, "上傳完成", "", "Silent Witch"); err != nil {
+	if _, err := q.ReportWithStats(task.ID, "done", 30, 30, 31, "上傳完成", "", "Silent Witch", ReportStats{ClaimToken: claimed.ClaimToken}); err != nil {
 		t.Fatalf("Report: %v", err)
 	}
 
@@ -107,4 +110,55 @@ func TestPCQueueConcurrentReportList(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestClaimFencing(t *testing.T) {
+	q := NewManager(t.TempDir())
+	task, err := q.Enqueue(EnqueueRequest{URL: "https://example.org"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := q.ClaimNext("one")
+	q.tasks[0].UpdatedAt = time.Now().Add(-26 * time.Minute)
+	second := q.ClaimNext("two")
+	if first.Attempt != 1 || second.Attempt != 2 || second.ClaimToken == "" || second.ClaimToken == first.ClaimToken {
+		t.Fatal("claim not rotated")
+	}
+	report := func(token, status string) error {
+		_, err := q.ReportWithStats(task.ID, status, 1, 2, 2, "", "", "", ReportStats{ClaimToken: token})
+		return err
+	}
+	for _, token := range []string{"", first.ClaimToken} {
+		if report(token, "done") != ErrConflict {
+			t.Fatal("accepted stale claim")
+		}
+	}
+	if report(second.ClaimToken, "unknown") != ErrStatus {
+		t.Fatal("accepted unknown status")
+	}
+	if err := report(second.ClaimToken, "done"); err != nil {
+		t.Fatal(err)
+	}
+	for _, status := range []string{"running", "done", "error"} {
+		if report(second.ClaimToken, status) != ErrConflict {
+			t.Fatal("overwrote terminal task")
+		}
+	}
+}
+
+func TestCorruptQueuePreserved(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "pc_queue.json")
+	if err := os.WriteFile(p, []byte("[broken"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager(dir)
+	m.saveLocked()
+	matches, err := filepath.Glob(p + ".corrupt.*")
+	if err != nil || len(matches) != 1 {
+		t.Fatal(matches, err)
+	}
+	if b, _ := os.ReadFile(matches[0]); string(b) != "[broken" {
+		t.Fatal(string(b))
+	}
 }

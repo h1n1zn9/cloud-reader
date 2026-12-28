@@ -3,8 +3,10 @@ package guard
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"hash/fnv"
 	"io"
+	"log"
 	"net/url"
 	"os"
 	"path"
@@ -12,6 +14,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 
 	"golang.org/x/net/html"
 	"golang.org/x/net/html/atom"
@@ -20,6 +23,9 @@ import (
 var safeReaderAssetRe = regexp.MustCompile(`^/api/books/[A-Za-z0-9_-]+/(?:epub-asset|md-asset)/`)
 
 func Write(path string, r io.Reader) error {
+	if _, blocked := unsafeState.Load(path); blocked {
+		return fmt.Errorf("refusing to overwrite unbacked corrupt state %s", path)
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
@@ -89,7 +95,14 @@ func isSafeHTMLURL(key, raw string) bool {
 	return !strings.HasPrefix(strings.ToLower(s), "api/") && !strings.HasPrefix(path.Clean(s), "..")
 }
 
-func Clean(s string) string {
+func Clean(s string) string { return clean(s, false) }
+
+// CleanXHTML preserves only generated EPUB illustration paths for image sources.
+func CleanXHTML(s string) string { return clean(s, true) }
+
+var illustrationPath = regexp.MustCompile(`^\.\./Images/img_[0-9]+\.[a-zA-Z0-9]+$`)
+
+func clean(s string, xhtml bool) string {
 	ns, e := html.ParseFragment(strings.NewReader(s), &html.Node{Type: html.ElementNode, Data: "div", DataAtom: atom.Div})
 	if e != nil {
 		return ""
@@ -105,7 +118,7 @@ func Clean(s string) string {
 			return
 		}
 		if n.Namespace == "svg" {
-			if n.Data == "image" {
+			if !xhtml && n.Data == "image" {
 				for _, a := range n.Attr {
 					if a.Key == "href" && isSafeReaderAssetPath(strings.TrimSpace(a.Val)) {
 						b.WriteString("<img src=\"" + html.EscapeString(strings.TrimSpace(a.Val)) + "\">")
@@ -133,14 +146,22 @@ func Clean(s string) string {
 			for _, a := range n.Attr {
 				switch a.Key {
 				case "src", "href":
-					if !isSafeHTMLURL(a.Key, a.Val) {
+					if xhtml && a.Key == "src" {
+						if n.Data != "img" || !illustrationPath.MatchString(a.Val) {
+							continue
+						}
+					} else if !isSafeHTMLURL(a.Key, a.Val) {
 						continue
 					}
-				case "class", "id", "title", "alt", "width", "height", "lang", "dir", "colspan", "rowspan", "align", "loading", "decoding":
+				case "id", "title", "alt", "width", "height", "lang", "dir", "colspan", "rowspan", "align", "loading", "decoding":
 				default:
 					continue
 				}
 				b.WriteString(" " + a.Key + "=\"" + html.EscapeString(a.Val) + "\"")
+			}
+			if xhtml && (n.Data == "img" || n.Data == "br" || n.Data == "hr" || n.Data == "wbr") {
+				b.WriteString("/>")
+				return
 			}
 			b.WriteString(">")
 		}
@@ -162,9 +183,64 @@ var locks [128]sync.Mutex
 // Lock uses a fixed number of stripes to bound memory across arbitrary user IDs.
 // Take it before releasing the snapshot lock to preserve write order.
 func Lock(path string) func() {
-	h := fnv.New32a()
-	h.Write([]byte(path))
-	l := &locks[h.Sum32()%128]
+	l := &locks[stripe(path)]
 	l.Lock()
 	return l.Unlock
+}
+func stripe(path string) uint32 {
+	h := fnv.New32a()
+	h.Write([]byte(path))
+	return h.Sum32() % uint32(len(locks))
+}
+
+// LockPaths takes each stripe once in global order, even for colliding paths.
+func LockPaths(paths []string) func() {
+	var used [len(locks)]bool
+	for _, path := range paths {
+		used[stripe(path)] = true
+	}
+	for i, ok := range used {
+		if ok {
+			locks[i].Lock()
+		}
+	}
+	return func() {
+		for i, ok := range used {
+			if ok {
+				locks[i].Unlock()
+			}
+		}
+	}
+}
+
+var unsafeState sync.Map
+
+// DecodeState preserves the exact bytes read, even if another reader reloads the file.
+func DecodeState(path string, data []byte, dst any) error {
+	err := json.Unmarshal(data, dst)
+	if err == nil || len(data) == 0 {
+		return err
+	}
+	log.Printf("[WARN] corrupt JSON %s: %v", path, err)
+	unsafeState.Store(path, true)
+	for stamp := time.Now().UnixNano(); ; stamp++ {
+		name := fmt.Sprintf("%s.corrupt.%d", path, stamp)
+		file, e := os.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if os.IsExist(e) {
+			continue
+		}
+		if e == nil {
+			_, e = file.Write(data)
+			if ce := file.Close(); e == nil {
+				e = ce
+			}
+		}
+		if e != nil {
+			log.Printf("[ERROR] cannot preserve %s: %v", path, e)
+		} else {
+			unsafeState.Delete(path)
+			log.Printf("[WARN] preserved corrupt state in %s", name)
+		}
+		return err
+	}
 }

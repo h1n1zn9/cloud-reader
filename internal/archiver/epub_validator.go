@@ -2,12 +2,50 @@ package archiver
 
 import (
 	"archive/zip"
+	"bytes"
 	"encoding/xml"
 	"fmt"
 	"io"
 	"path"
 	"strings"
 )
+
+func validateChapterXML(data []byte) error {
+	d := xml.NewDecoder(bytes.NewReader(data))
+	depth, roots := 0, 0
+	for {
+		token, err := d.Token()
+		if err == io.EOF {
+			if roots != 1 {
+				return fmt.Errorf("expected one root element")
+			}
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		switch t := token.(type) {
+		case xml.StartElement:
+			if depth == 0 {
+				roots++
+			}
+			depth++
+			seen := map[xml.Name]bool{}
+			for _, a := range t.Attr {
+				if seen[a.Name] {
+					return fmt.Errorf("duplicate attribute %s", a.Name.Local)
+				}
+				seen[a.Name] = true
+			}
+		case xml.EndElement:
+			depth--
+		case xml.CharData:
+			if depth == 0 && len(bytes.TrimSpace(t)) != 0 {
+				return fmt.Errorf("text outside root")
+			}
+		}
+	}
+}
 
 // ValidateEPUB checks structural integrity before upload/history recording.
 // expectedBodyImages is the number of body illustrations that must be embedded
@@ -28,6 +66,9 @@ func ValidateEPUB(epubPath string, expectedBodyImages int) error {
 			if err != nil || string(b) != "application/epub+zip" {
 				return fmt.Errorf("EPUB mimetype 內容錯誤")
 			}
+		}
+		if files[f.Name] != nil {
+			return fmt.Errorf("duplicate EPUB entry %s", f.Name)
 		}
 		files[f.Name] = f
 	}
@@ -104,6 +145,11 @@ func ValidateEPUB(epubPath string, expectedBodyImages int) error {
 		b, err := readZipFile(f, 8<<20)
 		if err != nil {
 			return err
+		}
+		if strings.HasPrefix(name, "OEBPS/Text/") {
+			if err := validateChapterXML(b); err != nil {
+				return fmt.Errorf("invalid XHTML in %s: %w", name, err)
+			}
 		}
 		s := string(b)
 		for {

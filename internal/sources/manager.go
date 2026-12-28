@@ -70,7 +70,7 @@ type Favorite struct {
 
 var DefaultCategories = []string{"追更中", "待看清單", "已看完"}
 
-var validUserIDRe = regexp.MustCompile(`^[a-zA-Z0-9_-]{6,36}$`)
+var validUserIDRe = regexp.MustCompile(`^[a-zA-Z0-9_-]{6,64}$`)
 
 type userShelf struct {
 	favorites  map[string]Favorite
@@ -93,7 +93,7 @@ type Manager struct {
 	userShelves   map[string]*userShelf // bounded per-user cache (data/users/<uid>/)
 
 	// On-demand Node.js runner subprocess (auto-exits after 90s idle -> 0 MB RAM!)
-	writeMu       sync.Mutex // serializes stdin writes outside procMu
+	writeSem      chan struct{} // serializes stdin writes outside procMu
 	procMu        sync.Mutex
 	cmd           *exec.Cmd
 	stdin         io.WriteCloser
@@ -137,6 +137,7 @@ func NewManager(dataDir, runnerPath string) (*Manager, error) {
 	m := &Manager{
 		dataDir:       dataDir,
 		runnerPath:    runnerPath,
+		writeSem:      make(chan struct{}, 1),
 		httpClient:    NewSafeHTTPClient(25 * time.Second),
 		repoURLs:      append([]string(nil), DefaultRepoURLs...),
 		sourceMap:     make(map[int64]SourceMeta),
@@ -159,13 +160,13 @@ func (m *Manager) ReloadUserData() {
 	defer m.mu.Unlock()
 	if b, err := os.ReadFile(filepath.Join(m.dataDir, "sources_repos.json")); err == nil {
 		var repos []string
-		if json.Unmarshal(b, &repos) == nil && len(repos) > 0 {
+		if guard.DecodeState(filepath.Join(m.dataDir, "sources_repos.json"), b, &repos) == nil && len(repos) > 0 {
 			m.repoURLs = repos
 		}
 	}
 	if b, err := os.ReadFile(filepath.Join(m.dataDir, "favorites.json")); err == nil {
 		var favs map[string]Favorite
-		if json.Unmarshal(b, &favs) == nil && favs != nil {
+		if guard.DecodeState(filepath.Join(m.dataDir, "favorites.json"), b, &favs) == nil && favs != nil {
 			for k, f := range favs {
 				if f.Kind == "" {
 					f.Kind = "online"
@@ -177,7 +178,7 @@ func (m *Manager) ReloadUserData() {
 	}
 	if b, err := os.ReadFile(filepath.Join(m.dataDir, "categories.json")); err == nil {
 		var cats []string
-		if json.Unmarshal(b, &cats) == nil && len(cats) > 0 {
+		if guard.DecodeState(filepath.Join(m.dataDir, "categories.json"), b, &cats) == nil && len(cats) > 0 {
 			m.categories = cats
 			m.hasLegacyCats = true
 		}
@@ -193,13 +194,13 @@ func (m *Manager) RunnerActive() bool {
 func (m *Manager) loadFromDisk() {
 	if b, err := os.ReadFile(filepath.Join(m.dataDir, "sources_repos.json")); err == nil {
 		var repos []string
-		if json.Unmarshal(b, &repos) == nil && len(repos) > 0 {
+		if guard.DecodeState(filepath.Join(m.dataDir, "sources_repos.json"), b, &repos) == nil && len(repos) > 0 {
 			m.repoURLs = repos
 		}
 	}
 	if b, err := os.ReadFile(filepath.Join(m.dataDir, "sources_catalog.json")); err == nil {
 		var list []SourceMeta
-		if json.Unmarshal(b, &list) == nil {
+		if guard.DecodeState(filepath.Join(m.dataDir, "sources_catalog.json"), b, &list) == nil {
 			m.sources = list
 			for _, s := range list {
 				m.sourceMap[s.ID] = s
@@ -209,13 +210,13 @@ func (m *Manager) loadFromDisk() {
 	m.ensureBuiltinsLocked()
 	if b, err := os.ReadFile(filepath.Join(m.dataDir, "source_prefs.json")); err == nil {
 		var p map[string]map[string]any
-		if json.Unmarshal(b, &p) == nil && p != nil {
+		if guard.DecodeState(filepath.Join(m.dataDir, "source_prefs.json"), b, &p) == nil && p != nil {
 			m.prefs = p
 		}
 	}
 	if b, err := os.ReadFile(filepath.Join(m.dataDir, "favorites.json")); err == nil {
 		var favs map[string]Favorite
-		if json.Unmarshal(b, &favs) == nil && favs != nil {
+		if guard.DecodeState(filepath.Join(m.dataDir, "favorites.json"), b, &favs) == nil && favs != nil {
 			for k, f := range favs {
 				if f.Kind == "" {
 					f.Kind = "online"
@@ -227,7 +228,7 @@ func (m *Manager) loadFromDisk() {
 	}
 	if b, err := os.ReadFile(filepath.Join(m.dataDir, "categories.json")); err == nil {
 		var cats []string
-		if json.Unmarshal(b, &cats) == nil && len(cats) > 0 {
+		if guard.DecodeState(filepath.Join(m.dataDir, "categories.json"), b, &cats) == nil && len(cats) > 0 {
 			m.categories = cats
 			m.hasLegacyCats = true
 		}
@@ -287,11 +288,13 @@ func (m *Manager) GetSource(id int64) (SourceMeta, bool) {
 	return s, ok
 }
 
+const maxCatalogBytes = 10 << 20
+const maxPluginCodeBytes = 4 << 20
+
 func (m *Manager) RefreshCatalog(ctx context.Context) (int, error) {
 	repos := m.GetRepoURLs()
-	success := false
-	var merged []SourceMeta
-	seen := make(map[int64]bool)
+	updates := make(map[string][]SourceMeta)
+	succeeded := 0
 
 	for _, repoURL := range repos {
 		u, err := IsSafeExternalURL(repoURL)
@@ -306,12 +309,9 @@ func (m *Manager) RefreshCatalog(ctx context.Context) (int, error) {
 		if err != nil {
 			continue
 		}
-		body, err := io.ReadAll(io.LimitReader(resp.Body, 10<<20))
+		body, err := io.ReadAll(io.LimitReader(resp.Body, maxCatalogBytes+1))
 		resp.Body.Close()
-		if err != nil {
-			continue
-		}
-		if resp.StatusCode != http.StatusOK {
+		if err != nil || len(body) > maxCatalogBytes || resp.StatusCode != http.StatusOK {
 			continue
 		}
 
@@ -319,43 +319,59 @@ func (m *Manager) RefreshCatalog(ctx context.Context) (int, error) {
 		if err := json.Unmarshal(body, &items); err != nil {
 			continue
 		}
-		success = true
+		var usable []SourceMeta
 		for _, it := range items {
 			// Support JS plugins (sourceCodeLanguage == 1) for manga (0) and novel (2)
 			if it.SourceCodeLanguage != 1 || (it.ItemType != 0 && it.ItemType != 2) || it.SourceCodeURL == "" {
 				continue
 			}
-			if seen[it.ID] {
-				continue
-			}
-			seen[it.ID] = true
 			it.RepoURL = repoURL
-			merged = append(merged, it)
+			usable = append(usable, it)
+		}
+		if len(usable) > 0 {
+			updates[repoURL] = usable
+			succeeded++
 		}
 	}
-
-	if !success && len(repos) > 0 {
-		return 0, errors.New("all repositories failed")
-	}
-	for _, b := range builtinSources {
-		if !seen[b.ID] {
-			seen[b.ID] = true
-			merged = append(merged, b)
-		}
+	failed := len(repos) - succeeded
+	if succeeded == 0 {
+		return 0, fmt.Errorf("no usable catalog entries (%d repositories failed or empty)", failed)
 	}
 
+	// Merge against the latest catalog after downloads, preserving repo priority.
 	dst := filepath.Join(m.dataDir, "sources_catalog.json")
 	defer guard.Lock(dst)()
 	m.mu.Lock()
+	defer m.mu.Unlock()
+	previous := make(map[string][]SourceMeta)
+	for _, it := range m.sources {
+		previous[it.RepoURL] = append(previous[it.RepoURL], it)
+	}
+	var merged []SourceMeta
+	seen := make(map[int64]bool)
+	add := func(items []SourceMeta) {
+		for _, it := range items {
+			if !seen[it.ID] {
+				seen[it.ID] = true
+				merged = append(merged, it)
+			}
+		}
+	}
+	for _, repo := range repos {
+		if items, ok := updates[repo]; ok {
+			add(items)
+		} else {
+			add(previous[repo])
+		}
+	}
+	add(builtinSources)
+	if err := guard.WriteJSON(dst, merged); err != nil {
+		return 0, err
+	}
 	m.sources = merged
 	m.sourceMap = make(map[int64]SourceMeta, len(merged))
 	for _, s := range merged {
 		m.sourceMap[s.ID] = s
-	}
-	m.mu.Unlock()
-
-	if err := guard.WriteJSON(dst, merged); err != nil {
-		return 0, err
 	}
 	return len(merged), nil
 }
@@ -402,11 +418,19 @@ func (m *Manager) getPluginCode(ctx context.Context, src SourceMeta, forceRefres
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("download plugin %s: HTTP %d", src.Name, resp.StatusCode)
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxPluginCodeBytes+1))
 	if err != nil {
 		return "", err
 	}
-	_ = guard.Write(cacheFile, bytes.NewReader(body))
+	if len(body) > maxPluginCodeBytes {
+		return "", fmt.Errorf("plugin %s exceeds %d bytes", src.Name, maxPluginCodeBytes)
+	}
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type"))), "text/html") || strings.HasPrefix(http.DetectContentType(body), "text/html") {
+		return "", fmt.Errorf("plugin %s returned HTML", src.Name)
+	}
+	if err := guard.Write(cacheFile, bytes.NewReader(body)); err != nil {
+		return "", fmt.Errorf("cache plugin %s: %w", src.Name, err)
+	}
 	return string(body), nil
 }
 
@@ -556,7 +580,7 @@ func (m *Manager) loadUserShelfLocked(uid string) (sh *userShelf, initFavs map[s
 	favMissing := false
 	if b, err := os.ReadFile(favPath); err == nil {
 		var favs map[string]Favorite
-		if json.Unmarshal(b, &favs) == nil && favs != nil {
+		if guard.DecodeState(favPath, b, &favs) == nil && favs != nil {
 			for k, f := range favs {
 				if f.Kind == "" {
 					f.Kind = "online"
@@ -574,7 +598,7 @@ func (m *Manager) loadUserShelfLocked(uid string) (sh *userShelf, initFavs map[s
 	}
 	if b, err := os.ReadFile(catPath); err == nil {
 		var cats []string
-		if json.Unmarshal(b, &cats) == nil && len(cats) > 0 {
+		if guard.DecodeState(catPath, b, &cats) == nil && len(cats) > 0 {
 			loaded.categories = cats
 		}
 	} else if os.IsNotExist(err) && favMissing && hasExistingProgress && hasLegacyCats && len(legacyCats) > 0 {
@@ -900,11 +924,11 @@ func (m *Manager) SaveUserCategories(uid string, cats []string) error {
 	return guard.WriteJSON(catPath, clean)
 }
 
-func (m *Manager) ListFavorites() []Favorite            { return m.ListUserFavorites("") }
-func (m *Manager) SaveFavorite(fav Favorite) error      { return m.SaveUserFavorite("", fav) }
-func (m *Manager) DeleteFavorite(key string) error      { return m.DeleteUserFavorite("", key) }
-func (m *Manager) GetCategories() []string              { return m.GetUserCategories("") }
-func (m *Manager) SaveCategories(cats []string) error   { return m.SaveUserCategories("", cats) }
+func (m *Manager) ListFavorites() []Favorite          { return m.ListUserFavorites("") }
+func (m *Manager) SaveFavorite(fav Favorite) error    { return m.SaveUserFavorite("", fav) }
+func (m *Manager) DeleteFavorite(key string) error    { return m.DeleteUserFavorite("", key) }
+func (m *Manager) GetCategories() []string            { return m.GetUserCategories("") }
+func (m *Manager) SaveCategories(cats []string) error { return m.SaveUserCategories("", cats) }
 func (m *Manager) MarkFavoriteSeen(k string, n int, l string) error {
 	return m.MarkUserFavoriteSeen("", k, n, l)
 }
@@ -1017,14 +1041,25 @@ func (m *Manager) shutdownLocked() {
 	}
 	m.procMu.Unlock()
 
+	// Close may wait for a blocked pipe write. Kill the reader first.
+	if cmd != nil && cmd.Process != nil {
+		_ = cmd.Process.Kill()
+	}
 	if stdin != nil {
 		_ = stdin.Close()
 	}
-	if cmd != nil && cmd.Process != nil {
-		log.Printf("[Sources] 插件引擎閒置休眠，釋放記憶體 (PID %d)", cmd.Process.Pid)
-		_ = cmd.Process.Kill()
+	if exited != nil {
 		<-exited
 	}
+}
+
+func (m *Manager) killRunnerIfMatch(cmd *exec.Cmd) {
+	m.procMu.Lock()
+	if m.cmd != cmd {
+		m.procMu.Unlock()
+		return
+	}
+	m.shutdownLocked() // releases procMu before waiting for readLoop
 }
 
 func (m *Manager) readLoop(cmd *exec.Cmd, stdout io.Reader, exited chan struct{}) {
@@ -1222,45 +1257,63 @@ func (m *Manager) callRunnerOnce(ctx context.Context, src SourceMeta, pluginKey,
 
 	ch := make(chan runnerResp, 1)
 
-	// Serialize stdin writes under writeMu so procMu is never held across blocking pipe I/O.
-	m.writeMu.Lock()
+	select {
+	case m.writeSem <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		<-m.writeSem
+		return nil, err
+	}
 	m.procMu.Lock()
 	if err := m.ensureRunnerLocked(); err != nil {
 		m.procMu.Unlock()
-		m.writeMu.Unlock()
+		<-m.writeSem
 		return nil, err
 	}
 	// If runner just started freshly and we didn't include code, load code now before sending
 	if !sendCode && !m.loadedPlugins[pluginKey] {
 		m.procMu.Unlock()
-		m.writeMu.Unlock()
+		<-m.writeSem
 		return m.callRunnerOnce(ctx, src, pluginKey, action, params, true)
 	}
 	stdin := m.stdin
 	cmd := m.cmd
+	exited := m.exited
 	m.pending[reqID] = ch
 	m.resetIdleTimerLocked()
 	m.procMu.Unlock()
 
+	stop := context.AfterFunc(ctx, func() { m.killRunnerIfMatch(cmd) })
 	_, writeErr := stdin.Write(payload)
-	m.procMu.Lock()
-	if writeErr != nil {
-		delete(m.pending, reqID)
-		if len(m.pending) == 0 {
-			m.resetIdleTimerLocked()
+	stopped := stop()
+	if !stopped || writeErr != nil {
+		if stopped {
+			m.killRunnerIfMatch(cmd)
 		}
-		m.procMu.Unlock()
-		m.writeMu.Unlock()
+		// A cancellation callback may still be reaping this process.
+		<-exited
+		<-m.writeSem
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		return nil, writeErr
 	}
+	m.procMu.Lock()
 	if sendCode && m.cmd == cmd {
 		m.loadedPlugins[pluginKey] = true
 	}
 	m.procMu.Unlock()
-	m.writeMu.Unlock()
+	<-m.writeSem
 
 	select {
 	case resp := <-ch:
+		for key := range resp.Prefs {
+			if strings.HasPrefix(key, "_") {
+				delete(resp.Prefs, key)
+			}
+		}
 		if len(resp.Prefs) > 0 {
 			_ = m.SavePrefs(src.ID, resp.Prefs)
 		}
@@ -1269,12 +1322,7 @@ func (m *Manager) callRunnerOnce(ctx context.Context, src SourceMeta, pluginKey,
 		}
 		return resp.Data, nil
 	case <-ctx.Done():
-		m.procMu.Lock()
-		delete(m.pending, reqID)
-		if len(m.pending) == 0 {
-			m.resetIdleTimerLocked()
-		}
-		m.procMu.Unlock()
+		m.killRunnerIfMatch(cmd)
 		return nil, ctx.Err()
 	}
 }

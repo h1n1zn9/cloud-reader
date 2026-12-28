@@ -1,9 +1,16 @@
 package ops
 
 import (
+	"cloud-reader/internal/guard"
+	"context"
 	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"cloud-reader/internal/config"
@@ -86,5 +93,77 @@ func TestBackupExportExcludesSecretsAndRestoresCleanly(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir2, "favorites.json")); err != nil {
 		t.Fatalf("favorites.json missing after restore: %v", err)
+	}
+}
+
+func TestEmptyBackupSkipsUpload(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("unexpected upload") }))
+	defer srv.Close()
+	m := NewManager(&config.Config{DataDir: t.TempDir(), GDriveUploadURL: srv.URL, GDriveFolderID: "folder"}, nil)
+	defer m.Close()
+	if err := m.BackupToDrive(context.Background()); err == nil || !strings.Contains(err.Error(), "備份內容為空") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestRestoreSchemaBeforeWrites(t *testing.T) {
+	dir := t.TempDir()
+	called := false
+	m := NewManager(&config.Config{DataDir: dir}, func() { called = true })
+	p := filepath.Join(dir, "favorites.json")
+	if err := os.WriteFile(p, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{`"favorites.json":123`, `"state.json":null`, `"archive_history.json":[]`, `"users/alice01/categories.json":{}`, `"sources_repos.json":[1]`} {
+		if _, err := m.RestoreSnapshot([]byte(`{"files":{"categories.json":[],` + bad + `}}`)); err == nil || called {
+			t.Fatal(bad)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "categories.json")); !os.IsNotExist(err) {
+			t.Fatal("partial write")
+		}
+		if b, _ := os.ReadFile(p); string(b) != "{}" {
+			t.Fatal(string(b))
+		}
+	}
+}
+
+func TestRestoreWriteRollback(t *testing.T) {
+	dir := t.TempDir()
+	paths := []string{}
+	files := map[string]json.RawMessage{}
+	for _, name := range []string{"categories.json", "favorites.json", "state.json"} {
+		p := filepath.Join(dir, name)
+		paths = append(paths, p)
+		files[name] = json.RawMessage("{}")
+	}
+	files["categories.json"] = json.RawMessage("[]")
+	if err := os.WriteFile(paths[0], []byte(`["old"]`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	writes := 0
+	fail := errors.New("disk full")
+	called := false
+	m := NewManager(&config.Config{DataDir: dir}, func() { called = true })
+	data, err := json.Marshal(Snapshot{Files: files})
+	if err != nil {
+		t.Fatal(err)
+	}
+	count, err := m.restoreSnapshot(data, func(p string, r io.Reader) error {
+		writes++
+		if writes == 3 {
+			return fail
+		}
+		return guard.Write(p, r)
+	})
+	if called || count != 0 || !errors.Is(err, fail) {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(paths[0]); string(b) != `["old"]` {
+		t.Fatal(string(b))
+	}
+	for _, p := range paths[1:] {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatal(p)
+		}
 	}
 }

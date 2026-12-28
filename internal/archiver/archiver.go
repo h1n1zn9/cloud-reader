@@ -35,6 +35,7 @@ type ChapterInput struct {
 }
 
 type StartRequest struct {
+	isTruncated     bool
 	SourceID        int64          `json:"sourceId"`
 	ItemType        int            `json:"itemType"` // 0=manga, 2=novel
 	Format          string         `json:"format"`   // "cbz" | "epub" (default) | "md-single" | "md-chapters"
@@ -94,13 +95,13 @@ type Manager struct {
 	// callChapterHTML is a test seam: when set, chapter HTML comes from
 	// it instead of the plugin runner. Nil in production.
 	callChapterHTML func(ctx context.Context, req StartRequest, ch ChapterInput) (string, error)
-	jobs          []*Job
-	jobMap        map[string]*Job
-	queue         chan jobTask
-	seq           atomic.Int64
-	archive       string
-	historyPath   string
-	history       map[string]BookArchiveRecord
+	jobs            []*Job
+	jobMap          map[string]*Job
+	queue           chan jobTask
+	seq             atomic.Int64
+	archive         string
+	historyPath     string
+	history         map[string]BookArchiveRecord
 }
 
 type jobTask struct {
@@ -153,7 +154,7 @@ func (m *Manager) ReloadHistory() {
 		return
 	}
 	var parsed map[string]BookArchiveRecord
-	if json.Unmarshal(b, &parsed) == nil && parsed != nil {
+	if guard.DecodeState(m.historyPath, b, &parsed) == nil && parsed != nil {
 		for k, rec := range parsed {
 			if rec.ArchivedURLs == nil {
 				rec.ArchivedURLs = make(map[string]bool)
@@ -224,6 +225,7 @@ func (m *Manager) recordChaptersArchived(bookKey, bookName string, chapters []st
 	m.mu.Unlock()
 
 	if b, err := json.Marshal(snapshot); err == nil {
+		defer guard.Lock(m.historyPath)()
 		if e := guard.Write(m.historyPath, bytes.NewReader(b)); e != nil {
 			log.Printf("archive history: %v", e)
 		}
@@ -315,6 +317,7 @@ func (m *Manager) Start(req StartRequest) (*Job, error) {
 	}
 	if len(chs) > maxCh {
 		chs = chs[:maxCh]
+		req.isTruncated = true
 	}
 	req.Chapters = chs
 	dest := "local"
@@ -556,15 +559,20 @@ func (m *Manager) archiveSingleNovelEPUB(ctx context.Context, j *Job, req StartR
 		x.Message = volPrefix + "開始抓取輕小說章節與插圖..."
 	})
 	safeBook := safeFileName(req.BookName)
-	tmpPath := filepath.Join(os.TempDir(), fmt.Sprintf("cr_epub_%s_%d.epub", j.ID, volNo))
-	f, err := os.Create(tmpPath)
+	f, err := os.CreateTemp("", "cr_epub_*.epub")
 	if err != nil {
 		return false, 0, err
 	}
+	tmpPath := f.Name()
 	defer os.Remove(tmpPath)
-	defer f.Close()
-	zw := zip.NewWriter(f)
-	defer func() { _ = zw.Close(); _ = f.Close() }()
+	zw := zip.NewWriter(&archiveWriter{f, maxArchiveOutputBytes})
+	closed := false
+	defer func() {
+		if !closed {
+			_ = zw.Close()
+			_ = f.Close()
+		}
+	}()
 	stage, stageErr := newStagingArea(j.ID)
 	if stageErr != nil {
 		return false, 0, stageErr
@@ -596,6 +604,7 @@ func (m *Manager) archiveSingleNovelEPUB(ctx context.Context, j *Job, req StartR
 	var spine []spineCh
 	imgMap := make(map[string]string)
 	imgSeq := 0
+	var illustrations imageBudget
 	stats := newImageStats()
 	defer func() { m.publishImageStats(j, stats) }()
 	if req.CoverURL != "" {
@@ -644,6 +653,12 @@ func (m *Manager) archiveSingleNovelEPUB(ctx context.Context, j *Job, req StartR
 				stats.Ignored++
 				return ""
 			}
+			if imgErr != nil {
+				return ""
+			}
+			if imgErr = illustrations.reserve(); imgErr != nil {
+				return ""
+			}
 			stats.Expected++
 			var abs []string
 			for _, u := range c.URLs {
@@ -686,12 +701,15 @@ func (m *Manager) archiveSingleNovelEPUB(ctx context.Context, j *Job, req StartR
 			stats.Succeeded++
 			return fmt.Sprintf(`<img src="../%s" alt="illustration"/>`, href)
 		})
+		if imgErr != nil {
+			return false, 0, imgErr
+		}
 		if isIllustrationChapter(ch.Name) && chExpected == 0 {
 			stats.Expected++
 			stats.addFailure(ch.Name, "插圖章回傳 0 張圖")
 		}
 
-		chBody = StripLeadingDuplicateTitleHTML(chBody, ch.Name)
+		chBody = guard.CleanXHTML(StripLeadingDuplicateTitleHTML(chBody, ch.Name))
 
 		successCount++
 		chStats.Succeeded = successCount
@@ -710,10 +728,6 @@ func (m *Manager) archiveSingleNovelEPUB(ctx context.Context, j *Job, req StartR
 %s
 </body>
 </html>`, html.EscapeString(ch.Name), html.EscapeString(ch.Name), chBody)
-
-		if imgErr != nil {
-			return false, 0, imgErr
-		}
 
 		if e := WriteZipString(zw, "OEBPS/"+chHref, xhtml); e != nil {
 			return false, 0, e
@@ -805,14 +819,10 @@ func (m *Manager) archiveSingleNovelEPUB(ctx context.Context, j *Job, req StartR
 	if err := f.Close(); err != nil {
 		return stoppedEarly, successCount, err
 	}
-
+	closed = true
 	suffix := rangeSuffix(req)
 	if stoppedEarly && actualFirstIdx > 0 && actualLastIdx > 0 {
-		if req.VolumeLabel != "" {
-			suffix = "_" + safeFileName(req.VolumeLabel) + fmt.Sprintf("_ch%03d-%03d", actualFirstIdx, actualLastIdx)
-		} else {
-			suffix = fmt.Sprintf("_ch%03d-%03d", actualFirstIdx, actualLastIdx)
-		}
+		suffix = partialSuffix(req, actualFirstIdx, actualLastIdx)
 		m.updateJob(j, func(x *Job) {
 			x.Done = doneOffset + successCount
 			x.PartialNote = fmt.Sprintf("⚠️ 站方限流自動止損：已安全打包並上傳第 %d~%d 章（共 %d 章）！等 5 分鐘後點「⚡ 只補抓未歸檔」即可無縫接續。", actualFirstIdx, actualLastIdx, successCount)
@@ -1049,11 +1059,7 @@ func (m *Manager) archiveSingleNovelMarkdown(ctx context.Context, j *Job, req St
 	if !isChapters {
 		suffix := rangeSuffix(req)
 		if stoppedEarly && actualFirstIdx > 0 && actualLastIdx > 0 {
-			if req.VolumeLabel != "" {
-				suffix = "_" + safeFileName(req.VolumeLabel) + fmt.Sprintf("_ch%03d-%03d", actualFirstIdx, actualLastIdx)
-			} else {
-				suffix = fmt.Sprintf("_ch%03d-%03d", actualFirstIdx, actualLastIdx)
-			}
+			suffix = partialSuffix(req, actualFirstIdx, actualLastIdx)
 		}
 		if err := m.checkTextOverwrite(singleBuf.String(), "輕小說-MD/"+srcFolder+"/"+safeBook, safeBook+suffix+".md"); err != nil {
 			return stoppedEarly, successCount, err
@@ -1329,12 +1335,15 @@ func (m *Manager) fetchMangaPage(ctx context.Context, sourceID int64, baseURL st
 }
 
 func (m *Manager) buildMangaCBZ(ctx context.Context, j *Job, req StartRequest, baseURL string, chIdx int, pages []mangaPageSpec) (cbzResult, error) {
-	tmpPath := filepath.Join(os.TempDir(), fmt.Sprintf("cr_cbz_%s_%d.cbz", j.ID, chIdx))
-	f, err := os.Create(tmpPath)
+	if len(pages) > maxMangaPagesPerChapter {
+		return cbzResult{}, fmt.Errorf("manga chapter exceeds %d pages", maxMangaPagesPerChapter)
+	}
+	f, err := os.CreateTemp("", "cr_cbz_*.cbz")
 	if err != nil {
 		return cbzResult{}, err
 	}
-	zw := zip.NewWriter(f)
+	tmpPath := f.Name()
+	zw := zip.NewWriter(&archiveWriter{f, maxArchiveOutputBytes})
 	closed := false
 	defer func() {
 		if !closed {
@@ -1525,19 +1534,29 @@ func truncateRunes(s string, max int) string {
 	return string(r[:max]) + "…"
 }
 
-func rangeSuffix(req StartRequest) string {
-	if strings.TrimSpace(req.VolumeLabel) != "" {
-		return "_" + safeFileName(strings.TrimSpace(req.VolumeLabel))
+func volumeSuffix(req StartRequest) string {
+	if vol := strings.TrimSpace(req.VolumeLabel); vol != "" {
+		return "_" + safeFileName(vol)
 	}
+	return ""
+}
+
+func partialSuffix(req StartRequest, first, last int) string {
+	prefix := volumeSuffix(req)
+	if req.IncrementalOnly {
+		prefix += "_inc"
+	}
+	return prefix + fmt.Sprintf("_ch%03d-%03d", first, last)
+}
+
+func rangeSuffix(req StartRequest) string {
 	if len(req.Chapters) == 0 {
 		return ""
 	}
-	first := req.Chapters[0].Index
-	last := req.Chapters[len(req.Chapters)-1].Index
-	if req.StartFrom > 1 || req.EndAt > 0 || (req.IncrementalOnly && first > 1) {
-		return fmt.Sprintf("_ch%03d-%03d", first, last)
+	if req.IncrementalOnly || req.StartFrom > 1 || req.EndAt > 0 || req.isTruncated {
+		return partialSuffix(req, req.Chapters[0].Index, req.Chapters[len(req.Chapters)-1].Index)
 	}
-	return ""
+	return volumeSuffix(req)
 }
 
 func imgConcurrency() int {
@@ -1551,4 +1570,36 @@ func imgConcurrency() int {
 func (m *Manager) Close() {
 	m.cancel()
 	<-m.done
+}
+
+const (
+	maxMangaPagesPerChapter = 300
+	maxEPUBImages           = 500
+	maxArchiveOutputBytes   = 256 << 20
+)
+
+// Limit the finished ZIP stream, including headers and central directory.
+type archiveWriter struct {
+	w         io.Writer
+	remaining int64
+}
+
+func (w *archiveWriter) Write(p []byte) (int, error) {
+	if int64(len(p)) > w.remaining {
+		return 0, fmt.Errorf("archive exceeds %d bytes", maxArchiveOutputBytes)
+	}
+	n, err := w.w.Write(p)
+	w.remaining -= int64(n)
+	return n, err
+}
+
+// Count illustration references across chapters, including repeated URLs.
+type imageBudget int
+
+func (n *imageBudget) reserve() error {
+	if *n >= maxEPUBImages {
+		return fmt.Errorf("EPUB exceeds %d illustrations", maxEPUBImages)
+	}
+	*n++
+	return nil
 }

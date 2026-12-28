@@ -45,12 +45,12 @@ type embeddedImg struct {
 }
 
 type parsedChapter struct {
-	Order      int // extracted from "0005 | ..." if present, else 0
-	FileRank   int
-	SpineRank  int
-	Title      string
-	BodyHTML   string // with {{IMG:0}} placeholders and duplicate leading heading stripped
-	Images     []embeddedImg
+	Order     int // extracted from "0005 | ..." if present, else 0
+	FileRank  int
+	SpineRank int
+	Title     string
+	BodyHTML  string // with {{IMG:0}} placeholders and duplicate leading heading stripped
+	Images    []embeddedImg
 }
 
 var (
@@ -211,6 +211,7 @@ func main() {
 
 	httpClient := &http.Client{Timeout: 180 * time.Second}
 	totalBooksProcessed := 0
+	var totalBooksFailed, incomplete int
 	totalOldFiles := 0
 	totalNewVols := 0
 
@@ -255,6 +256,7 @@ func main() {
 		var author string
 		var bestCover embeddedImg
 		var allChs []parsedChapter
+		var failedFiles []string
 
 		if !*apply {
 			// Fast dry-run via Range-read TOC metadata only!
@@ -263,8 +265,12 @@ func main() {
 				meta, err := reader.ParseEPUBMeta(zc, library.Book{
 					ID: df.ID, Title: df.Name, Source: "gdrive", SourceID: df.ID, Size: df.Size, Format: "epub",
 				})
+				if err == nil && len(meta.Chapters) == 0 {
+					err = fmt.Errorf("目錄沒有章節")
+				}
 				if err != nil {
 					fmt.Printf("   ⚠️ 讀取目錄失敗 %s: %v\n", df.Name, err)
+					failedFiles = append(failedFiles, df.Name)
 					continue
 				}
 				for si, ch := range meta.Chapters {
@@ -285,11 +291,13 @@ func main() {
 				localPath := filepath.Join(tmpDir, fmt.Sprintf("src_%03d.epub", fi))
 				if err := downloadFile(ctx, client, df.ID, localPath); err != nil {
 					fmt.Printf("   ⚠️ 下載失敗 %s: %v\n", df.Name, err)
+					failedFiles = append(failedFiles, df.Name)
 					continue
 				}
 				fAuthor, fCover, chs, err := readEPUBChapters(localPath, fi)
 				if err != nil {
 					fmt.Printf("   ⚠️ 解析失敗 %s: %v\n", df.Name, err)
+					failedFiles = append(failedFiles, df.Name)
 					continue
 				}
 				if author == "" && fAuthor != "" {
@@ -302,8 +310,16 @@ func main() {
 			}
 		}
 
-		if len(allChs) == 0 {
-			fmt.Printf("   ⚠️ 未解析到任何章節，跳過。\n")
+		if len(failedFiles) > 0 {
+			names := strings.Join(failedFiles, "、")
+			if *apply {
+				totalBooksFailed++
+				fmt.Printf("❌ 《%s》讀取失敗，未上傳或搬移任何檔案。失敗檔案：%s\n", bookName, names)
+			} else {
+				incomplete++
+				fmt.Printf("⚠️ 《%s》預覽不完整，略過計入預計完成數。失敗檔案：%s\n", bookName, names)
+			}
+
 			_ = os.RemoveAll(tmpDir)
 			continue
 		}
@@ -382,11 +398,11 @@ func main() {
 			}
 		}
 
-		totalBooksProcessed++
-		totalOldFiles += len(files)
-		totalNewVols += len(outputs)
-
 		if !*apply {
+			totalBooksProcessed++
+			totalOldFiles += len(files)
+			totalNewVols += len(outputs)
+
 			_ = os.RemoveAll(tmpDir)
 			continue
 		}
@@ -422,8 +438,9 @@ func main() {
 		}
 
 		if uploadFailed {
-			fmt.Printf("   ⚠️ 《%s》有分卷上傳失敗，保留全部舊檔不動以確保安全！\n", bookName)
+			fmt.Printf("   ⚠️ 《%s》有分卷上傳失敗，停止後續搬移，請檢查已上傳的分卷！\n", bookName)
 			_ = os.RemoveAll(tmpDir)
+			totalBooksFailed++
 			continue
 		}
 
@@ -433,29 +450,47 @@ func main() {
 		if err != nil {
 			fmt.Printf("   ⚠️ 建立備份資料夾失敗 %s: %v（新分卷已上傳，舊檔暫留原地）\n", backupRel, err)
 			_ = os.RemoveAll(tmpDir)
+			totalBooksFailed++
 			continue
 		}
 		moved := 0
+		moveFailed := false
 		for _, df := range files {
 			if uploadedNames[df.Name] {
 				continue // Apps Script already trashed old same-name file
 			}
 			if err := client.MoveAndRenameFile(ctx, df.ID, df.ParentID, backupFolderID, ""); err != nil {
 				fmt.Printf("   ⚠️ 搬移舊檔失敗 %s: %v\n", df.Name, err)
+				moveFailed = true
 				continue
 			}
 			moved++
 		}
+		if moveFailed {
+			totalBooksFailed++
+			_ = os.RemoveAll(tmpDir)
+			continue
+		}
+		totalBooksProcessed++
+		totalOldFiles += len(files)
+		totalNewVols += len(outputs)
 		fmt.Printf("   🎉 《%s》完成！已上傳 %d 卷，%d 個舊分批檔已安全移至 %s/\n", bookName, len(outputs), moved, backupRel)
 		_ = os.RemoveAll(tmpDir)
 	}
 
 	fmt.Printf("\n============================================================\n")
 	if *apply {
-		fmt.Printf("✅ 全部完成！共處理 %d 本書：%d 個舊檔 → %d 個獨立分卷 EPUB。\n", totalBooksProcessed, totalOldFiles, totalNewVols)
+		fmt.Printf("執行結果：成功處理 %d 本書：%d 個舊檔 → %d 個獨立分卷 EPUB。\n", totalBooksProcessed, totalOldFiles, totalNewVols)
+		if totalBooksFailed > 0 {
+			fmt.Printf("❌ %d 本書處理失敗，請檢查上方錯誤。\n", totalBooksFailed)
+		}
 	} else {
 		fmt.Printf("🔍 預覽完成（Dry-Run，尚未更動雲端）：預計處理 %d 本書，將 %d 個舊檔重新分為 %d 個獨立分卷 EPUB。\n", totalBooksProcessed, totalOldFiles, totalNewVols)
-		fmt.Println("確認無誤後加上 --apply 即可正式執行。")
+		if incomplete > 0 {
+			fmt.Printf("⚠️ %d 本書預覽不完整，未列入預計完成數。\n", incomplete)
+		} else {
+			fmt.Println("確認無誤後加上 --apply 即可正式執行。")
+		}
 	}
 }
 
@@ -495,8 +530,8 @@ func readEPUBChapters(epubPath string, fileRank int) (string, embeddedImg, []par
 			return nil, false
 		}
 		defer rc.Close()
-		b, err := io.ReadAll(io.LimitReader(rc, 20<<20))
-		if err != nil {
+		b, err := io.ReadAll(io.LimitReader(rc, (20<<20)+1))
+		if err != nil || len(b) > 20<<20 {
 			return nil, false
 		}
 		return b, true
@@ -559,18 +594,6 @@ func readEPUBChapters(epubPath string, fileRank int) (string, embeddedImg, []par
 	if opfDir == "." {
 		opfDir = ""
 	}
-	resolveRel := func(baseDir, href string) string {
-		if u, err := url.PathUnescape(href); err == nil {
-			href = u
-		}
-		if h := strings.IndexByte(href, '#'); h >= 0 {
-			href = href[:h]
-		}
-		if baseDir == "" {
-			return strings.TrimPrefix(path.Clean(href), "/")
-		}
-		return strings.TrimPrefix(path.Clean(baseDir+"/"+href), "/")
-	}
 
 	type manItem struct {
 		Href string
@@ -583,9 +606,12 @@ func readEPUBChapters(epubPath string, fileRank int) (string, embeddedImg, []par
 			coverID = m.Content
 		}
 	}
-	var coverPath, coverMime, ncxPath string
+	var coverPath, coverMime, ncxPath, navPath string
 	for _, it := range pkg.Manifest.Items {
 		full := resolveRel(opfDir, it.Href)
+		if strings.Contains(" "+it.Properties+" ", " nav ") {
+			navPath = full
+		}
 		manifest[it.ID] = manItem{Href: full, Mime: it.MediaType}
 		if strings.Contains(" "+it.Properties+" ", " cover-image ") || (coverID != "" && it.ID == coverID) {
 			coverPath = full
@@ -613,16 +639,23 @@ func readEPUBChapters(epubPath string, fileRank int) (string, embeddedImg, []par
 			parseNCX(nb, path.Dir(ncxPath), tocTitles)
 		}
 	}
-
+	if len(tocTitles) == 0 && navPath != "" {
+		if data, ok := readEntry(navPath); ok {
+			parseNavTitles(string(data), path.Dir(navPath), tocTitles)
+		}
+	}
+	if len(pkg.Spine.Itemrefs) == 0 {
+		return "", embeddedImg{}, nil, fmt.Errorf("empty spine")
+	}
 	var out []parsedChapter
 	for si, ref := range pkg.Spine.Itemrefs {
 		it, ok := manifest[ref.IDRef]
 		if !ok {
-			continue
+			return "", embeddedImg{}, nil, fmt.Errorf("spine idref %q missing from manifest", ref.IDRef)
 		}
 		raw, ok := readEntry(it.Href)
 		if !ok {
-			continue
+			return "", embeddedImg{}, nil, fmt.Errorf("cannot read spine entry %q (idref %q)", it.Href, ref.IDRef)
 		}
 		content := string(raw)
 		if m := bodyExtractRe.FindStringSubmatch(content); len(m) > 1 {
@@ -705,17 +738,8 @@ func parseNCX(data []byte, ncxDir string, out map[string]string) {
 	var walk func(pts []ncxPt)
 	walk = func(pts []ncxPt) {
 		for _, pt := range pts {
-			src := pt.Content.Src
-			if h := strings.IndexByte(src, '#'); h >= 0 {
-				src = src[:h]
-			}
-			if u, err := url.PathUnescape(src); err == nil {
-				src = u
-			}
-			full := strings.TrimPrefix(path.Clean(src), "/")
-			if ncxDir != "" && ncxDir != "." {
-				full = strings.TrimPrefix(path.Clean(ncxDir+"/"+src), "/")
-			}
+			full := resolveRel(ncxDir, pt.Content.Src)
+
 			if lbl := strings.TrimSpace(pt.Label); full != "" && lbl != "" {
 				if _, ok := out[full]; !ok {
 					out[full] = lbl
@@ -729,46 +753,85 @@ func parseNCX(data []byte, ncxDir string, out map[string]string) {
 	walk(ncx.NavMap.Points)
 }
 
-func mergeAndSortChapters(all []parsedChapter) []parsedChapter {
-	byKey := map[string]parsedChapter{}
-	var keys []string
-	for _, c := range all {
-		var key string
-		if c.Order > 0 {
-			key = fmt.Sprintf("ord:%05d", c.Order)
-		} else {
-			key = "title:" + strings.TrimSpace(c.Title)
+var (
+	tocNavRe      = regexp.MustCompile("(?is)<nav\\b[^>]*\\sepub:type\\s*=\\s*[\"']toc[\"'][^>]*>(.*?)</nav\\s*>")
+	navAnchorRe   = regexp.MustCompile("(?is)<a\\b[^>]*\\shref\\s*=\\s*[\"']([^\"']+)[\"'][^>]*>(.*?)</a\\s*>")
+	tagRe         = regexp.MustCompile("<[^>]+>")
+	placeholderRe = regexp.MustCompile("^第\\s*\\d+\\s*節$")
+)
+
+func resolveRel(dir, href string) string {
+	href, _, _ = strings.Cut(href, "#")
+	if decoded, err := url.PathUnescape(href); err == nil {
+		href = decoded
+	}
+	return strings.TrimPrefix(path.Join(dir, href), "/")
+}
+
+func parseNavTitles(doc, dir string, out map[string]string) {
+	if toc := tocNavRe.FindStringSubmatch(doc); toc != nil {
+		doc = toc[1]
+	}
+	for _, m := range navAnchorRe.FindAllStringSubmatch(doc, -1) {
+		href := resolveRel(dir, html.UnescapeString(m[1]))
+		title := strings.TrimSpace(html.UnescapeString(tagRe.ReplaceAllString(m[2], "")))
+		if _, exists := out[href]; !exists && title != "" {
+			out[href] = title
 		}
-		prev, exists := byKey[key]
-		if !exists {
-			byKey[key] = c
-			keys = append(keys, key)
+	}
+}
+
+func mergeAndSortChapters(all []parsedChapter) []parsedChapter {
+	source := append([]parsedChapter(nil), all...)
+	sort.SliceStable(source, func(i, j int) bool {
+		if source[i].FileRank != source[j].FileRank {
+			return source[i].FileRank < source[j].FileRank
+		}
+		return source[i].SpineRank < source[j].SpineRank
+	})
+	type signature struct {
+		title  string
+		digest [sha256.Size]byte
+	}
+	// Match the nth occurrence only with the nth copy in another file.
+	slots := map[signature][]int{}
+	occurrences := map[signature]int{}
+	var merged []parsedChapter
+	for i, c := range source {
+		if i > 0 && c.FileRank != source[i-1].FileRank {
+			clear(occurrences)
+		}
+		title := strings.Join(strings.Fields(c.Title), " ")
+		plain := html.UnescapeString(tagRe.ReplaceAllString(c.BodyHTML, ""))
+		plain = strings.Join(strings.Fields(plain), " ")
+		// No evidence for matching image-only chapters or unnamed preview entries.
+		if plain == "" && (c.BodyHTML != "" || title == "" || placeholderRe.MatchString(title)) {
+			merged = append(merged, c)
 			continue
 		}
-		// Keep richer chapter (more illustrations, then longer text)
+		key := signature{title, sha256.Sum256([]byte(plain))}
+		n := occurrences[key]
+		occurrences[key]++
+		if n == len(slots[key]) {
+			slots[key] = append(slots[key], len(merged))
+			merged = append(merged, c)
+			continue
+		}
+		prev := &merged[slots[key][n]]
 		if len(c.Images) > len(prev.Images) || (len(c.Images) == len(prev.Images) && len(c.BodyHTML) > len(prev.BodyHTML)) {
-			// Preserve earliest file/spine rank if Order==0
-			if c.Order == 0 {
-				c.FileRank = prev.FileRank
-				c.SpineRank = prev.SpineRank
-			}
-			byKey[key] = c
+			c.FileRank, c.SpineRank = prev.FileRank, prev.SpineRank
+			*prev = c
 		}
 	}
-	merged := make([]parsedChapter, 0, len(keys))
-	for _, k := range keys {
-		merged = append(merged, byKey[k])
+	// Repeated numbers indicate a restart. Unnumbered headings anchor volume boundaries.
+	seen := map[int]bool{}
+	for _, c := range merged {
+		if c.Order <= 0 || seen[c.Order] {
+			return merged
+		}
+		seen[c.Order] = true
 	}
-	sort.SliceStable(merged, func(i, j int) bool {
-		a, b := merged[i], merged[j]
-		if a.Order > 0 && b.Order > 0 && a.Order != b.Order {
-			return a.Order < b.Order
-		}
-		if a.FileRank != b.FileRank {
-			return a.FileRank < b.FileRank
-		}
-		return a.SpineRank < b.SpineRank
-	})
+	sort.SliceStable(merged, func(i, j int) bool { return merged[i].Order < merged[j].Order })
 	return merged
 }
 

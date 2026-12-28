@@ -2,10 +2,14 @@ package ops
 
 import (
 	"bytes"
+	"cloud-reader/internal/archiver"
 	"cloud-reader/internal/guard"
+	"cloud-reader/internal/library"
+	"cloud-reader/internal/sources"
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -13,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"sync"
 	"time"
 
@@ -39,8 +44,8 @@ var backupAllowSet = map[string]bool{
 
 var validUserDataFiles = []string{"state.json", "favorites.json", "categories.json"}
 
-var validUserFileRelRe = regexp.MustCompile(`^users/[a-zA-Z0-9_-]{6,36}/(state|favorites|categories)\.json$`)
-var validUserDirNameRe = regexp.MustCompile(`^[a-zA-Z0-9_-]{6,36}$`)
+var validUserFileRelRe = regexp.MustCompile(`^users/[a-zA-Z0-9_-]{6,64}/(state|favorites|categories)\.json$`)
+var validUserDirNameRe = regexp.MustCompile(`^[a-zA-Z0-9_-]{6,64}$`)
 
 type Snapshot struct {
 	Version    string                     `json:"version"`
@@ -178,6 +183,9 @@ func (m *Manager) ExportSnapshot() ([]byte, int, error) {
 }
 
 func (m *Manager) RestoreSnapshot(data []byte) (int, error) {
+	return m.restoreSnapshot(data, guard.Write)
+}
+func (m *Manager) restoreSnapshot(data []byte, write func(string, io.Reader) error) (int, error) {
 	if len(data) == 0 || len(data) > 20<<20 {
 		return 0, fmt.Errorf("備份檔大小無效")
 	}
@@ -192,25 +200,40 @@ func (m *Manager) RestoreSnapshot(data []byte) (int, error) {
 		return 0, fmt.Errorf("備份檔內沒有可還原的資料")
 	}
 
-	if err := os.MkdirAll(m.cfg.DataDir, 0o755); err != nil {
-		return 0, err
-	}
-
-	restored := 0
+	files := make(map[string]json.RawMessage)
+	var paths []string
 	for name, raw := range snap.Files {
 		norm := filepath.ToSlash(name)
-		isAllowed := backupAllowSet[norm] || validUserFileRelRe.MatchString(norm)
-		if !isAllowed || !json.Valid(raw) {
+		if !backupAllowSet[norm] && !validUserFileRelRe.MatchString(norm) {
 			continue
 		}
-		dst := filepath.Join(m.cfg.DataDir, filepath.FromSlash(norm))
-		unlock := guard.Lock(dst)
-		err := guard.Write(dst, bytes.NewReader(raw))
-		unlock()
-		if err != nil {
-			return restored, err
+		var target any
+		switch filepath.Base(norm) {
+		case "categories.json", "sources_repos.json":
+			target = new([]string)
+		case "favorites.json":
+			target = new(map[string]sources.Favorite)
+		case "archive_history.json":
+			target = new(map[string]archiver.BookArchiveRecord)
+		case "state.json":
+			target = new(library.UserState)
+		default:
+			return 0, fmt.Errorf("missing schema for %s", norm)
 		}
-		restored++
+		if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) || json.Unmarshal(raw, target) != nil {
+			return 0, fmt.Errorf("invalid schema for %s", norm)
+		}
+		dst := filepath.Join(m.cfg.DataDir, filepath.FromSlash(norm))
+		if _, ok := files[dst]; ok {
+			return 0, fmt.Errorf("duplicate path %s", norm)
+		}
+		files[dst] = raw
+		paths = append(paths, dst)
+	}
+	sort.Strings(paths)
+	restored := len(paths)
+	if err := restoreFiles(paths, files, write); err != nil {
+		return 0, err
 	}
 	if restored == 0 {
 		return 0, fmt.Errorf("備份檔內找不到有效的 CloudReader 資料檔案")
@@ -232,6 +255,10 @@ func (m *Manager) BackupToDrive(ctx context.Context) error {
 	data, count, err := m.ExportSnapshot()
 	if err != nil {
 		return err
+	}
+
+	if count == 0 {
+		return fmt.Errorf("備份內容為空，已拒絕上傳以免覆蓋雲端既有備份")
 	}
 
 	// Always save local snapshot copy too
@@ -310,4 +337,37 @@ func (m *Manager) recordBackupErr(msg string) {
 	m.mu.Lock()
 	m.bstat.LastError = msg
 	m.mu.Unlock()
+}
+
+func restoreFiles(paths []string, files map[string]json.RawMessage, write func(string, io.Reader) error) error {
+	defer guard.LockPaths(paths)()
+	old := make(map[string][]byte)
+	for _, p := range paths {
+		b, err := os.ReadFile(p)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		old[p] = b
+	}
+	for i, p := range paths {
+		if err := write(p, bytes.NewReader(files[p])); err != nil {
+			for j := i - 1; j >= 0; j-- {
+				dst := paths[j]
+				var rollback error
+				if b, ok := old[dst]; ok {
+					rollback = guard.Write(dst, bytes.NewReader(b))
+				} else {
+					rollback = os.Remove(dst)
+				}
+				if rollback != nil {
+					err = errors.Join(err, fmt.Errorf("rollback %s: %w", dst, rollback))
+				}
+			}
+			return err
+		}
+	}
+	return nil
 }

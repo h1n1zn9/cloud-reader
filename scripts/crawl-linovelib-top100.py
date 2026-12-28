@@ -74,10 +74,18 @@ def sleep_countdown(seconds, reason):
         time.sleep(1)
 
 
+QUEUE_TTL = 7 * 86400
+
+
+def range_key(fmt, chapters_per_book, target_end):
+    return f"{fmt}|ch={chapters_per_book}|end={target_end}"
+
+
 def fetch_top_books(base_url, target_count, refresh=False):
-    if not refresh and os.path.exists(QUEUE_PATH):
+    cached = []
+    if os.path.exists(QUEUE_PATH):
         cached = load_json(QUEUE_PATH, [])
-        if len(cached) >= target_count:
+        if not refresh and len(cached) >= target_count and time.time() - os.path.getmtime(QUEUE_PATH) < QUEUE_TTL:
             print(f"[清單] 載入已快取的熱門榜單（共 {len(cached)} 部，取前 {target_count} 部）", flush=True)
             return cached[:target_count]
 
@@ -121,7 +129,9 @@ def fetch_top_books(base_url, target_count, refresh=False):
         page += 1
         time.sleep(2.5)
 
-    if books:
+    if len(books) < target_count and len(cached) >= len(books):
+        return cached[:target_count]
+    if len(books) >= max(target_count, len(cached)):
         save_json_atomic(QUEUE_PATH, books)
         print(f"[清單] ✅ 已收集 {len(books)} 部熱門輕小說並儲存至 {QUEUE_PATH}", flush=True)
     return books[:target_count]
@@ -246,6 +256,7 @@ def main():
         state = load_json(STATE_PATH, {"books": {}})
         book_states = state.setdefault("books", {})
 
+        active_ranges = []
         for b in books:
             if STOP_REQUESTED:
                 break
@@ -256,10 +267,8 @@ def main():
             name = b["name"]
             bs = book_states.setdefault(link, {"rank": rank, "name": name, "formats": {}})
 
-            # Check if all target formats already finished for this book
-            if all(bs["formats"].get(fmt, {}).get("done") for fmt in formats):
-                print(f"[#{rank:03d}/{len(books)}] ✅ 已完成跳過：{name}", flush=True)
-                continue
+            if any(fmt in bs["formats"] for fmt in formats):
+                print(f"[提示] {name} 有舊版無範圍紀錄，將重新確認抓取範圍", flush=True)
 
             print(f"\n[#{rank:03d}/{len(books)}] 📖 開始處理：{name}", flush=True)
 
@@ -300,10 +309,12 @@ def main():
 
             ordered_payload = [{"index": i + 1, "name": c.get("name") or f"第{i+1}章", "url": c.get("url") or ""} for i, c in enumerate(raw_chs)]
 
-            for fmt in formats:
+            keys = [range_key(fmt, args.chapters_per_book, target_end) for fmt in formats]
+            active_ranges.append((bs["formats"], keys))
+            for fmt, key in zip(formats, keys):
                 if STOP_REQUESTED:
                     break
-                fs = bs["formats"].setdefault(fmt, {"cursor": 1, "done": False})
+                fs = bs["formats"].setdefault(key, {"cursor": 1, "done": False})
                 if fs.get("done"):
                     print(f"       [{fmt}] ✅ 已完成，跳過", flush=True)
                     continue
@@ -383,7 +394,7 @@ def main():
             if not STOP_REQUESTED:
                 sleep_countdown(args.between_books, "書本間禮貌間隔")
 
-        done_cnt = sum(1 for v in book_states.values() if all(v.get("formats", {}).get(f, {}).get("done") for f in formats))
+        done_cnt = sum(all(records.get(k, {}).get("done") for k in keys) for records, keys in active_ranges)
         print(f"\n============================================================", flush=True)
         print(f" 執行結束！已完成 {done_cnt} / {len(books)} 部（斷點已存於 {STATE_PATH}）", flush=True)
         print(f" 下次重新執行將自動從上次斷點無縫接續！", flush=True)

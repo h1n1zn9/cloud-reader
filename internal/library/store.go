@@ -2,10 +2,11 @@ package library
 
 import (
 	"bytes"
-	"encoding/json"
+
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -29,7 +30,7 @@ type Store struct {
 	state      UserState
 	userStates map[string]UserState
 
-	// Bounded in-memory LRU for hot cover thumbnails (max 64 covers ~ 1.6 MB RAM -> <0.05ms serve!)
+	// Thumbnail LRU holds at most 64 x 256 KiB of image data.
 	coverMemMu    sync.Mutex
 	coverMem      map[string]memCoverEntry
 	coverMemOrder []string
@@ -60,7 +61,7 @@ func NewStore(dataDir, cacheDir string, maxCacheMB int64) (*Store, error) {
 			Progress: make(map[string]Progress),
 		},
 		userStates: make(map[string]UserState),
-		coverMem:   make(map[string]memCoverEntry, 64),
+		coverMem:   make(map[string]memCoverEntry, maxMemCovers),
 	}
 	s.loadFromDisk()
 	return s, nil
@@ -72,7 +73,7 @@ func (s *Store) ReloadUserData() {
 	defer s.mu.Unlock()
 	if b, err := os.ReadFile(filepath.Join(s.dataDir, "state.json")); err == nil {
 		var st UserState
-		if json.Unmarshal(b, &st) == nil {
+		if guard.DecodeState(filepath.Join(s.dataDir, "state.json"), b, &st) == nil {
 			if st.Progress == nil {
 				st.Progress = make(map[string]Progress)
 			}
@@ -86,7 +87,7 @@ func (s *Store) ReloadUserData() {
 func (s *Store) loadFromDisk() {
 	if b, err := os.ReadFile(filepath.Join(s.dataDir, "library.json")); err == nil {
 		var idx LibraryIndex
-		if json.Unmarshal(b, &idx) == nil {
+		if guard.DecodeState(filepath.Join(s.dataDir, "library.json"), b, &idx) == nil {
 			s.index = idx
 			for _, bk := range idx.Books {
 				s.bookMap[bk.ID] = bk
@@ -95,7 +96,7 @@ func (s *Store) loadFromDisk() {
 	}
 	if b, err := os.ReadFile(filepath.Join(s.dataDir, "state.json")); err == nil {
 		var st UserState
-		if json.Unmarshal(b, &st) == nil {
+		if guard.DecodeState(filepath.Join(s.dataDir, "state.json"), b, &st) == nil {
 			if st.Progress == nil {
 				st.Progress = make(map[string]Progress)
 			}
@@ -155,7 +156,7 @@ func (s *Store) loadUserStateLocked(uid string) UserState {
 	s.mu.Unlock()
 	if b, err := os.ReadFile(p); err == nil {
 		var parsed UserState
-		if json.Unmarshal(b, &parsed) == nil && parsed.Progress != nil {
+		if guard.DecodeState(p, b, &parsed) == nil && parsed.Progress != nil {
 			st = parsed
 		}
 	}
@@ -181,11 +182,27 @@ func mergeProgress(prev, next Progress) Progress {
 	}
 	// Cap per-book chapter position map to avoid unbounded growth
 	if len(merged) > 300 {
-		trimmed := make(map[string]float64, len(next.ChapterPositions)+1)
-		for k, v := range next.ChapterPositions {
-			trimmed[k] = v
+		keys := make([]string, 0, len(merged))
+		current := strconv.Itoa(next.Chapter)
+		for k := range merged {
+			if k != current {
+				keys = append(keys, k)
+			}
 		}
-		merged = trimmed
+		sort.Slice(keys, func(i, j int) bool {
+			a, ea := strconv.Atoi(keys[i])
+			b, eb := strconv.Atoi(keys[j])
+			if (ea == nil) != (eb == nil) {
+				return ea != nil
+			}
+			if a == b {
+				return keys[i] < keys[j]
+			}
+			return a < b
+		})
+		for _, k := range keys[:len(merged)-300] {
+			delete(merged, k)
+		}
 	}
 	next.ChapterPositions = merged
 	return next
@@ -314,9 +331,10 @@ func (s *Store) CoverMetaPath(bookID string) string {
 }
 
 const maxMemCovers = 64
+const maxMemCoverBytes = 256 << 10
 
 func (s *Store) putCoverMem(bookID string, data []byte, contentType string) {
-	if len(data) == 0 || len(data) > 256*1024 {
+	if len(data) == 0 || len(data) > maxMemCoverBytes {
 		return // Only keep compact thumbnails (<=256KB) in RAM LRU
 	}
 	s.coverMemMu.Lock()
@@ -368,6 +386,9 @@ func (s *Store) ReadCoverCache(bookID string) ([]byte, string, bool) {
 	if err != nil || len(data) == 0 {
 		return nil, "", false
 	}
+	now := time.Now()
+	_ = os.Chtimes(s.CoverCachePath(bookID), now, now)
+	_ = os.Chtimes(s.CoverMetaPath(bookID), now, now)
 	ct, _ := os.ReadFile(s.CoverMetaPath(bookID))
 	ctype := string(ct)
 	if ctype == "" {
@@ -460,7 +481,10 @@ func (s *Store) scheduleCacheBudgetCheck() {
 				s.scheduleCacheBudgetCheck()
 			}
 		}()
-		for s.evictDirty.Swap(false) {
+		for s.evictDirty.Load() {
+			// Coalesce bursts of writes into a single directory walk.
+			time.Sleep(time.Second)
+			s.evictDirty.Store(false)
 			s.enforceCacheBudget()
 		}
 	}()

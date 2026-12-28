@@ -233,7 +233,7 @@
     return { signal: controller.signal, stale: () => loads.get(key)?.seq !== seq };
   }
 
-  async function api(path, { signal, timeoutMs = 30000, ...opts } = {}) {
+  async function api(path, { signal, timeoutMs = /^\/api\/sources\/[^/]+\/chapter-html(?:\?|$)/.test(path) ? 40000 : 30000, ...opts } = {}) {
     const controller = new AbortController();
     const abort = () => controller.abort();
     if (signal?.aborted) abort();
@@ -432,7 +432,13 @@
       const existing = await cache.match(abs.href);
       if (existing) return existing;
       const resp = await fetch(abs.href);
-      if (resp?.ok) { await cache.put(abs.href, resp.clone()); return resp; }
+      if (resp?.ok) {
+        const bytes = Number(resp.headers.get('content-length')) || (await resp.clone().blob()).size;
+        if (bytes > 10 * 1024 * 1024) return null;
+        await cache.put(abs.href, resp.clone());
+        await inspectOfflineCache(cache, true);
+        return resp;
+      }
     } catch {}
     return null;
   }
@@ -497,20 +503,28 @@
       }
     } finally { autoPrefetchRunning = false; }
   }
+  async function inspectOfflineCache(cache, trim = false) {
+    const keys = await cache.keys();
+    let bytes = 0, count = 0;
+    keys.reverse();
+    for (const [index, key] of keys.entries()) {
+      const resp = await cache.match(key);
+      if (!resp) continue;
+      const size = Number(resp.headers.get('content-length')) || (await resp.blob()).size;
+      if (trim && (count >= 150 || bytes + size > 60 * 1024 * 1024)) {
+        await Promise.all(keys.slice(index).map(old => cache.delete(old)));
+        break;
+      }
+      bytes += size;
+      count++;
+    }
+    return { supported: true, count, sizeMB: Number((bytes / (1024 * 1024)).toFixed(2)) };
+  }
   async function computeOfflineCacheStats() {
     if (!('caches' in window)) return { supported: false, count: 0, sizeMB: 0 };
     try {
       const cache = await caches.open(OFFLINE_CACHE_NAME);
-      const keys = await cache.keys();
-      let bytes = 0;
-      for (const req of keys) {
-        const resp = await cache.match(req);
-        if (!resp) continue;
-        const cl = resp.headers.get('content-length');
-        if (cl && !Number.isNaN(Number(cl))) bytes += Number(cl);
-        else try { bytes += (await resp.clone().blob()).size; } catch {}
-      }
-      return (state.offlineStats = { supported: true, count: keys.length, sizeMB: Number((bytes / (1024 * 1024)).toFixed(2)) });
+      return (state.offlineStats = await inspectOfflineCache(cache));
     } catch { return { supported: true, count: 0, sizeMB: 0 }; }
   }
   async function clearOfflineCache() {
@@ -1103,10 +1117,10 @@
         const primaryQ = prefSimp ? (qSimp || query) : (qTrad || query);
         const altQ = prefSimp ? (qTrad !== primaryQ ? qTrad : '') : (qSimp !== primaryQ ? qSimp : '');
         try {
-          let res = await api(`/api/sources/${src.id}/browse?mode=search&page=1&q=${encodeURIComponent(primaryQ)}`);
+          let res = await api(`/api/sources/${src.id}/browse?mode=search&page=1&q=${encodeURIComponent(primaryQ)}`, { timeoutMs: 40000 });
           let list = res.list || [], usedQ = primaryQ;
           if (!list.length && altQ && seq === state.globalSearchSeq) {
-            const res2 = await api(`/api/sources/${src.id}/browse?mode=search&page=1&q=${encodeURIComponent(altQ)}`);
+            const res2 = await api(`/api/sources/${src.id}/browse?mode=search&page=1&q=${encodeURIComponent(altQ)}`, { timeoutMs: 40000 });
             if ((res2.list || []).length) { list = res2.list; usedQ = altQ; }
           }
           if (seq === state.globalSearchSeq && list.length) state.globalSearchGroups.push({ kind: 'online', source: src, items: list, usedQuery: usedQ });
@@ -1464,7 +1478,7 @@
       const fetchBrowse = (qStr) => {
         const q = new URLSearchParams({ mode: state.onlineMode, page: String(state.onlinePage) });
         if (state.onlineMode === 'search') q.set('q', qStr);
-        return api(`/api/sources/${src.id}/browse?` + q, { signal: request.signal });
+        return api(`/api/sources/${src.id}/browse?` + q, { timeoutMs: 40000, signal: request.signal });
       };
       let res = await fetchBrowse(effectiveQuery);
       if (request.stale()) return;
@@ -1580,7 +1594,7 @@
     on('btn-offline-clear', 'onclick', () => { if (confirm('確定要清除所有 iPhone 離線快取章節與圖片嗎？')) clearOfflineCache(); });
     on('btn-backup-drive', 'onclick', async () => {
       toast('正在備份至 Google Drive (_Backup/)...');
-      try { state.backupStatus = (await api('/api/backup/now', { method: 'POST' })).status; renderSettings(); toast('✅ 已備份收藏與進度至 Google Drive！'); }
+      try { state.backupStatus = (await api('/api/backup/now', { timeoutMs: 55000, method: 'POST' })).status; renderSettings(); toast('✅ 已備份收藏與進度至 Google Drive！'); }
       catch (e) { toast('雲端備份失敗：' + e.message); }
     });
     on('btn-backup-download', 'onclick', () => { window.location.href = '/api/backup/download'; toast('正在下載備份 JSON...'); });
@@ -1611,7 +1625,7 @@
     }
     $('detail-body').innerHTML = '<div class="manga-loading">載入作品資訊與章節目錄中...</div>';
     try {
-      const data = await api(`/api/sources/${src.id}/detail?url=${encodeURIComponent(item.link)}`, { signal: request.signal });
+      const data = await api(`/api/sources/${src.id}/detail?url=${encodeURIComponent(item.link)}`, { timeoutMs: 40000, signal: request.signal });
       if (request.stale()) return;
       putBoundedMap(onlineDetailCache, cacheKey, { data, ts: Date.now() }, 20);
       state.detailData = data;
@@ -1820,7 +1834,7 @@
     $('manga-stage').innerHTML = '<div class="manga-loading">正在載入線上漫畫頁...</div>';
     show('manga-reader', true); updateMangaHudVisibility(); updateMangaModeLabel();
     try {
-      const data = await api(`/api/sources/${src.id}/pages?url=${encodeURIComponent(ch.url)}`, { signal: request.signal });
+      const data = await api(`/api/sources/${src.id}/pages?url=${encodeURIComponent(ch.url)}`, { timeoutMs: 70000, signal: request.signal });
       if (request.stale()) return;
       state.mangaPages = (data.pages || []).map((p, i) => ({ index: i, url: p.proxyUrl, strips: p.strips || 0 }));
       if (!state.mangaPages.length) { $('manga-stage').innerHTML = '<div class="manga-loading">本章節未解析到圖片</div>'; return; }
@@ -2346,7 +2360,7 @@
       if (!allowed.has(tag) || el.namespaceURI !== 'http://www.w3.org/1999/xhtml') { el.replaceWith(...el.childNodes); continue; }
       for (const attr of [...el.attributes]) {
         const name = attr.name;
-        if (name === 'class' || (tag === 'img' && ['alt', 'loading', 'decoding'].includes(name))) continue;
+        if (tag === 'img' && ['alt', 'loading', 'decoding'].includes(name)) continue;
         if ((tag === 'img' && name === 'src') || (tag === 'a' && name === 'href')) {
           const url = safeHttpUrl(attr.value);
           if (url) { el.setAttribute(name, url); if (tag === 'a') { el.setAttribute('target', '_blank'); el.setAttribute('rel', 'noopener noreferrer'); } continue; }
@@ -2416,10 +2430,19 @@
   }
   function openLightbox(src) { if (src && (safeHttpUrl(src) || src.startsWith('blob:'))) { $('lightbox-img').src = src; show('lightbox', true); } }
 
+  function trimChapterPositions(positions, currentChapter, max = 300) {
+    const keys = Object.keys(positions || {});
+    if (keys.length <= max) return positions;
+    const current = String(currentChapter);
+    keys.sort((a, b) => Number(b === current) - Number(a === current) || Number(b) - Number(a));
+    return Object.fromEntries(keys.slice(0, max).map(key => [key, positions[key]]));
+  }
+
   function scheduleSaveProgress(p) {
     const prev = state.progress[p.bookId] || {};
     const changedBookOrCh = !prev.updatedAt || prev.chapter !== p.chapter || prev.total !== p.total;
     const full = { ...prev, ...p, chapterPositions: { ...(prev.chapterPositions || {}), ...(p.chapterPositions || {}) }, updatedAt: new Date().toISOString() };
+    full.chapterPositions = trimChapterPositions(full.chapterPositions, full.chapter);
     state.progress[p.bookId] = full;
     if (changedBookOrCh) mergedMemo = null;
     saveLocalProgressMirror(false);
@@ -2435,19 +2458,33 @@
     for (const payload of pendingProgressPayload.values()) sendProgress(payload, useBeacon);
     pendingProgressPayload.clear();
   }
-  function sendProgress(payload, useBeacon) {
-    const body = JSON.stringify(payload);
+  function sendProgress(payload, useBeacon, keepalive = true) {
+    let body = JSON.stringify(payload);
+    const encoder = new TextEncoder();
+    for (const max of [100, 30, 1]) {
+      if (encoder.encode(body).length <= 60000) break;
+      body = JSON.stringify({ ...payload, chapterPositions: trimChapterPositions(payload.chapterPositions, payload.chapter, max) });
+    }
+    if (encoder.encode(body).length > 65536) {
+      console.warn('[progress] sync failed: payload exceeds 64 KiB');
+      return;
+    }
     if (useBeacon && navigator.sendBeacon) {
       try { if (navigator.sendBeacon('/api/progress', new Blob([body], { type: 'application/json' }))) return; } catch {}
     }
-    fetch('/api/progress', { method: 'POST', headers: { 'Content-Type': 'application/json', ...CSRF_HEADER }, body, keepalive: true }).catch(() => {});
+    fetch('/api/progress', { method: 'POST', headers: { 'Content-Type': 'application/json', ...CSRF_HEADER }, body, keepalive })
+      .then(res => {
+        if (!res.ok) console.warn('[progress] sync failed:', res.status);
+        if (res.status === 401) show('login-view', true);
+      })
+      .catch(err => console.warn('[progress] sync failed:', err));
   }
 
   // --- Drive Scan, Cloud Archive, PC Queue & Source Prefs Modals ---
   async function doDriveScan() {
     $('btn-drive-scan').classList.add('spinning');
     toast('正在掃描 Google Drive...');
-    try { const res = await api('/api/scan', { method: 'POST' }); await loadAll(); toast(`掃描完成！共找到 ${res.count} 本`); }
+    try { const res = await api('/api/scan', { timeoutMs: 130000, method: 'POST' }); await loadAll(); toast(`掃描完成！共找到 ${res.count} 本`); }
     catch (e) { toast('掃描失敗：' + e.message); await refreshStats(); }
     finally { $('btn-drive-scan').classList.remove('spinning'); }
   }
@@ -2693,7 +2730,7 @@
       if (!file) return;
       try {
         toast('正在還原備份資料...');
-        const res = await api('/api/backup/restore', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: await file.text() });
+        const res = await api('/api/backup/restore', { timeoutMs: 65000, method: 'POST', headers: { 'Content-Type': 'application/json' }, body: await file.text() });
         await loadAll(); toast(`✅ 已成功還原 ${res.restoredFiles} 個資料檔！`);
       } catch (err) { toast('還原失敗：' + err.message); }
     });
@@ -2703,7 +2740,7 @@
     on('btn-sources-repos', 'onclick', openReposModal);
     on('btn-sources-refresh', 'onclick', async () => {
       $('btn-sources-refresh').classList.add('spinning'); toast('正在更新腳本來源...');
-      try { const res = await api('/api/sources/refresh', { method: 'POST' }); state.sources = res.sources || []; rebuildSourceIndex(); renderSourcesHub(); toast(`已同步 ${res.count} 個來源！`); }
+      try { const res = await api('/api/sources/refresh', { timeoutMs: 55000, method: 'POST' }); state.sources = res.sources || []; rebuildSourceIndex(); renderSourcesHub(); toast(`已同步 ${res.count} 個來源！`); }
       catch (e) { toast('更新失敗：' + e.message); }
       finally { $('btn-sources-refresh').classList.remove('spinning'); }
     });
@@ -3172,16 +3209,12 @@
     const dur = Number.isFinite(el.duration) && el.duration > 0 ? Math.round(el.duration * 10) / 10 : 0;
     const prev = state.progress[book.id];
     // Shallow-clone chapterPositions so state.progress is never mutated in place.
-    const chapterPositions = { ...(prev?.chapterPositions || {}), [String(chapter)]: Math.floor(sec) };
+    const chapterPositions = trimChapterPositions({ ...(prev?.chapterPositions || {}), [String(chapter)]: Math.floor(sec) }, chapter);
     return { bookId: book.id, chapter, page: 0, total, scrollPct: dur > 0 ? Math.min(1, Math.max(0, sec / dur)) : 0, audioSec: sec, audioDuration: dur, chapterPositions, updatedAt: new Date().toISOString() };
   }
   function sendAudioProgressRemote(payload, { beacon = false } = {}) {
     if (!payload) return;
-    const body = JSON.stringify(payload);
-    if (beacon && typeof navigator.sendBeacon === 'function') {
-      try { if (navigator.sendBeacon('/api/progress', new Blob([body], { type: 'application/json' }))) return; } catch {}
-    }
-    fetch('/api/progress', { method: 'POST', credentials: 'same-origin', keepalive: Boolean(beacon), headers: { 'Content-Type': 'application/json', ...CSRF_HEADER }, body }).catch(() => {});
+    sendProgress(payload, beacon, Boolean(beacon));
   }
   function scheduleAudioProgressSave() {
     if (!audioState.book) return;

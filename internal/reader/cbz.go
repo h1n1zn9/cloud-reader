@@ -2,8 +2,8 @@ package reader
 
 import (
 	"archive/zip"
-	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 
@@ -26,7 +26,7 @@ func ListCBZPages(zc *ZipCache, book library.Book) ([]MangaPageInfo, []*zip.File
 	return pages, files, nil
 }
 
-// ReadZipFileBytes reads a ZIP entry into memory with exact pre-allocation when size is known.
+// ReadZipFileBytes reads a ZIP entry into memory.
 func ReadZipFileBytes(f *zip.File, maxBytes int64) ([]byte, string, error) {
 	return (*CachedArchive)(nil).ReadEntryBytes(context.Background(), f, maxBytes)
 }
@@ -41,15 +41,11 @@ func (a *CachedArchive) ReadEntryBytes(ctx context.Context, f *zip.File, maxByte
 	if maxBytes <= 0 {
 		maxBytes = 32 << 20
 	}
-	initCap := int64(4096)
-	if f.UncompressedSize64 > 0 && f.UncompressedSize64 <= uint64(maxBytes) {
-		initCap = int64(f.UncompressedSize64)
-	}
-	buf := bytes.NewBuffer(make([]byte, 0, initCap))
-	if _, err := io.Copy(buf, io.LimitReader(rc, maxBytes)); err != nil {
+	data, err := ReadAllWithLimit(rc, maxBytes)
+	if err != nil {
 		return nil, "", fmt.Errorf("read zip entry %s: %w", f.Name, err)
 	}
-	return buf.Bytes(), ContentTypeForName(f.Name), nil
+	return data, ContentTypeForName(f.Name), nil
 }
 
 // OpenZipFileStream opens a streaming reader for a ZIP entry so HTTP handlers can
@@ -65,4 +61,18 @@ func (a *CachedArchive) OpenEntryStream(ctx context.Context, f *zip.File) (io.Re
 	}
 	size := int64(f.UncompressedSize64)
 	return rc, ContentTypeForName(f.Name), size, nil
+}
+
+var ErrTooLarge = errors.New("content exceeds size limit")
+
+// ReadAllWithLimit returns no partial data on overflow.
+func ReadAllWithLimit(r io.Reader, limit int64) ([]byte, error) {
+	b, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if int64(len(b)) > limit {
+		return nil, fmt.Errorf("%w (%d bytes)", ErrTooLarge, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return b, nil
 }

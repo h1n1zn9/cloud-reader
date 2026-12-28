@@ -11,6 +11,9 @@ CloudReader — 本機 book/ 資料夾自動匯入引擎（TXT -> 帶封面與�
 import argparse
 import base64
 import html
+import http.client
+import ipaddress
+import socket
 import json
 import mimetypes
 import os
@@ -44,11 +47,28 @@ cn_to_int = cr_common.cn_to_int
 
 
 def decode_text_bytes(raw):
-    for enc in ("utf-8-sig", "utf-16", "gb18030", "big5", "utf-8"):
+    encodings = ["utf-8", "gb18030", "big5"]
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        encodings.insert(0, "utf-16")
+    elif raw.startswith(b"\xef\xbb\xbf"):
+        encodings.insert(0, "utf-8-sig")
+
+    # Both legacy codecs accept many of the same byte pairs. Sample prose
+    # to distinguish them, keeping GB18030 as the tie breaker.
+    common = "的一是在不了有和人這这中大為为上個个我以要他時时來来用們们生到作地於于出就分對对成會会可主發发年動动同工也能下過过子說说國国文中文測試测试繁體体簡简編碼编码輕小說章节章節書书你好世界台灣臺灣漢字內容内容段落第天氣龍門風"
+    best = None
+    for enc in encodings:
         try:
-            return raw.decode(enc), enc
-        except Exception:
+            decoded = raw.decode(enc)
+        except UnicodeDecodeError:
             continue
+        if enc.startswith("utf"):
+            return decoded, enc
+        score = sum(c in common for c in decoded[:4096])
+        if best is None or score > best[0]:
+            best = score, decoded, enc
+    if best:
+        return best[1], best[2]
     return raw.decode("utf-8", errors="replace"), "utf-8-fallback"
 
 
@@ -229,18 +249,85 @@ def parse_txt_novel(raw_text, fallback_stem):
     }
 
 
+MAX_IMAGE_BYTES = 15 * 1024 * 1024
+
+
+def image_addresses(url):
+    parsed = urllib.parse.urlsplit(url)
+    if (parsed.scheme not in ("http", "https") or not parsed.hostname
+            or parsed.username is not None or "%" in parsed.netloc or "\\" in parsed.netloc):
+        raise ValueError("Invalid image URL")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    addresses = []
+    for _, _, _, _, sockaddr in socket.getaddrinfo(parsed.hostname, port, type=socket.SOCK_STREAM):
+        ip = ipaddress.ip_address(sockaddr[0])
+        ip = getattr(ip, "ipv4_mapped", None) or ip
+        if (not ip.is_global or ip.is_multicast or ip.is_reserved or ip.is_loopback
+                or ip.is_link_local or ip.is_unspecified or ip.is_private or getattr(ip, "is_site_local", False)):
+            raise ValueError("Non-public image address")
+        addresses.append((str(ip), port))
+    if not addresses:
+        raise ValueError("No image addresses")
+    return addresses
+
+
+class ImageRedirect(urllib.request.HTTPRedirectHandler):
+    max_redirections = 5
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        addresses = image_addresses(newurl)
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is not None:
+            redirected.image_addresses = addresses
+        return redirected
+
+
+def image_connection(cls, addresses):
+    # Pin validated addresses while preserving the original Host and TLS SNI.
+    def connect(address, timeout, source_address):
+        for endpoint in addresses:
+            try:
+                return socket.create_connection(endpoint, timeout, source_address)
+            except OSError as exc:
+                last_error = exc
+        raise last_error
+
+    def factory(*args, **kwargs):
+        connection = cls(*args, **kwargs)
+        connection._create_connection = connect
+        return connection
+
+    return factory
+
+
+class ImageHTTP(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(image_connection(http.client.HTTPConnection, req.image_addresses), req)
+
+
+class ImageHTTPS(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(image_connection(http.client.HTTPSConnection, req.image_addresses), req)
+
+
 def fetch_url_bytes(url, referer="", timeout=20):
     headers = {"User-Agent": DEFAULT_UA}
     if referer:
         headers["Referer"] = referer
+    addresses = image_addresses(url)
     req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    req.image_addresses = addresses
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), ImageRedirect(), ImageHTTP(), ImageHTTPS())
+    with opener.open(req, timeout=timeout) as resp:
         if resp.status != 200:
             raise RuntimeError(f"HTTP {resp.status}")
-        data = resp.read(15 * 1024 * 1024)
-        ct = (resp.headers.get("Content-Type") or "image/jpeg").split(";")[0].strip().lower()
-        if not ct.startswith("image/"):
-            ct = mimetypes.guess_type(url)[0] or "image/jpeg"
+        ct = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if not ct.startswith("image/") or ct == "image/":
+            raise ValueError("Invalid image Content-Type")
+        data = resp.read(MAX_IMAGE_BYTES + 1)
+        if len(data) > MAX_IMAGE_BYTES:
+            raise ValueError("Image too large")
         return data, ct
 
 
@@ -566,7 +653,10 @@ def trigger_remote_scan(env):
     remote = (env.get("REMOTE_SERVER_URL") or "").strip().rstrip("/")
     if not remote:
         return
-    secret = env.get("PC_WORKER_SECRET") or env.get("GDRIVE_UPLOAD_SECRET") or env.get("APP_PASSWORD") or ""
+    secret = env.get("PC_WORKER_SECRET", "").strip()
+    if not secret:
+        print("  [WARN] 未設定 PC_WORKER_SECRET，跳過遠端 /api/scan", flush=True)
+        return
     try:
         cr_common.api_json(remote, "/api/scan", method="POST", payload={}, secret=secret, timeout=30)
         print(f"  [Remote] ✅ 已通知 {remote} 立即重掃 Google Drive 書庫！", flush=True)

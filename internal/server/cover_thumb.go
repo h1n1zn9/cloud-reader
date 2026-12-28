@@ -30,11 +30,6 @@ func makeCoverThumbnail(data []byte, contentType string) ([]byte, string) {
 	if e != nil || cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > 12000 || cfg.Height > 12000 || cfg.Width*cfg.Height > 25000000 || (format == "jpeg" && cfg.Width <= maxW && len(data) <= 128<<10) {
 		return data, contentType
 	}
-	coverThumbSem <- struct{}{}
-	defer func() {
-		<-coverThumbSem
-	}()
-
 	src, _, err := image.Decode(bytes.NewReader(data))
 	if err != nil {
 		return data, contentType
