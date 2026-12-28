@@ -249,7 +249,7 @@
       const res = await fetch(path, { ...opts, method, headers, signal: controller.signal });
       if (res.status === 401) {
         clearPrivateSwCaches().catch(() => {});
-        show('login-view', true);
+        resetPrivateUI();
         throw new Error('unauthorized');
       }
       const text = await res.text();
@@ -292,6 +292,14 @@
         ctrl.postMessage(msg, [ch.port2]);
       } catch { finish(null); }
     });
+  }
+  function resetPrivateUI() {
+    state.books = []; state.favorites = []; state.progress = {}; state.profile = null;
+    state.driveDetailSeries = null; state.novelHomeSeries = null; state.novelHomeBook = null;
+    rebuildBookIndex(); rebuildFavIndex();
+    ['online-detail', 'novel-home', 'manga-reader', 'novel-reader', 'modal-overlay', 'lightbox'].forEach((id) => show(id, false));
+    show('login-view', true);
+    renderActiveTab();
   }
   async function clearPrivateSwCaches() {
     clearPrivateMemoryCaches();
@@ -641,7 +649,7 @@
       state.passwordRequired = Boolean(boot.passwordRequired);
       if (boot.passwordRequired && !boot.authenticated) {
         await clearPrivateSwCaches();
-        show('login-view', true);
+        resetPrivateUI();
         if ($('shelf-subtitle')) $('shelf-subtitle').textContent = '請先輸入密碼解鎖';
         return;
       }
@@ -662,12 +670,7 @@
     try { await api('/api/auth/logout', { method: 'POST' }); } catch {}
     if (audioState.book) stopAndCloseAudio();
     await clearPrivateSwCaches();
-    state.books = []; state.favorites = []; state.progress = {}; state.profile = null;
-    state.driveDetailSeries = null; state.novelHomeSeries = null; state.novelHomeBook = null;
-    rebuildBookIndex(); rebuildFavIndex();
-    ['online-detail', 'novel-home', 'manga-reader', 'novel-reader', 'modal-overlay', 'lightbox'].forEach((id) => show(id, false));
-    show('login-view', true);
-    renderActiveTab();
+    resetPrivateUI();
     toast('已登出並清除裝置私密快取');
   }
   async function loadAll() {
