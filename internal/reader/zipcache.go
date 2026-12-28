@@ -19,6 +19,8 @@ import (
 	"cloud-reader/internal/library"
 )
 
+const maxZipEntries = 10000
+const maxZipEntryBytes = 64 << 20
 const maxOpenZips = 6 // ~9 MB peak RAM across open Range ZIP central directories
 
 // StreamBufPool provides reusable 32 KB buffers for zero-allocation binary streaming.
@@ -49,7 +51,10 @@ type CachedArchive struct {
 	cbzFiles []*zip.File
 }
 
-func newCachedArchive(key string, zr *zip.Reader, closer io.Closer) *CachedArchive {
+func newCachedArchive(key string, zr *zip.Reader, closer io.Closer) (*CachedArchive, error) {
+	if len(zr.File) > maxZipEntries {
+		return nil, fmt.Errorf("ZIP exceeds %d entries", maxZipEntries)
+	}
 	n := len(zr.File)
 	exact := make(map[string]*zip.File, n)
 	lower := make(map[string]*zip.File, n)
@@ -69,7 +74,7 @@ func newCachedArchive(key string, zr *zip.Reader, closer io.Closer) *CachedArchi
 		closer:   closer,
 		exactMap: exact,
 		lowerMap: lower,
-	}
+	}, nil
 }
 
 func normalizeZipPath(p string) string {
@@ -226,7 +231,10 @@ func (c *ZipCache) OpenArchive(book library.Book) (*CachedArchive, error) {
 
 	var arch *CachedArchive
 	if err == nil {
-		arch = newCachedArchive(key, zr, closer)
+		arch, err = newCachedArchive(key, zr, closer)
+		if err != nil && closer != nil {
+			closer.Close()
+		}
 	}
 
 	c.mu.Lock()
@@ -360,6 +368,9 @@ func (a *CachedArchive) openEntry(ctx context.Context, f *zip.File) (io.ReadClos
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if f.UncompressedSize64 > maxZipEntryBytes {
+		return nil, fmt.Errorf("ZIP entry %q exceeds %d bytes: %w", f.Name, maxZipEntryBytes, ErrTooLarge)
+	}
 	if a != nil && a.drive != nil && f.CompressedSize64 > 65536 && f.CompressedSize64 <= uint64(a.size) && f.Flags&1 == 0 && (f.Method == zip.Store || f.Method == zip.Deflate) {
 		n := int64(f.CompressedSize64)
 		if off, err := f.DataOffset(); err == nil && off >= 0 && off <= a.size-n {
@@ -386,7 +397,11 @@ func (a *CachedArchive) openEntry(ctx context.Context, f *zip.File) (io.ReadClos
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	return f.Open()
+	rc, err := f.Open()
+	if err != nil {
+		return nil, err
+	}
+	return &entryStream{&boundedEntry{rc, maxZipEntryBytes}, rc.Close}, nil
 }
 
 type checkedEntry struct {
@@ -396,6 +411,12 @@ type checkedEntry struct {
 }
 
 func (e *checkedEntry) Read(p []byte) (int, error) {
+	if e.left > maxZipEntryBytes {
+		return 0, fmt.Errorf("ZIP entry exceeds %d bytes", maxZipEntryBytes)
+	}
+	if e.left == 0 && len(p) > 1 {
+		p = p[:1]
+	}
 	if uint64(len(p)) > e.left && e.left > 0 {
 		p = p[:e.left]
 	}
@@ -441,4 +462,23 @@ func (r *localReader) ReadAt(p []byte, off int64) (int, error) {
 		return 0, zip.ErrFormat
 	}
 	return f.ReadAt(p, off)
+}
+
+type boundedEntry struct {
+	src  io.Reader
+	left int64
+}
+
+func (r *boundedEntry) Read(p []byte) (int, error) {
+	if r.left == 0 && len(p) > 0 {
+		var probe [1]byte
+		n, err := r.src.Read(probe[:])
+		if n > 0 {
+			return 0, ErrTooLarge
+		}
+		return 0, err
+	}
+	n, err := r.src.Read(p[:min(int64(len(p)), r.left)])
+	r.left -= int64(n)
+	return n, err
 }

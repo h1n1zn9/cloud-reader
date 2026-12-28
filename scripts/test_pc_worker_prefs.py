@@ -1,11 +1,22 @@
 import importlib.util
 import os
 import unittest
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location(
     "pc_worker", os.path.join(os.path.dirname(__file__), "pc-download-worker.py"))
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
+
+
+class ReportTest(unittest.TestCase):
+    def test_report_includes_claim_token(self):
+        with patch.object(mod, "api_json") as post:
+            task = {"id": "pc-1", "claimToken": "current"}
+            mod.report_progress("https://remote", "s", task, "running", 1, 2, "progress")
+            payload = post.call_args.kwargs["payload"]
+            self.assertEqual(payload["id"], task["id"])
+            self.assertEqual(payload["claimToken"], task["claimToken"])
 
 
 class SyncPrefsTest(unittest.TestCase):

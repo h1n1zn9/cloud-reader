@@ -13,35 +13,38 @@ import (
 	"cloud-reader/internal/pcqueue"
 )
 
-func (s *Server) hasValidWorkerSecret(r *http.Request) bool {
-	want := strings.TrimSpace(s.cfg.PCWorkerSecret)
-	if want == "" {
-		return false
+type verifiedWorkerKey struct{}
+
+func workerSecretFromHeader(r *http.Request) string {
+	if got := strings.TrimSpace(r.Header.Get("X-Worker-Secret")); got != "" {
+		return got
 	}
-	got := strings.TrimSpace(r.Header.Get("X-Worker-Secret"))
-	if got == "" {
-		got = strings.TrimSpace(r.URL.Query().Get("secret"))
+	auth := strings.TrimSpace(r.Header.Get("Authorization"))
+	if strings.HasPrefix(strings.ToLower(auth), "bearer ") {
+		return strings.TrimSpace(auth[7:])
 	}
-	if got == "" {
-		auth := strings.TrimSpace(r.Header.Get("Authorization"))
-		if strings.HasPrefix(strings.ToLower(auth), "bearer ") {
-			got = strings.TrimSpace(auth[7:])
-		}
-	}
-	return subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1
+	return ""
 }
 
-func (s *Server) isWorkerAuthorized(r *http.Request) bool {
-	if s.isAuthed(r) || s.hasValidWorkerSecret(r) {
-		return true
+func (s *Server) hasValidWorkerSecret(r *http.Request) bool {
+	want := strings.TrimSpace(s.cfg.PCWorkerSecret)
+	return want != "" && subtle.ConstantTimeCompare([]byte(workerSecretFromHeader(r)), []byte(want)) == 1
+}
+
+func (s *Server) workerAuthStatus(r *http.Request) int {
+	if s.isAuthed(r) || r.Context().Value(verifiedWorkerKey{}) == true {
+		return http.StatusOK
 	}
-	return strings.TrimSpace(s.cfg.PCWorkerSecret) == "" && s.cfg.AppPassword == ""
+	if strings.TrimSpace(s.cfg.PCWorkerSecret) == "" || workerSecretFromHeader(r) == "" {
+		return http.StatusUnauthorized
+	}
+	return checkCredential(r, &s.workerMu, &s.workerFailures, func() bool { return s.hasValidWorkerSecret(r) })
 }
 
 func (s *Server) requireAuthOrWorker(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !s.isWorkerAuthorized(r) {
-			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+		if status := s.workerAuthStatus(r); status != http.StatusOK {
+			writeJSON(w, status, map[string]string{"error": http.StatusText(status)})
 			return
 		}
 		next(w, r)
@@ -118,6 +121,7 @@ func (s *Server) handlePCQueueReport(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		ID           string                 `json:"id"`
+		ClaimToken   string                 `json:"claimToken"`
 		Status       string                 `json:"status"`
 		Done         int                    `json:"done"`
 		Total        int                    `json:"total"`
@@ -132,9 +136,16 @@ func (s *Server) handlePCQueueReport(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json"})
 		return
 	}
-	task, err := s.pcQueue.ReportWithStats(req.ID, req.Status, req.Done, req.Total, req.Cursor, req.Message, req.Error, req.BookName, pcqueue.ReportStats{Image: req.ImageStats, Chapter: req.ChapterStats})
+	task, err := s.pcQueue.ReportWithStats(req.ID, req.Status, req.Done, req.Total, req.Cursor, req.Message, req.Error, req.BookName, pcqueue.ReportStats{ClaimToken: req.ClaimToken, Image: req.ImageStats, Chapter: req.ChapterStats})
 	if err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+		code := http.StatusNotFound
+		switch err {
+		case pcqueue.ErrConflict:
+			code = http.StatusConflict
+		case pcqueue.ErrStatus:
+			code = http.StatusBadRequest
+		}
+		writeJSON(w, code, map[string]any{"error": err.Error()})
 		return
 	}
 	// When PC finishes uploading to Google Drive, automatically rescan Drive so iPhone sees the book immediately!

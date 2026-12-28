@@ -1,3 +1,8 @@
+import hashlib
+import hmac
+from pathlib import Path
+import re
+import tempfile
 import os
 import platform
 import shutil
@@ -20,54 +25,78 @@ if not os.environ.get("PORT") and os.environ.get("SERVER_PORT"):
     os.environ["PORT"] = os.environ["SERVER_PORT"]
 
 
+MAX_NODE_ARCHIVE_BYTES = 100 * 1024 * 1024
+MAX_SHASUM_BYTES = 256 * 1024
+
+
+def parse_shasum(text, filename):
+    for line in text.splitlines():
+        fields = line.split(maxsplit=1)
+        if len(fields) == 2 and fields[1] == filename and re.fullmatch(r"[a-fA-F0-9]{64}", fields[0]):
+            return fields[0].lower()
+    raise ValueError("Missing or invalid SHA-256 for " + filename)
+
+
+def download_and_verify(url, destination, expected, max_bytes=MAX_NODE_ARCHIVE_BYTES):
+    digest = hashlib.sha256()
+    size = 0
+    with tempfile.TemporaryDirectory(dir=Path(destination).parent) as staging:
+        partial = Path(staging) / "archive"
+        with urllib.request.urlopen(url, timeout=60) as response, partial.open("wb") as out:
+            while chunk := response.read(256 * 1024):
+                size += len(chunk)
+                if size > max_bytes:
+                    raise ValueError("Node archive too large")
+                digest.update(chunk)
+                out.write(chunk)
+        if not hmac.compare_digest(digest.hexdigest(), expected):
+            raise ValueError("Node SHA-256 mismatch")
+        os.replace(partial, destination)
+
+
 def ensure_portable_node():
-    """If container is Python-only (no system node), fetch ONLY bin/node once for online JS plugins."""
-    runner_file = os.path.join(BASE_DIR, "plugin-runner", "runner.mjs")
-    if not os.path.exists(runner_file):
+    if not (Path(BASE_DIR) / "plugin-runner" / "runner.mjs").exists():
         return
-    if shutil.which("node"):
+    directory = Path(BIN_DIR)
+    node = directory / "node"
+    marker = directory / "node.version"
+    # PATH already includes BIN_DIR, so check managed installations first.
+    if not node.exists() and shutil.which("node"):
         return
-
-    os.makedirs(BIN_DIR, exist_ok=True)
-    node_dst = os.path.join(BIN_DIR, "node")
-    if os.path.exists(node_dst):
-        return
-
-    node_arch = "arm64" if is_arm64 else "x64"
-    url = f"https://nodejs.org/dist/v22.14.0/node-v22.14.0-linux-{node_arch}.tar.gz"
-    tmp_tgz = os.path.join(BIN_DIR, "node.tar.gz")
-    tmp_node = node_dst + ".tmp"
-    print(f"[Boot] 偵測到純 Python 容器，初次自動下載輕量版 Node ({node_arch}) 供線上來源使用...", flush=True)
+    version = os.environ.get("NODE_VERSION", "v22.14.0")
     try:
-        with urllib.request.urlopen(url, timeout=60) as response, open(tmp_tgz, "wb") as out:
-            shutil.copyfileobj(response, out, length=256 * 1024)
-        # Stream-extract ONLY bin/node (gzip uses <2MB RAM)
-        with tarfile.open(tmp_tgz, "r:gz") as tf:
-            for member in tf:
-                if member.name.endswith("/bin/node") and member.isfile():
-                    src = tf.extractfile(member)
-                    if src is not None:
-                        with src, open(tmp_node, "wb") as out:
-                            shutil.copyfileobj(src, out, length=256 * 1024)
-                        os.chmod(tmp_node, 0o755)
-                        os.replace(tmp_node, node_dst)
-                    break
-        if os.path.exists(node_dst):
-            print("[Boot] ✅ 獨立版 Node 已就緒 (./bin/node)", flush=True)
-        else:
-            print("[Boot] ⚠️ 未找到 bin/node，線上來源將暫停，Google Drive 仍正常運作", flush=True)
+        if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", version):
+            raise ValueError("Invalid NODE_VERSION")
+        if node.is_file() and marker.is_file() and marker.read_bytes().strip() == version.encode():
+            return
+        directory.mkdir(exist_ok=True)
+        arch = "arm64" if is_arm64 else "x64"
+        root = f"node-{version}-linux-{arch}"
+        filename = root + ".tar.gz"
+        base = f"https://nodejs.org/dist/{version}/"
+        with urllib.request.urlopen(base + "SHASUMS256.txt", timeout=20) as response:
+            manifest = response.read(MAX_SHASUM_BYTES + 1)
+        if len(manifest) > MAX_SHASUM_BYTES:
+            raise ValueError("Node checksum list too large")
+        expected = parse_shasum(manifest.decode("ascii"), filename)
+        with tempfile.TemporaryDirectory(dir=directory) as staging:
+            archive = Path(staging) / filename
+            binary = Path(staging) / "node"
+            stamp = Path(staging) / "node.version"
+            download_and_verify(base + filename, archive, expected)
+            with tarfile.open(archive, "r:gz") as tf:
+                member = tf.getmember(root + "/bin/node")
+                if not member.isfile() or not member.size:
+                    raise ValueError("Invalid Node executable")
+                with tf.extractfile(member) as src, binary.open("wb") as out:
+                    shutil.copyfileobj(src, out, length=256 * 1024)
+            binary.chmod(0o755)
+            stamp.write_bytes(version.encode())
+            os.replace(binary, node)
+            os.replace(stamp, marker)
+        print(f"[Boot] Node {version} 已就緒", flush=True)
     except Exception as e:
-        print(f"[Boot] ⚠️ 自動下載 Node 失敗 ({e})，Google Drive 書庫仍可正常運作", flush=True)
-    finally:
-        try:
-            os.remove(tmp_node)
-        except FileNotFoundError:
-            pass
-        if os.path.exists(tmp_tgz):
-            try:
-                os.remove(tmp_tgz)
-            except OSError:
-                pass
+        print(f"[Boot] 自動下載 Node 失敗 ({e})，Google Drive 書庫仍可正常運作", flush=True)
 
 
 def main():

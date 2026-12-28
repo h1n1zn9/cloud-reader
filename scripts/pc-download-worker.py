@@ -6,7 +6,7 @@ CloudReader — 家用電腦高速下載 Worker（支援遠端 POST 派單 + 本
   1. 在手機打開 CloudReader，點任一本書的「☁️ 爬進雲端 → 🖥️ 派給家裡電腦高速下載」
      或直接送一個 HTTP POST 到：
        POST https://your-cloudreader.ts.net/api/pc-queue/enqueue
-       Header: X-Worker-Secret: <你的 GDRIVE_UPLOAD_SECRET>
+       Header: X-Worker-Secret: <獨立設定的 PC_WORKER_SECRET>
        Body:   {"url": "https://tw.linovelib.com/novel/2979.html", "format": "epub"}
   2. 電腦保持執行 start-pc-worker.bat，每 5 秒自動接單、用台灣家用 IP 下載並整理上傳至 Google Drive！
   3. 上傳完成後自動通知美國伺服器重掃書庫，iPhone 立刻能讀。
@@ -149,7 +149,7 @@ def is_rate_limit_error(msg):
     )
 
 
-def report_progress(origin_url, secret, task_id, status, done, total, message, error="", book_name="", cursor=0, job=None):
+def report_progress(origin_url, secret, task, status, done, total, message, error="", book_name="", cursor=0, job=None):
     payload_extra = {}
     if job:
         if job.get("imageStats"):
@@ -158,7 +158,8 @@ def report_progress(origin_url, secret, task_id, status, done, total, message, e
             payload_extra["chapterStats"] = job["chapterStats"]
     try:
         api_json(origin_url, "/api/pc-queue/report", method="POST", secret=secret, payload={
-            "id": task_id,
+            "id": task["id"],
+            "claimToken": task.get("claimToken", ""),
             "status": status,
             "done": done,
             "total": total,
@@ -193,7 +194,7 @@ def execute_task(local_url, origin_url, secret, task):
         _execute_task(local_url, origin_url, secret, task)
     except Exception as exc:
         print(f"[Worker] 任務失敗: {exc}", flush=True)
-        report_progress(origin_url, secret, task["id"], "error", task.get("done", 0),
+        report_progress(origin_url, secret, task, "error", task.get("done", 0),
                         task.get("total", 0), "執行任務失敗", str(exc), book_name=task.get("bookName", ""))
 
 
@@ -219,14 +220,14 @@ def _execute_task(local_url, origin_url, secret, task):
         if source_id == 0:
             msg = f"無法從網址自動辨識來源：{link}"
             print(f"       ❌ {msg}", flush=True)
-            report_progress(origin_url, secret, task_id, "error", 0, 0, "來源辨識失敗", msg)
+            report_progress(origin_url, secret, task, "error", 0, 0, "來源辨識失敗", msg)
             return
 
     if re.fullmatch(r"\d+", link) and source_id == 1827634460:
         link = f"https://tw.linovelib.com/novel/{link}.html"
 
     if not chapters:
-        report_progress(origin_url, secret, task_id, "running", 0, 0, "電腦正在讀取作品目錄...")
+        report_progress(origin_url, secret, task, "running", 0, 0, "電腦正在讀取作品目錄...")
         det = None
         last_err = ""
         for det_try in range(6):
@@ -242,18 +243,18 @@ def _execute_task(local_url, origin_url, secret, task):
                     wait_sec = 300 + det_try * 120
                     msg = f"讀取目錄遇限流，冷卻 {wait_sec // 60} 分鐘後自動重試 ({det_try + 1}/5)..."
                     print(f"       ⚠️ {msg}", flush=True)
-                    report_progress(origin_url, secret, task_id, "running", 0, 0, msg, book_name=book_name)
+                    report_progress(origin_url, secret, task, "running", 0, 0, msg, book_name=book_name)
                     sleep_interruptible(wait_sec, msg)
                     continue
                 break
         if not det:
             msg = f"讀取目錄失敗: {last_err}"
             print(f"       ❌ {msg}", flush=True)
-            report_progress(origin_url, secret, task_id, "error", 0, 0, "讀取目錄失敗", msg)
+            report_progress(origin_url, secret, task, "error", 0, 0, "讀取目錄失敗", msg)
             return
         raw_chs = list(reversed(det.get("chapters") or []))
         if not raw_chs:
-            report_progress(origin_url, secret, task_id, "error", 0, 0, "找不到章節目錄", "目錄為空")
+            report_progress(origin_url, secret, task, "error", 0, 0, "找不到章節目錄", "目錄為空")
             return
         book_name = det.get("name") or book_name
         author = det.get("author") or author
@@ -283,7 +284,7 @@ def _execute_task(local_url, origin_url, secret, task):
 
     resume_note = f"（自第 {cursor} 章續傳）" if cursor > start_from else ""
     vol_note = "（依分卷一集一集打包）" if has_volumes else ""
-    report_progress(origin_url, secret, task_id, "running", completed, target_count, f"準備抓取第 {start_from}~{end_at} 章{vol_note}{resume_note}", book_name=book_name, cursor=cursor)
+    report_progress(origin_url, secret, task, "running", completed, target_count, f"準備抓取第 {start_from}~{end_at} 章{vol_note}{resume_note}", book_name=book_name, cursor=cursor)
 
     while cursor <= end_at and not STOP_REQUESTED:
         if need_probe and cursor - 1 < len(chapters):
@@ -293,13 +294,13 @@ def _execute_task(local_url, origin_url, secret, task):
                 rate_retries += 1
                 max_rate = len(rate_cooldowns)
                 if rate_retries > max_rate:
-                    report_progress(origin_url, secret, task_id, "error", completed, target_count, "站方長時間限流，請稍後重派或切換網路 IP", probe_err, book_name=book_name, cursor=cursor)
+                    report_progress(origin_url, secret, task, "error", completed, target_count, "站方長時間限流，請稍後重派或切換網路 IP", probe_err, book_name=book_name, cursor=cursor)
                     return
                 wait_sec = rate_cooldowns[rate_retries - 1]
                 mins = wait_sec // 60
                 print(f"       ⏳ 探針回報仍在冷卻中，直接續等 {mins} 分鐘（不浪費重試請求）...", flush=True)
-                report_progress(origin_url, secret, task_id, "running", completed, target_count, f"站方 IP 仍在冷卻，{mins} 分鐘後再次輕量探測 ({rate_retries}/{max_rate})...", book_name=book_name, cursor=cursor)
-                sleep_interruptible(wait_sec, f"探針冷卻 {mins} 分鐘", tick_cb=lambda rem, r=rate_retries, m=max_rate: report_progress(origin_url, secret, task_id, "running", completed, target_count, f"站方 IP 冷卻中：剩餘約 {max(1, rem // 60)} 分鐘後探測 ({r}/{m})...", book_name=book_name, cursor=cursor))
+                report_progress(origin_url, secret, task, "running", completed, target_count, f"站方 IP 仍在冷卻，{mins} 分鐘後再次輕量探測 ({rate_retries}/{max_rate})...", book_name=book_name, cursor=cursor)
+                sleep_interruptible(wait_sec, f"探針冷卻 {mins} 分鐘", tick_cb=lambda rem, r=rate_retries, m=max_rate: report_progress(origin_url, secret, task, "running", completed, target_count, f"站方 IP 冷卻中：剩餘約 {max(1, rem // 60)} 分鐘後探測 ({r}/{m})...", book_name=book_name, cursor=cursor))
                 continue
             print("       ✅ 探針通過！恢復高速下載...", flush=True)
             need_probe = False
@@ -350,7 +351,7 @@ def _execute_task(local_url, origin_url, secret, task):
                 payload["volumeLabel"] = cur_vol_label
             res = api_json(local_url, "/api/archive/start", method="POST", payload=payload, timeout=30)
         except Exception as e:
-            report_progress(origin_url, secret, task_id, "error", completed, target_count, "啟動下載失敗", str(e), book_name=book_name)
+            report_progress(origin_url, secret, task, "error", completed, target_count, "啟動下載失敗", str(e), book_name=book_name)
             return
 
         job_id = res["job"]["id"]
@@ -367,7 +368,7 @@ def _execute_task(local_url, origin_url, secret, task):
             except Exception as exc:
                 failures += 1
                 if failures > 5:
-                    report_progress(origin_url, secret, task_id, "error", completed, target_count,
+                    report_progress(origin_url, secret, task, "error", completed, target_count,
                                     "本機任務輪詢失敗", str(exc), book_name=book_name)
                     return
                 print(f"[Local] 輪詢重試 {failures}/5: {exc}", flush=True)
@@ -376,13 +377,13 @@ def _execute_task(local_url, origin_url, secret, task):
             msg = f"{batch_desc}：{job.get('message') or job.get('status')}"
             if msg != last_line:
                 print(f"       [{cur_done}/{target_count}] {msg}", flush=True)
-                report_progress(origin_url, secret, task_id, "running", cur_done, target_count, msg, book_name=book_name, job=job)
+                report_progress(origin_url, secret, task, "running", cur_done, target_count, msg, book_name=book_name, job=job)
                 last_line = msg
             if job.get("status") in ("done", "error"):
                 break
 
         if STOP_REQUESTED:
-            report_progress(origin_url, secret, task_id, "error", completed, target_count, "電腦 Worker 已手動中斷", "stopped by user", book_name=book_name)
+            report_progress(origin_url, secret, task, "error", completed, target_count, "電腦 Worker 已手動中斷", "stopped by user", book_name=book_name)
             return
 
         if job and job.get("status") == "done":
@@ -400,11 +401,11 @@ def _execute_task(local_url, origin_url, secret, task):
                 rate_retries = 0
                 need_probe = True
                 wait_sec = 420
-                report_progress(origin_url, secret, task_id, "running", completed, target_count, f"遇限流止損，已傳至第 {cursor-1} 章，冷卻 {wait_sec // 60} 分鐘後自動續抓...", book_name=book_name, cursor=cursor)
+                report_progress(origin_url, secret, task, "running", completed, target_count, f"遇限流止損，已傳至第 {cursor-1} 章，冷卻 {wait_sec // 60} 分鐘後自動續抓...", book_name=book_name, cursor=cursor)
                 sleep_interruptible(
                     wait_sec,
                     f"站方限流自動冷卻 {wait_sec // 60} 分鐘",
-                    tick_cb=lambda rem: report_progress(origin_url, secret, task_id, "running", completed, target_count, f"站方 IP 冷卻倒數：剩餘約 {max(1, rem // 60)} 分鐘後從第 {cursor} 章續抓...", book_name=book_name, cursor=cursor),
+                    tick_cb=lambda rem: report_progress(origin_url, secret, task, "running", completed, target_count, f"站方 IP 冷卻倒數：剩餘約 {max(1, rem // 60)} 分鐘後從第 {cursor} 章續抓...", book_name=book_name, cursor=cursor),
                 )
                 continue
 
@@ -414,7 +415,7 @@ def _execute_task(local_url, origin_url, secret, task):
             rate_retries = 0
             need_probe = False
             if cursor <= end_at:
-                report_progress(origin_url, secret, task_id, "running", completed, target_count, f"已完成至第 {cursor-1} 章，短暫暫停後繼續下一批...", book_name=book_name, cursor=cursor)
+                report_progress(origin_url, secret, task, "running", completed, target_count, f"已完成至第 {cursor-1} 章，短暫暫停後繼續下一批...", book_name=book_name, cursor=cursor)
                 sleep_interruptible(15, "批次間禮貌間隔")
         else:
             err_msg = (job.get("error") or job.get("message")) if job else "unknown error"
@@ -424,27 +425,27 @@ def _execute_task(local_url, origin_url, secret, task):
                 max_rate = len(rate_cooldowns)
                 print(f"       ⚠️ 遇站方 IP 限流 ({rate_retries}/{max_rate}): {err_msg}", flush=True)
                 if rate_retries > max_rate:
-                    report_progress(origin_url, secret, task_id, "error", completed, target_count, "站方長時間限流，請稍後重派或切換網路 IP", err_msg, book_name=book_name, cursor=cursor)
+                    report_progress(origin_url, secret, task, "error", completed, target_count, "站方長時間限流，請稍後重派或切換網路 IP", err_msg, book_name=book_name, cursor=cursor)
                     return
                 wait_sec = rate_cooldowns[rate_retries - 1]
                 mins = wait_sec // 60
-                report_progress(origin_url, secret, task_id, "running", completed, target_count, f"站方 IP 冷卻中，{mins} 分鐘後單次探測 ({rate_retries}/{max_rate})...", book_name=book_name, cursor=cursor)
+                report_progress(origin_url, secret, task, "running", completed, target_count, f"站方 IP 冷卻中，{mins} 分鐘後單次探測 ({rate_retries}/{max_rate})...", book_name=book_name, cursor=cursor)
                 sleep_interruptible(
                     wait_sec,
                     f"站方 IP 冷卻 {mins} 分鐘 ({rate_retries}/{max_rate})",
-                    tick_cb=lambda rem, r=rate_retries, m=max_rate: report_progress(origin_url, secret, task_id, "running", completed, target_count, f"站方 IP 冷卻中：剩餘約 {max(1, rem // 60)} 分鐘後探測 ({r}/{m})...", book_name=book_name, cursor=cursor),
+                    tick_cb=lambda rem, r=rate_retries, m=max_rate: report_progress(origin_url, secret, task, "running", completed, target_count, f"站方 IP 冷卻中：剩餘約 {max(1, rem // 60)} 分鐘後探測 ({r}/{m})...", book_name=book_name, cursor=cursor),
                 )
             else:
                 hard_retries += 1
                 print(f"       ⚠️ 批次失敗 ({hard_retries}/3): {err_msg}", flush=True)
                 if hard_retries >= 3:
-                    report_progress(origin_url, secret, task_id, "error", completed, target_count, "下載失敗", err_msg, book_name=book_name, job=job)
+                    report_progress(origin_url, secret, task, "error", completed, target_count, "下載失敗", err_msg, book_name=book_name, job=job)
                     return
-                report_progress(origin_url, secret, task_id, "running", completed, target_count, f"遇錯誤暫停 5 分鐘後重試 ({hard_retries}/3)...", book_name=book_name)
+                report_progress(origin_url, secret, task, "running", completed, target_count, f"遇錯誤暫停 5 分鐘後重試 ({hard_retries}/3)...", book_name=book_name)
                 sleep_interruptible(300, "錯誤冷卻 5 分鐘")
 
     print(f"       ✅ 任務完成！《{book_name}》已整理上傳至 Google Drive！", flush=True)
-    report_progress(origin_url, secret, task_id, "done", target_count, target_count, f"✅ 已整理上傳至 Google Drive（共 {target_count} 章）！", book_name=book_name, cursor=cursor)
+    report_progress(origin_url, secret, task, "done", target_count, target_count, f"✅ 已整理上傳至 Google Drive（共 {target_count} 章）！", book_name=book_name, cursor=cursor)
 
 
 def main():
@@ -459,14 +460,12 @@ def main():
     default_secret = (
         os.environ.get("PC_WORKER_SECRET")
         or dotenv.get("PC_WORKER_SECRET")
-        or dotenv.get("GDRIVE_UPLOAD_SECRET")
-        or dotenv.get("APP_PASSWORD")
         or ""
     )
 
     parser = argparse.ArgumentParser(description="CloudReader 家用電腦遠端 POST 下載接單 Worker")
     parser.add_argument("--remote", default=default_remote, help="雲端主伺服器網址（預設讀 .env 的 REMOTE_SERVER_URL）")
-    parser.add_argument("--secret", default=default_secret, help="驗證密鑰（預設自動讀 .env 的 GDRIVE_UPLOAD_SECRET）")
+    parser.add_argument("--secret", default=default_secret, help="請獨立設定 PC_WORKER_SECRET（預設讀取環境變數或 .env）")
     parser.add_argument("--port", type=int, default=3045, help="本機下載引擎 Port（預設 3045）")
     parser.add_argument("--poll", type=int, default=5, help="輪詢派單間隔秒數（預設 5 秒）")
     parser.add_argument("--name", default=platform.node() or "HomePC", help="顯示於手機上的電腦名稱")

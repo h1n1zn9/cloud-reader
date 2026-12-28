@@ -1,5 +1,5 @@
-const SHELL_CACHE = 'cr-shell-v37';
-const APP_VERSION = '51';
+const SHELL_CACHE = 'cr-shell-v39';
+const APP_VERSION = '52';
 const VENDOR_CACHE = 'cr-vendor-v1';
 const MEDIA_CACHE = 'cr-media-v1';
 const OFFLINE_CACHE = 'cr-offline-v1';
@@ -107,19 +107,47 @@ function isOfflineReadableAPI(pathname) {
   return false;
 }
 
-let trimRunning = false, mediaWrites = 0;
-async function trimMediaCacheIfNeeded(cache) {
-  if (++mediaWrites < 15 || trimRunning) return;
-  mediaWrites = 0;
-  trimRunning = true;
-  try {
-    const keys = await cache.keys();
-    if (keys.length > 400) {
-      const drop = keys.slice(0, keys.length - 320);
-      await Promise.all(drop.map((k) => cache.delete(k)));
-    }
-  } catch (_) {}
-  finally { trimRunning = false; }
+const CACHE_LIMITS = {
+  [MEDIA_CACHE]: { maxEntries: 300, maxBytes: 40 * 1024 * 1024 },
+  [OFFLINE_CACHE]: { maxEntries: 150, maxBytes: 60 * 1024 * 1024 },
+  [VENDOR_CACHE]: { maxEntries: 8, maxBytes: 20 * 1024 * 1024 },
+};
+
+async function responseSize(response) {
+  return Number(response.headers.get('content-length')) || (await response.blob()).size;
+}
+
+async function trimCacheIfNeeded(cache, { maxEntries, maxBytes }) {
+  const keys = await cache.keys();
+  let bytes = 0, first = keys.length;
+  // Cache.keys() is insertion ordered. Keep the newest suffix that fits.
+  while (first > 0 && keys.length - first < maxEntries) {
+    const response = await cache.match(keys[first - 1]);
+    if (response) bytes += await responseSize(response);
+    if (bytes > maxBytes) break;
+    first--;
+  }
+  await Promise.all(keys.slice(0, first).map(key => cache.delete(key)));
+}
+
+const trimQueues = new Map();
+async function storeResponse(name, cache, req, response) {
+  if (await responseSize(response.clone()) > 10 * 1024 * 1024) return;
+  await cache.put(req, response);
+  const trim = (trimQueues.get(name) || Promise.resolve()).catch(() => {})
+    .then(() => trimCacheIfNeeded(cache, CACHE_LIMITS[name]));
+  trimQueues.set(name, trim);
+  try { await trim; }
+  finally { if (trimQueues.get(name) === trim) trimQueues.delete(name); }
+}
+
+function staleWhileRevalidate(event, name, cache, hit) {
+  const req = event.request;
+  const network = fetch(req, { cache: 'no-cache' });
+  event.waitUntil(network.then(response => {
+    if (response.ok) return storeResponse(name, cache, req, hit ? response : response.clone());
+  }).catch(() => {}));
+  return hit || network;
 }
 
 self.addEventListener('fetch', (event) => {
@@ -143,10 +171,7 @@ self.addEventListener('fetch', (event) => {
     event.respondWith((async () => {
       const cache = await caches.open(VENDOR_CACHE);
       const hit = await cache.match(req);
-      if (hit) return hit;
-      const response = await fetch(req);
-      if (response.ok) await cache.put(req, response.clone()).catch(() => {});
-      return response;
+      return staleWhileRevalidate(event, VENDOR_CACHE, cache, hit);
     })());
     return;
   }
@@ -206,25 +231,15 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // 3. Drive Covers, Book Assets & Chapters: Cache-First in cr-offline-v1 / cr-media-v1 (<5ms!)
+  // 3. Refresh the cache that served the hit, preferring explicit downloads.
   if (isAutoCacheableBookMedia(url.pathname)) {
-    event.respondWith(
-      (async () => {
-        const offCache = await caches.open(OFFLINE_CACHE);
-        const offHit = await offCache.match(req);
-        if (offHit) return offHit;
-
-        const mediaCache = await caches.open(MEDIA_CACHE);
-        const mediaHit = await mediaCache.match(req);
-        if (mediaHit) return mediaHit;
-
-        const resp = await fetch(req);
-        if (resp && resp.ok) {
-          event.waitUntil(mediaCache.put(req, resp.clone()).then(() => trimMediaCacheIfNeeded(mediaCache)).catch(() => {}));
-        }
-        return resp;
-      })()
-    );
+    event.respondWith((async () => {
+      const offline = await caches.open(OFFLINE_CACHE);
+      const hit = await offline.match(req);
+      if (hit) return staleWhileRevalidate(event, OFFLINE_CACHE, offline, hit);
+      const media = await caches.open(MEDIA_CACHE);
+      return staleWhileRevalidate(event, MEDIA_CACHE, media, await media.match(req));
+    })());
     return;
   }
 
@@ -233,7 +248,7 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(
       caches.open(OFFLINE_CACHE).then(async (cache) => {
         const cached = await cache.match(req);
-        if (cached) return cached;
+        if (cached) return staleWhileRevalidate(event, OFFLINE_CACHE, cache, cached);
         return fetch(req);
       })
     );

@@ -32,6 +32,7 @@ type movePlan struct {
 	OldName     string
 	TargetPath  string // e.g. "輕小說-EPUB/嗶哩輕小說（繁體）/女主角們都想殺掉我"
 	NewName     string
+	Conflict    bool
 }
 
 func main() {
@@ -95,57 +96,7 @@ func main() {
 	}
 
 	fmt.Printf("Scanned %d files across Google Drive root.\n", len(files))
-	var plans []movePlan
-
-	for _, f := range files {
-		ext := strings.ToLower(path.Ext(f.Name))
-		if ext != ".epub" && ext != ".md" && ext != ".txt" {
-			continue
-		}
-		segs := splitNonEmpty(f.RelPath)
-		// Skip already-organized chapter-folder MD files (e.g. 輕小說-MD/<來源>/<書名>/001_xxx.md)
-		if ext == ".md" && len(segs) >= 3 && segs[0] == "輕小說-MD" {
-			continue
-		}
-
-		// Determine root bucket: 輕小說-EPUB vs 輕小說-MD
-		rootBucket := "輕小說-EPUB"
-		if ext == ".md" {
-			rootBucket = "輕小說-MD"
-		}
-
-		// Determine source folder name
-		sourceName := "未分類來源"
-		if len(segs) >= 2 && (segs[0] == "輕小說-EPUB" || segs[0] == "輕小說-MD" || segs[0] == "輕小說") {
-			sourceName = segs[1]
-		} else if len(segs) == 1 && segs[0] != "輕小說-EPUB" && segs[0] != "輕小說-MD" && segs[0] != "輕小說" {
-			sourceName = segs[0]
-		}
-
-		stem := strings.TrimSuffix(f.Name, path.Ext(f.Name))
-		bookName := stem
-		newName := f.Name
-		if m := chunkRe.FindStringSubmatch(stem); len(m) == 4 {
-			bookName = strings.TrimSpace(m[1])
-			a, _ := strconv.Atoi(m[2])
-			b, _ := strconv.Atoi(m[3])
-			newName = fmt.Sprintf("%s_ch%03d-%03d%s", bookName, a, b, ext)
-		}
-
-		targetRel := rootBucket + "/" + sourceName + "/" + bookName
-		if f.RelPath == targetRel && f.Name == newName {
-			continue
-		}
-		plans = append(plans, movePlan{
-			FileID:      f.ID,
-			OldParentID: f.ParentID,
-			OldPath:     f.RelPath,
-			OldName:     f.Name,
-			TargetPath:  targetRel,
-			NewName:     newName,
-		})
-	}
-
+	plans := planMoves(files)
 	if len(plans) == 0 {
 		fmt.Println("All novel files in Google Drive are already cleanly organized!")
 		return
@@ -153,6 +104,9 @@ func main() {
 
 	fmt.Printf("Found %d novel file(s) to organize:\n", len(plans))
 	for i, p := range plans {
+		if p.Conflict {
+			fmt.Print("CONFLICT (skipped) ")
+		}
 		fmt.Printf("  %2d. [%s/%s]  ->  [%s/%s]\n", i+1, p.OldPath, p.OldName, p.TargetPath, p.NewName)
 	}
 
@@ -206,6 +160,9 @@ func main() {
 
 	okCnt := 0
 	for _, p := range plans {
+		if p.Conflict {
+			continue
+		}
 		dstID, err := ensureFolder(p.TargetPath)
 		if err != nil {
 			fmt.Printf("  ! Failed folder %s: %v\n", p.TargetPath, err)
@@ -231,6 +188,79 @@ func splitNonEmpty(p string) []string {
 		s = strings.TrimSpace(s)
 		if s != "" {
 			out = append(out, s)
+		}
+	}
+	return out
+}
+
+var invalidTitle = regexp.MustCompile(`[\\/:*?"<>|\x00-\x1f]`)
+
+func cleanTitle(name string) string {
+	name = strings.Trim(invalidTitle.ReplaceAllString(name, "_"), " .")
+	if name == "" {
+		return "_"
+	}
+	return name
+}
+
+func planMoves(files []driveItem) []movePlan {
+	targets := map[string]int{}
+	occupied := map[string]string{}
+	for _, f := range files {
+		occupied[strings.ToLower(f.RelPath+"/"+f.Name)] = f.ID
+	}
+	var plans []movePlan
+
+	for _, f := range files {
+		ext := strings.ToLower(path.Ext(f.Name))
+		if ext != ".epub" && ext != ".md" && ext != ".txt" {
+			continue
+		}
+		segs := splitNonEmpty(f.RelPath)
+		// Skip already-organized chapter-folder MD files (e.g. 輕小說-MD/<來源>/<書名>/001_xxx.md)
+		if ext == ".md" && len(segs) >= 3 && segs[0] == "輕小說-MD" {
+			continue
+		}
+
+		rootBucket := "輕小說-" + strings.ToUpper(ext[1:])
+
+		// Determine source folder name
+		sourceName := "未分類來源"
+		if len(segs) >= 2 && (segs[0] == "輕小說-EPUB" || segs[0] == "輕小說-MD" || segs[0] == "輕小說-TXT" || segs[0] == "輕小說") {
+			sourceName = segs[1]
+		} else if len(segs) == 1 && segs[0] != "輕小說-EPUB" && segs[0] != "輕小說-MD" && segs[0] != "輕小說-TXT" && segs[0] != "輕小說" {
+			sourceName = segs[0]
+		}
+
+		stem := strings.TrimSuffix(f.Name, path.Ext(f.Name))
+		bookName := cleanTitle(stem)
+		newName := bookName + path.Ext(f.Name)
+		if m := chunkRe.FindStringSubmatch(stem); len(m) == 4 {
+			bookName = cleanTitle(m[1])
+			a, _ := strconv.Atoi(m[2])
+			b, _ := strconv.Atoi(m[3])
+			newName = fmt.Sprintf("%s_ch%03d-%03d%s", bookName, a, b, ext)
+		}
+
+		targetRel := rootBucket + "/" + sourceName + "/" + bookName
+		targets[strings.ToLower(targetRel+"/"+newName)]++
+		plans = append(plans, movePlan{
+			FileID:      f.ID,
+			OldParentID: f.ParentID,
+			OldPath:     f.RelPath,
+			OldName:     f.Name,
+			TargetPath:  targetRel,
+			NewName:     newName,
+		})
+	}
+
+	out := plans[:0]
+	for _, p := range plans {
+		key := strings.ToLower(p.TargetPath + "/" + p.NewName)
+		id, exists := occupied[key]
+		p.Conflict = targets[key] > 1 || (exists && id != p.FileID)
+		if p.Conflict || p.TargetPath != p.OldPath || p.NewName != p.OldName {
+			out = append(out, p)
 		}
 	}
 	return out

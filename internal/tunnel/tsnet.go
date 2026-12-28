@@ -2,6 +2,7 @@ package tunnel
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -16,6 +17,10 @@ import (
 )
 
 type Status struct {
+	State     string `json:"state,omitempty"`
+	Warning   string `json:"warning,omitempty"`
+	LastError string `json:"lastError,omitempty"`
+
 	Enabled   bool   `json:"enabled"`
 	Connected bool   `json:"connected"`
 	Mode      string `json:"mode"` // "disabled" | "connecting" | "funnel" | "tailnet-https" | "tailnet-http" | "error"
@@ -76,8 +81,8 @@ func StartAsync(dataDir, hostname, authKey string, useFunnel bool, handler http.
 	m.done = make(chan struct{})
 	go func() {
 		defer close(m.done)
-		delays := []time.Duration{15 * time.Second, 30 * time.Second, time.Minute, 5 * time.Minute}
-		for i := 0; ; i++ {
+		delay := 2 * time.Second
+		for {
 			if !m.run(tsSrv, useFunnel, handler) {
 				return
 			}
@@ -87,12 +92,18 @@ func StartAsync(dataDir, hostname, authKey string, useFunnel bool, handler http.
 				return
 			}
 			m.tsSrv = nil
+			servers := m.servers
+			m.servers = nil
 			m.mu.Unlock()
+			for _, hs := range servers {
+				_ = hs.Close()
+			}
 			tsSrv.Close()
 			select {
 			case <-m.root.Done():
 				return
-			case <-time.After(delays[min(i, 3)]):
+			case <-time.After(delay):
+				delay = min(2*delay, time.Minute)
 			}
 			m.mu.Lock()
 			if m.closed {
@@ -125,6 +136,9 @@ func (m *Manager) run(tsSrv *tsnet.Server, useFunnel bool, handler http.Handler)
 		return true
 	}
 
+	cancel()
+	failures := make(chan error, 2)
+	warning := ""
 	dnsName := ""
 	if st != nil && st.Self != nil {
 		dnsName = strings.TrimSuffix(st.Self.DNSName, ".")
@@ -144,13 +158,14 @@ func (m *Manager) run(tsSrv *tsnet.Server, useFunnel bool, handler http.Handler)
 	if useFunnel {
 		ln, err := tsSrv.ListenFunnel("tcp", ":443")
 		if err != nil {
+			warning = fmt.Sprintf("Funnel unavailable, tailnet only: %v", err)
 			log.Printf("[Tunnel] Funnel 啟動失敗（請確認 Tailscale 後台已開啟 HTTPS 與 Funnel ACL）: %v，自動降級為私有 Tailnet 模式", err)
 		} else {
 			mode = "funnel"
 			if dnsName != "" {
 				publicURL = "https://" + dnsName
 			}
-			m.serveListener(ln, handler)
+			m.serveListener(ln, handler, failures)
 			log.Printf("[Tunnel] ✅ Tailscale Funnel 公開 HTTPS 穿透已就緒: %s (iPhone 免開 VPN 即可連線！)", publicURL)
 		}
 	}
@@ -161,7 +176,7 @@ func (m *Manager) run(tsSrv *tsnet.Server, useFunnel bool, handler http.Handler)
 			if tlsLn, err := tsSrv.ListenTLS("tcp", ":443"); err == nil {
 				mode = "tailnet-https"
 				publicURL = "https://" + dnsName
-				m.serveListener(tlsLn, handler)
+				m.serveListener(tlsLn, handler, failures)
 				log.Printf("[Tunnel] ✅ Tailscale 私有 HTTPS 穿透已就緒: %s", publicURL)
 			} else {
 				log.Printf("[Tunnel] HTTPS :443 啟動略過: %v", err)
@@ -176,32 +191,51 @@ func (m *Manager) run(tsSrv *tsnet.Server, useFunnel bool, handler http.Handler)
 					publicURL = "http://" + ipStr
 				}
 			}
-			m.serveListener(httpLn, handler)
+			m.serveListener(httpLn, handler, failures)
 			log.Printf("[Tunnel] ✅ Tailscale 私有 HTTP 穿透已就緒: http://%s (IP: %s)", firstNonEmpty(dnsName, ipStr), ipStr)
 		} else if publicURL == "" {
 			m.setStatus(Status{
 				Enabled:  true,
 				Mode:     "error",
 				Hostname: tsSrv.Hostname,
-				Error:    fmt.Sprintf("listen failed: %v", err),
+				Warning:  warning, State: "restarting", LastError: err.Error(), Error: fmt.Sprintf("listen failed: %v", err),
 			})
-			return false
+			return true
 		}
 	}
 
 	m.setStatus(Status{
 		Enabled:   true,
-		Connected: true,
-		Mode:      mode,
-		Hostname:  tsSrv.Hostname,
-		DNSName:   dnsName,
-		IP:        ipStr,
-		URL:       publicURL,
+		Connected: true, State: "connected", Warning: warning,
+		Mode:     mode,
+		Hostname: tsSrv.Hostname,
+		DNSName:  dnsName,
+		IP:       ipStr,
+		URL:      publicURL,
 	})
-	return false
+	return m.waitForFailure(failures)
 }
 
-func (m *Manager) serveListener(ln net.Listener, handler http.Handler) {
+func (m *Manager) waitForFailure(failures <-chan error) bool {
+	select {
+	case <-m.root.Done():
+		return false
+	case err := <-failures:
+		if m.root.Err() != nil {
+			return false
+		}
+		st := m.Status()
+		st.Connected = false
+		st.State = "restarting"
+		st.LastError = err.Error()
+		st.Error = err.Error()
+		m.setStatus(st)
+		log.Printf("[Tunnel] listener error: %v", err)
+		return true
+	}
+}
+
+func (m *Manager) serveListener(ln net.Listener, handler http.Handler, failures chan<- error) {
 	hs := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 15 * time.Second,
@@ -217,8 +251,8 @@ func (m *Manager) serveListener(ln net.Listener, handler http.Handler) {
 	m.mu.Unlock()
 
 	go func() {
-		if err := hs.Serve(ln); err != nil && err != http.ErrServerClosed {
-			log.Printf("[Tunnel] listener error: %v", err)
+		if err := hs.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) && m.root.Err() == nil {
+			failures <- err
 		}
 	}()
 }

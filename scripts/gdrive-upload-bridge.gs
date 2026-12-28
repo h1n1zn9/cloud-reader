@@ -20,38 +20,62 @@
 
 const UPLOAD_SECRET = '請改成你的自訂秘密字串';
 
+// 建議填入唯一允許的目標資料夾 ID；留空則允許指定合法的 Drive ID。
+const ALLOWED_FOLDER_ID = '';
+
+function safeEqual(a, b) {
+  if (typeof b !== 'string') return false;
+  let diff = a.length ^ b.length;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
 function doPost(e) {
+  if (!UPLOAD_SECRET.trim() || UPLOAD_SECRET === '請改成你的自訂秘密字串') {
+    return jsonOut({ ok: false, error: 'secret not configured' });
+  }
   const lock = LockService.getScriptLock();
   try {
     const req = JSON.parse(e.postData.contents);
-    if (!UPLOAD_SECRET || req.secret !== UPLOAD_SECRET) {
+    if (!safeEqual(UPLOAD_SECRET, req.secret)) {
       return jsonOut({ ok: false, error: 'invalid secret' });
     }
-    if (!req.folderId || !req.filename || !req.dataBase64) {
-      return jsonOut({ ok: false, error: 'missing fields' });
+    const { folderId, filename, subPath = '', dataBase64 } = req;
+    const unsafe = /[\/\\\x00-\x1f\x7f-\x9f]/;
+    if (typeof folderId !== 'string' || !/^[A-Za-z0-9_-]{10,128}$/.test(folderId) ||
+        (ALLOWED_FOLDER_ID && folderId !== ALLOWED_FOLDER_ID) ||
+        typeof filename !== 'string' || !filename || filename.length > 255 ||
+        filename === '.' || filename.includes('..') || unsafe.test(filename) ||
+        typeof subPath !== 'string' || typeof dataBase64 !== 'string' ||
+        !dataBase64 || dataBase64.length > 60000000) {
+      return jsonOut({ ok: false, error: 'invalid upload' });
     }
+    const parts = subPath ? subPath.split('/') : [];
+    if (parts.some(p => !p || p === '.' || p === '..' || unsafe.test(p))) {
+      return jsonOut({ ok: false, error: 'invalid path' });
+    }
+    const bytes = Utilities.base64Decode(dataBase64);
+    const blob = Utilities.newBlob(bytes, req.mimeType || 'application/octet-stream', filename);
     if (!lock.tryLock(30000)) return jsonOut({ ok: false, error: 'upload busy' });
 
-    let folder = DriveApp.getFolderById(req.folderId);
-    if (req.subPath) {
-      const parts = String(req.subPath).split('/').filter(Boolean);
-      for (const name of parts) {
-        const it = folder.getFoldersByName(name);
-        folder = it.hasNext() ? it.next() : folder.createFolder(name);
-      }
+    let folder = DriveApp.getFolderById(folderId);
+    for (const name of parts) {
+      const it = folder.getFoldersByName(name);
+      folder = it.hasNext() ? it.next() : folder.createFolder(name);
     }
 
-    // Overwrite existing file with same name to keep library clean
-    const existing = folder.getFilesByName(req.filename);
-    while (existing.hasNext()) {
-      existing.next().setTrashed(true);
-    }
-
-    const bytes = Utilities.base64Decode(req.dataBase64);
-    const blob = Utilities.newBlob(bytes, req.mimeType || 'application/octet-stream', req.filename);
+    // 新檔建立成功並取得 ID 後，才將同名舊檔移至垃圾桶。
     const created = folder.createFile(blob);
-
-    return jsonOut({ ok: true, id: created.getId(), name: created.getName() });
+    const id = created.getId();
+    if (!id) throw new Error('missing file ID');
+    const existing = folder.getFilesByName(filename);
+    while (existing.hasNext()) {
+      const file = existing.next();
+      if (file.getId() !== id) file.setTrashed(true);
+    }
+    return jsonOut({ ok: true, id, name: created.getName() });
   } catch (err) {
     return jsonOut({ ok: false, error: String(err) });
   } finally {

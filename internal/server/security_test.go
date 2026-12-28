@@ -123,8 +123,15 @@ func TestPCQueueShortcutBlocksCookieOnlyGETCSRF(t *testing.T) {
 		t.Fatalf("cookie-only GET expected 405, got %d", rec.Code)
 	}
 
-	// Explicit worker-secret GET -> 200 (preserves iOS Shortcut flow)
+	// Query credentials must never authorize a shortcut.
 	req = httptest.NewRequest(http.MethodGet, "https://reader.example.com/api/pc-queue/shortcut?url=https://example.org/1&secret=wk-secret", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 401 {
+		t.Fatalf("query secret: %d", rec.Code)
+	}
+	req = httptest.NewRequest("GET", "/api/pc-queue/shortcut?url=https://example.org/1", nil)
+	req.Header.Set("X-Worker-Secret", "wk-secret")
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -176,5 +183,87 @@ func TestLoginRateLimiterEvictsAndHandlesMalformedAddr(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusTooManyRequests {
 		t.Fatalf("9th attempt from new IP after 4096 entries expected 429, got %d", rec.Code)
+	}
+}
+
+func TestFunnelAuth(t *testing.T) {
+	for _, tc := range []struct {
+		funnel bool
+		pw     string
+	}{{true, ""}, {true, "  "}, {true, "pw"}, {false, ""}} {
+		t.Run(fmt.Sprintf("%t-%q", tc.funnel, tc.pw), func(t *testing.T) {
+			s, h := newSecurityTestServer(t, tc.pw, "")
+			s.cfg.TSFunnel = tc.funnel
+			req := httptest.NewRequest("GET", "/api/pc-queue/list", nil)
+			if s.isAuthed(req) == tc.funnel {
+				t.Fatal("unexpected anonymous access")
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if !tc.funnel {
+				if rec.Code != 200 {
+					t.Fatal(rec.Code)
+				}
+				return
+			}
+			if rec.Code != 401 {
+				t.Fatal(rec.Code)
+			}
+			for _, path := range []string{"/api/auth/status", "/api/bootstrap"} {
+				rec = httptest.NewRecorder()
+				h.ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
+				if !strings.Contains(rec.Body.String(), `"passwordRequired":true`) {
+					t.Fatal(path, rec.Body.String())
+				}
+			}
+			login := httptest.NewRequest("POST", "/api/auth/login", strings.NewReader(fmt.Sprintf(`{"password":%q}`, tc.pw)))
+			login.Header.Set("Content-Type", "application/json")
+			rec = httptest.NewRecorder()
+			h.ServeHTTP(rec, login)
+			if strings.TrimSpace(tc.pw) == "" {
+				if rec.Code != 403 || len(rec.Result().Cookies()) != 0 {
+					t.Fatal(rec.Code, rec.Header())
+				}
+				return
+			}
+			if rec.Code != 200 {
+				t.Fatal(rec.Code)
+			}
+			for _, c := range rec.Result().Cookies() {
+				req.AddCookie(c)
+			}
+			rec = httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != 200 {
+				t.Fatal(rec.Code)
+			}
+		})
+	}
+}
+
+func TestWorkerRateLimit(t *testing.T) {
+	_, h := newSecurityTestServer(t, "pw", "worker")
+	for i := 1; i <= 10; i++ {
+		req := httptest.NewRequest("GET", "/api/pc-queue/list", nil)
+		if i%2 == 0 && i < 10 {
+			req = httptest.NewRequest("POST", "/api/pc-queue/claim", nil)
+		}
+		req.RemoteAddr = "192.0.2.1"
+		req.Header.Set("X-Worker-Secret", "wrong")
+		want := 401
+		if i == 9 {
+			want = 429
+		}
+		if i == 10 {
+			req.RemoteAddr = "192.0.2.2"
+			req.Header.Del("X-Worker-Secret")
+			req.Header.Set("Authorization", "Bearer worker")
+			want = 200
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != want {
+			t.Fatalf("attempt %d: got %d want %d", i, rec.Code, want)
+		}
 	}
 }

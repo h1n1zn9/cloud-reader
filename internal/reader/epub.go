@@ -44,15 +44,17 @@ func ParseEPUBMetaContext(ctx context.Context, zc *ZipCache, book library.Book) 
 
 	opfPath := "OEBPS/content.opf"
 	if cf := arch.FindEntry("META-INF/container.xml"); cf != nil {
-		if b, _, err := arch.ReadEntryBytes(ctx, cf, 2<<20); err == nil {
-			var container struct {
-				Rootfiles []struct {
-					FullPath string `xml:"full-path,attr"`
-				} `xml:"rootfiles>rootfile"`
-			}
-			if xml.Unmarshal(b, &container) == nil && len(container.Rootfiles) > 0 && container.Rootfiles[0].FullPath != "" {
-				opfPath = container.Rootfiles[0].FullPath
-			}
+		b, _, err := arch.ReadEntryBytes(ctx, cf, 2<<20)
+		if err != nil {
+			return nil, err
+		}
+		var container struct {
+			Rootfiles []struct {
+				FullPath string `xml:"full-path,attr"`
+			} `xml:"rootfiles>rootfile"`
+		}
+		if xml.Unmarshal(b, &container) == nil && len(container.Rootfiles) > 0 && container.Rootfiles[0].FullPath != "" {
+			opfPath = container.Rootfiles[0].FullPath
 		}
 	}
 
@@ -182,16 +184,20 @@ func ParseEPUBMetaContext(ctx context.Context, zc *ZipCache, book library.Book) 
 	tocTitles := make(map[string]string)
 	if ncxPath != "" {
 		if nf := arch.FindEntry(ncxPath); nf != nil {
-			if nb, _, err := arch.ReadEntryBytes(ctx, nf, 2<<20); err == nil {
-				parseNCXTitles(nb, path.Dir(ncxPath), tocTitles)
+			nb, _, err := arch.ReadEntryBytes(ctx, nf, 2<<20)
+			if err != nil {
+				return nil, err
 			}
+			parseNCXTitles(nb, path.Dir(ncxPath), tocTitles)
 		}
 	}
 	if len(tocTitles) == 0 && navPath != "" {
 		if nf := arch.FindEntry(navPath); nf != nil {
-			if nb, _, err := arch.ReadEntryBytes(ctx, nf, 2<<20); err == nil {
-				parseNavTitles(string(nb), path.Dir(navPath), tocTitles)
+			nb, _, err := arch.ReadEntryBytes(ctx, nf, 2<<20)
+			if err != nil {
+				return nil, err
 			}
+			parseNavTitles(string(nb), path.Dir(navPath), tocTitles)
 		}
 	}
 
@@ -414,6 +420,10 @@ func OpenEPUBAssetStreamContext(ctx context.Context, zc *ZipCache, book library.
 	if f == nil {
 		arch.Release()
 		return nil, "", 0, fmt.Errorf("asset %s not found", assetPath)
+	}
+	if f.UncompressedSize64 > 20<<20 {
+		arch.Release()
+		return nil, "", 0, ErrTooLarge
 	}
 	rc, ct, n, err := arch.OpenEntryStream(ctx, f)
 	if err != nil {

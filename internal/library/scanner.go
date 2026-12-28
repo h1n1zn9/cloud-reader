@@ -4,6 +4,9 @@ import (
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
+	"errors"
+	"fmt"
+	"log"
 	"os"
 	"path"
 	"path/filepath"
@@ -297,8 +300,6 @@ func ScanGDrive(ctx context.Context, client *gdrive.Client, rootFolderID string)
 }
 
 func scanGDrive(ctx context.Context, client gdriveLister, rootFolderID string) ([]Book, error) {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
 
 	var (
 		mu       sync.Mutex
@@ -314,10 +315,8 @@ func scanGDrive(ctx context.Context, client gdriveLister, rootFolderID string) (
 			return
 		}
 		mu.Lock()
-		if firstErr == nil {
-			firstErr = err
-			cancel()
-		}
+		log.Printf("[WARN] drive scan: %v", err)
+		firstErr = errors.Join(firstErr, err)
 		mu.Unlock()
 	}
 
@@ -343,7 +342,7 @@ func scanGDrive(ctx context.Context, client gdriveLister, rootFolderID string) (
 		children, err := client.ListChildren(ctx, folderID)
 		<-sem
 		if err != nil {
-			setErr(err)
+			setErr(fmt.Errorf("folder %s: %w", folderID, err))
 			return
 		}
 
@@ -386,7 +385,9 @@ func scanGDrive(ctx context.Context, client gdriveLister, rootFolderID string) (
 			case sem <- struct{}{}:
 				imgKids, err := client.ListChildren(ctx, imgSubfolder.ID)
 				<-sem
-				if err == nil {
+				if err != nil {
+					setErr(fmt.Errorf("images %s: %w", imgSubfolder.ID, err))
+				} else {
 					for _, ik := range imgKids {
 						if IsImageExt(ik.Name) {
 							assets["images/"+ik.Name] = ik.ID
@@ -420,11 +421,8 @@ func scanGDrive(ctx context.Context, client gdriveLister, rootFolderID string) (
 	wg.Add(1)
 	go walk(rootFolderID, "Root", "", 0)
 	wg.Wait()
-	if firstErr != nil {
-		return nil, firstErr
-	}
 	sortBooks(books)
-	return books, nil
+	return books, errors.Join(firstErr, ctx.Err())
 }
 
 func ScanLocal(rootDir string) ([]Book, error) {
@@ -433,6 +431,8 @@ func ScanLocal(rootDir string) ([]Book, error) {
 		return nil, err
 	}
 	var books []Book
+	var partial error
+	warn := func(err error) { log.Printf("[WARN] local scan: %v", err); partial = errors.Join(partial, err) }
 
 	var walk func(dir, folderName, parentPath string, depth int) error
 	walk = func(dir, folderName, parentPath string, depth int) error {
@@ -456,6 +456,7 @@ func ScanLocal(rootDir string) ([]Book, error) {
 			}
 			info, err := e.Info()
 			if err != nil {
+				warn(err)
 				continue
 			}
 			batch.classifyFile(filepath.Join(dir, e.Name()), e.Name(), info.Size(), info.ModTime().UTC().Format(time.RFC3339))
@@ -479,7 +480,9 @@ func ScanLocal(rootDir string) ([]Book, error) {
 		books = append(books, batch.finalize(imgSubDir != nil, func() map[string]string {
 			assets := make(map[string]string)
 			imgDirPath := filepath.Join(dir, imgSubDir.Name())
-			if imgKids, err := os.ReadDir(imgDirPath); err == nil {
+			if imgKids, err := os.ReadDir(imgDirPath); err != nil {
+				warn(err)
+			} else {
 				for _, ik := range imgKids {
 					if !ik.IsDir() && IsImageExt(ik.Name()) {
 						assets["images/"+ik.Name()] = filepath.Join(imgDirPath, ik.Name())
@@ -496,7 +499,7 @@ func ScanLocal(rootDir string) ([]Book, error) {
 				nextPath = parentPath + "/" + sd.Name()
 			}
 			if err := walk(filepath.Join(dir, sd.Name()), sd.Name(), nextPath, depth+1); err != nil {
-				return err
+				warn(err)
 			}
 		}
 		return nil
@@ -506,7 +509,7 @@ func ScanLocal(rootDir string) ([]Book, error) {
 		return nil, err
 	}
 	sortBooks(books)
-	return books, nil
+	return books, partial
 }
 
 func sortBooks(books []Book) {

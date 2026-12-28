@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { registrableDomain, sourceCookie } from './cookie.mjs';
+import { isPublicSuffix, registrableDomain, sourceCookie } from './cookie.mjs';
 
 test('registrableDomain collapses subdomains', () => {
   assert.equal(registrableDomain('tw.linovelib.com'), 'linovelib.com');
@@ -24,4 +24,14 @@ test('sourceCookie sends across tw/www/m but not other sites', () => {
   assert.equal(sourceCookie({}, base, 'https://www.linovelib.com/'), '');
   assert.equal(sourceCookie(prefs, '', 'https://www.linovelib.com/'), '');
   assert.equal(sourceCookie(prefs, base, 'not a url'), '');
+});
+
+test('public suffixes isolate hosted tenants', () => {
+  for (const suffix of ['com', 'co.uk', 'com.tw', 'github.io', 'pages.dev', 'ts.net', 'amazonaws.com']) {
+    assert.ok(isPublicSuffix(suffix));
+    const alice = 'alice.' + suffix;
+    assert.equal(isPublicSuffix(alice), false);
+    assert.equal(registrableDomain('www.' + alice), alice);
+    assert.equal(sourceCookie({ _cookie: 'secret' }, 'https://' + alice, 'https://bob.' + suffix), '');
+  }
 });

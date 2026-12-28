@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime/debug"
+	"strings"
 	"syscall"
 	"time"
 
@@ -105,7 +106,12 @@ func main() {
 
 	var tunMgr *tunnel.Manager
 	if !cfg.TSDisable && (cfg.TSAuthKey != "" || tunnel.HasExistingState(cfg.DataDir)) {
-		tunMgr = tunnel.StartAsync(cfg.DataDir, cfg.TSHostname, cfg.TSAuthKey, cfg.TSFunnel, handler)
+		funnelEnabled := cfg.TSFunnel
+		if funnelEnabled && strings.TrimSpace(cfg.AppPassword) == "" {
+			log.Print("[SECURITY] Funnel disabled: public access requires APP_PASSWORD. Starting tailnet-only.")
+			funnelEnabled = false
+		}
+		tunMgr = tunnel.StartAsync(cfg.DataDir, cfg.TSHostname, cfg.TSAuthKey, funnelEnabled, handler)
 		defer tunMgr.Close()
 	} else {
 		tunMgr = tunnel.NewDisabled()
@@ -147,6 +153,8 @@ func main() {
 	httpServer := &http.Server{
 		Addr:              addr,
 		Handler:           handler,
+		ReadTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 		ReadHeaderTimeout: 15 * time.Second,
 		IdleTimeout:       90 * time.Second,
 	}

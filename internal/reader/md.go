@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 	"html"
-	"io"
+
 	"net/url"
 	"os"
 	"path"
@@ -35,14 +35,14 @@ func readRefBytes(ctx context.Context, drive *gdrive.Client, source, id string, 
 			return nil, err
 		}
 		defer rc.Close()
-		return io.ReadAll(io.LimitReader(rc, maxBytes))
+		return ReadAllWithLimit(rc, maxBytes)
 	case "local":
 		f, err := os.Open(id)
 		if err != nil {
 			return nil, err
 		}
 		defer f.Close()
-		return io.ReadAll(io.LimitReader(f, maxBytes))
+		return ReadAllWithLimit(f, maxBytes)
 	default:
 		return nil, fmt.Errorf("unsupported source: %s", source)
 	}

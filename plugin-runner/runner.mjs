@@ -9,7 +9,7 @@ import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import { Agent as UndiciAgent } from 'undici';
-import { sourceCookie } from './cookie.mjs';
+import { isPublicSuffix, sourceCookie } from './cookie.mjs';
 import { firstSrcsetUrl } from './srcset.mjs';
 
 // Fail closed: never allow unpinned fetch() if undici Agent is unavailable.
@@ -74,12 +74,12 @@ export async function publicFetch(input, options = {}, cookieJar = null, fetchIm
   let url = new URL(input);
   let curOpts = { ...options };
   const headers = new Headers(curOpts.headers);
-  const baseCookie = headers.get('cookie') || '';
+  let baseCookie = headers.get('cookie') || '';
   for (let hop = 0; hop <= 8; hop++) {
     if (!['http:', 'https:'].includes(url.protocol)) throw new Error('Invalid protocol');
     if (fetchImpl === fetch) await publicAddresses(url.hostname);
     if (cookieJar) {
-      const merged = mergeCookieStrings(hop === 0 ? baseCookie : (headers.get('cookie') || ''), cookieJar.getHeader(url.href));
+      const merged = mergeCookieStrings(baseCookie, cookieJar.getHeader(url.href));
       if (merged) headers.set('cookie', merged);
       else headers.delete('cookie');
     }
@@ -97,6 +97,7 @@ export async function publicFetch(input, options = {}, cookieJar = null, fetchIm
     if (curOpts.redirect === 'error') throw new Error('Redirect blocked');
     const next = new URL(location, url);
     if (next.origin !== url.origin) {
+      baseCookie = '';
       headers.delete('cookie');
       headers.delete('authorization');
     }
@@ -157,14 +158,15 @@ export class CookieJar {
   }
   setFromHeader(urlStr, setCookieList) {
     if (!setCookieList || setCookieList.length === 0) return;
-    let host;
+    let host, url;
     try {
-      host = new URL(urlStr).hostname.toLowerCase();
+      url = new URL(urlStr);
+      host = url.hostname;
     } catch {
       return;
     }
     if (!host) return;
-    for (const raw of setCookieList) {
+    cookies: for (const raw of setCookieList) {
       const parts = String(raw).split(';');
       const pair = parts[0];
       const eq = pair.indexOf('=');
@@ -175,6 +177,8 @@ export class CookieJar {
 
       let scopeKey = host; // host-only by default (exact hostname match only)
       let expired = false;
+      let secure = false;
+      let path = url.pathname.slice(0, url.pathname.lastIndexOf('/')) || '/';
       for (let i = 1; i < parts.length; i++) {
         const attr = parts[i].trim();
         const aeq = attr.indexOf('=');
@@ -182,9 +186,14 @@ export class CookieJar {
         const av = aeq > 0 ? attr.slice(aeq + 1).trim() : '';
         if (ak === 'domain' && av) {
           const dom = av.replace(/^\.+/, '').toLowerCase();
+          if (isPublicSuffix(dom)) continue cookies;
           if (dom && (host === dom || host.endsWith('.' + dom))) {
             scopeKey = '.' + dom; // leading dot marks Domain cookie
           }
+        } else if (ak === 'secure') {
+          secure = true;
+        } else if (ak === 'path' && av.startsWith('/')) {
+          path = av;
         } else if (ak === 'max-age') {
           const secs = Number(av);
           if (Number.isFinite(secs) && secs <= 0) expired = true;
@@ -194,10 +203,11 @@ export class CookieJar {
         }
       }
 
+      const key = JSON.stringify([name, path]);
       if (expired) {
         const existing = this.hosts.get(scopeKey);
         if (existing) {
-          existing.delete(name);
+          existing.delete(key);
           if (existing.size === 0) this.hosts.delete(scopeKey);
         }
         continue;
@@ -211,16 +221,17 @@ export class CookieJar {
         map = new Map();
         this.hosts.set(scopeKey, map);
       }
-      if (!map.has(name) && map.size >= this.maxCookiesPerHost) {
+      if (!map.has(key) && map.size >= this.maxCookiesPerHost) {
         map.delete(map.keys().next().value);
       }
-      map.set(name, val);
+      map.set(key, { name, val, secure, path });
     }
   }
   getHeader(urlStr) {
-    let host;
+    let host, url;
     try {
-      host = new URL(urlStr).hostname.toLowerCase();
+      url = new URL(urlStr);
+      host = url.hostname;
     } catch {
       return '';
     }
@@ -230,14 +241,19 @@ export class CookieJar {
         ? (host === scopeKey.slice(1) || host.endsWith(scopeKey))
         : (host === scopeKey);
       if (match) {
-        for (const [k, v] of map.entries()) merged.set(k, v);
+        for (const cookie of map.values()) {
+          const { name, secure, path } = cookie;
+          if (secure && url.protocol !== 'https:') continue;
+          if (url.pathname !== path && !url.pathname.startsWith(path.endsWith('/') ? path : path + '/')) continue;
+          if ((merged.get(name)?.path.length || 0) <= path.length) merged.set(name, cookie);
+        }
       }
     }
-    return Array.from(merged.entries(), ([k, v]) => `${k}=${v}`).join('; ');
+    return Array.from(merged.entries(), ([k, v]) => `${k}=${v.val}`).join('; ');
   }
 }
 
-function buildRequestHeaders(cookieJar, prefsMap, baseUrl, urlStr, extra = {}) {
+function buildRequestHeaders(prefsMap, baseUrl, urlStr, extra = {}) {
   const merged = {};
   for (const [k, v] of Object.entries(extra || {})) {
     if (v !== undefined && v !== null) merged[k] = String(v);
@@ -247,9 +263,8 @@ function buildRequestHeaders(cookieJar, prefsMap, baseUrl, urlStr, extra = {}) {
   }
   const customCookie = sourceCookie(prefsMap, baseUrl, urlStr);
   logCookieDecision(urlStr, prefsMap, Boolean(customCookie));
-  const jarCookie = cookieJar ? cookieJar.getHeader(urlStr) : '';
   const ckKey = Object.keys(merged).find((k) => k.toLowerCase() === 'cookie');
-  const combined = mergeCookieStrings(customCookie, jarCookie, ckKey ? merged[ckKey] : '');
+  const combined = mergeCookieStrings(customCookie, ckKey ? merged[ckKey] : '');
   if (combined) merged[ckKey || 'Cookie'] = combined;
   return merged;
 }
@@ -363,6 +378,10 @@ function cryptoHandler(text, ivHex, keyHex, encrypt) {
 
 // Per-request preference storage prevents concurrent handleRequest() calls from clobbering each other.
 const reqPrefsStore = new AsyncLocalStorage();
+function isReservedPrefKey(key) {
+  return typeof key === 'string' && key.startsWith('_');
+}
+
 const BLOCKED_BRIDGE_KEYS = new Set(['__proto__', 'constructor', 'prototype', 'process', 'globalThis', 'require', 'module', 'exports', 'child_process']);
 
 function createHostDispatcher(table) {
@@ -734,7 +753,7 @@ function createTimerRegistry(signal) {
 
 function createVirtualWebview(cookieJar, fallbackPrefs, baseUrl, fetchImpl = fetch) {
   return async function evaluateJavascriptViaWebview(targetUrl, headers = {}, scripts = [], timeoutSec = 25) {
-    const prefsMap = reqPrefsStore.getStore() || fallbackPrefs || {};
+    const prefsMap = reqPrefsStore.getStore()?.prefs || fallbackPrefs || {};
     const ua = prefsMap._userAgent || DEFAULT_UA;
     const ctrl = new AbortController();
     const t0 = setTimeout(() => ctrl.abort(), Math.min(Number(timeoutSec) || 25, 30) * 1000);
@@ -743,7 +762,7 @@ function createVirtualWebview(cookieJar, fallbackPrefs, baseUrl, fetchImpl = fet
     try {
       const res = await publicFetch(
         targetUrl,
-        { headers: buildRequestHeaders(cookieJar, prefsMap, baseUrl, targetUrl, headers), redirect: 'follow', signal: ctrl.signal },
+        { headers: buildRequestHeaders(prefsMap, baseUrl, targetUrl, headers), redirect: 'follow', signal: ctrl.signal },
         cookieJar,
         fetchImpl,
       );
@@ -782,7 +801,7 @@ function createVirtualWebview(cookieJar, fallbackPrefs, baseUrl, fetchImpl = fet
       table['wv.fetch'] = async (input, initJson) => {
         const init = JSON.parse(initJson || '{}');
         const absUrl = new URL(input, finalUrl).href;
-        const mergedHeaders = buildRequestHeaders(cookieJar, prefsMap, baseUrl, absUrl, init.headers || {});
+        const mergedHeaders = buildRequestHeaders(prefsMap, baseUrl, absUrl, init.headers || {});
         if (!Object.keys(mergedHeaders).some((k) => k.toLowerCase() === 'referer')) {
           mergedHeaders['Referer'] = parsedUrl.origin + '/';
         }
@@ -800,7 +819,9 @@ function createVirtualWebview(cookieJar, fallbackPrefs, baseUrl, fetchImpl = fet
         );
         const buf = await readBodyWithLimit(res, undefined, ctrl);
         const outHeaders = {};
-        res.headers.forEach((v, k) => { outHeaders[k] = v; });
+        res.headers.forEach((v, k) => {
+          if (k.toLowerCase() !== 'set-cookie') outHeaders[k] = v;
+        });
         return JSON.stringify({
           status: res.status,
           statusText: res.statusText,
@@ -880,15 +901,17 @@ export function loadPlugin(sourceMeta, code, savedPrefs, fetchImpl = fetch) {
   };
   table['source.meta'] = () => JSON.stringify(sourceMeta);
   table['prefs.get'] = (key) => {
-    const activePrefs = reqPrefsStore.getStore() || fallbackPrefs;
+    if (isReservedPrefKey(key)) return undefined;
+    const activePrefs = reqPrefsStore.getStore()?.prefs || fallbackPrefs;
     if (Object.hasOwn(activePrefs, key)) return JSON.stringify(activePrefs[key]);
     if (defaultPrefLookup && Object.hasOwn(defaultPrefLookup, key)) return JSON.stringify(defaultPrefLookup[key]);
     return undefined;
   };
   table['prefs.set'] = (key, val) => {
-    if (BLOCKED_BRIDGE_KEYS.has(key)) return;
-    const activePrefs = reqPrefsStore.getStore() || fallbackPrefs;
+    if (BLOCKED_BRIDGE_KEYS.has(key) || isReservedPrefKey(key)) return;
+    const activePrefs = reqPrefsStore.getStore()?.prefs || fallbackPrefs;
     activePrefs[key] = String(val);
+    reqPrefsStore.getStore()?.dirty.add(key);
   };
   table['timer.set'] = (repeat, fn, ms, args) => timerReg.set(repeat, fn, ms, args);
   table['timer.clear'] = (id) => timerReg.clear(id);
@@ -901,9 +924,9 @@ export function loadPlugin(sourceMeta, code, savedPrefs, fetchImpl = fetch) {
   };
   table['wv.eval'] = (u, hJson, sJson, t) => virtualWebview(u, JSON.parse(hJson || '{}'), JSON.parse(sJson || '[]'), t);
   table['http.req'] = async (reqJson) => {
-    const activePrefs = reqPrefsStore.getStore() || fallbackPrefs;
+    const activePrefs = reqPrefsStore.getStore()?.prefs || fallbackPrefs;
     const { method, url, headers, body, followRedirects } = JSON.parse(reqJson);
-    const merged = buildRequestHeaders(cookieJar, activePrefs, sourceMeta.baseUrl, url, headers || {});
+    const merged = buildRequestHeaders(activePrefs, sourceMeta.baseUrl, url, headers || {});
     let reqBody;
     if (body !== undefined && body !== null && method !== 'GET' && method !== 'HEAD') {
       if (typeof body === 'string') {
@@ -932,12 +955,17 @@ export function loadPlugin(sourceMeta, code, savedPrefs, fetchImpl = fetch) {
       );
       const buf = await readBodyWithLimit(res, undefined, controller);
       const respHeaders = {};
-      res.headers.forEach((v, k) => { respHeaders[k] = v; });
+      res.headers.forEach((v, k) => {
+        if (k.toLowerCase() !== 'set-cookie') respHeaders[k] = v;
+      });
+      const visibleHeaders = Object.fromEntries(Object.entries(merged).filter(
+        ([k]) => !['cookie', 'authorization', 'proxy-authorization'].includes(k.toLowerCase()),
+      ));
       return JSON.stringify({
         body: decodeBody(buf, res.headers.get('content-type') || ''),
         statusCode: res.status,
         headers: respHeaders,
-        request: { url: res.url || url, headers: merged },
+        request: { url: res.url || url, headers: visibleHeaders },
       });
     } finally {
       clearTimeout(timeout);
@@ -1107,43 +1135,45 @@ export async function handleRequest(req) {
   const { ext } = entry;
   // Isolate prefs per request via AsyncLocalStorage so concurrent calls never race on shared state.
   const reqPrefs = normalizePrefsForSource(source, prefs);
+  const dirty = new Set();
+  const visiblePrefs = () => Object.fromEntries(Array.from(dirty, key => [key, reqPrefs[key]]));
 
-  return reqPrefsStore.run(reqPrefs, async () => {
+  return reqPrefsStore.run({ prefs: reqPrefs, dirty }, async () => {
     switch (action) {
       case 'popular':
-        return { data: await ext.getPopular(params.page || 1), prefs: reqPrefs };
+        return { data: await ext.getPopular(params.page || 1), prefs: visiblePrefs() };
       case 'latest':
         return {
           data: typeof ext.getLatestUpdates === 'function'
             ? await ext.getLatestUpdates(params.page || 1)
             : await ext.getPopular(params.page || 1),
-          prefs: reqPrefs,
+          prefs: visiblePrefs(),
         };
       case 'search':
         return {
           data: String(source.id) === '1827634460'
             ? await searchLinovelibPureHTTP(params.query || '', ext)
             : await ext.search(params.query || '', params.page || 1, params.filters || []),
-          prefs: reqPrefs,
+          prefs: visiblePrefs(),
         };
       case 'detail':
-        return { data: await ext.getDetail(params.url), prefs: reqPrefs };
+        return { data: await ext.getDetail(params.url), prefs: visiblePrefs() };
       case 'pages': {
         const raw = await ext.getPageList(params.url);
         const pages = (raw || []).map((item, idx) => (typeof item === 'string'
           ? { index: idx, url: item, headers: ext.getHeaders ? ext.getHeaders(item) : {} }
           : { index: idx, url: item.url || '', headers: item.headers || (ext.getHeaders ? ext.getHeaders(item.url || '') : {}) }));
-        return { data: pages, prefs: reqPrefs };
+        return { data: pages, prefs: visiblePrefs() };
       }
       case 'chapterHtml': {
         let html = await ext.getHtmlContent(params.name || '', params.url);
         if (typeof ext.cleanHtmlContent === 'function' && typeof html === 'string') {
           try { html = await ext.cleanHtmlContent(html); } catch {}
         }
-        return { data: { html: String(html || ''), headers: ext.getHeaders ? ext.getHeaders(params.url) : {} }, prefs: reqPrefs };
+        return { data: { html: String(html || ''), headers: ext.getHeaders ? ext.getHeaders(params.url) : {} }, prefs: visiblePrefs() };
       }
       case 'prefs':
-        return { data: (typeof ext.getSourcePreferences === 'function' ? ext.getSourcePreferences() : []) || [], prefs: reqPrefs };
+        return { data: (typeof ext.getSourcePreferences === 'function' ? ext.getSourcePreferences() : []) || [], prefs: visiblePrefs() };
       default:
         throw new Error(`unknown action: ${action}`);
     }

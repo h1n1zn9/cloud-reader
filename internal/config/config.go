@@ -79,14 +79,6 @@ func Load() *Config {
 		cfg.TSFunnel = false
 	}
 
-	if cfg.PCWorkerSecret == "" {
-		if cfg.GDriveUploadSecret != "" {
-			cfg.PCWorkerSecret = cfg.GDriveUploadSecret
-		} else {
-			cfg.PCWorkerSecret = cfg.AppPassword
-		}
-	}
-
 	// Allow pasting a full Google Drive folder URL into GDRIVE_FOLDER_ID.
 	cfg.GDriveFolderID = extractFolderID(cfg.GDriveFolderID)
 

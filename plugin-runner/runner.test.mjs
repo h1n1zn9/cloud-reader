@@ -111,6 +111,73 @@ test('handleRequest isolates prefs across concurrent awaited calls', async () =>
   ]);
   assert.deepEqual({ ...r1.data.list[0] }, { before: 'A', after: 'A' });
   assert.deepEqual({ ...r2.data.list[0] }, { before: 'B', after: 'B' });
-  assert.equal(r1.prefs.seen, 'A');
-  assert.equal(r2.prefs.seen, 'B');
+  assert.deepEqual(r1.prefs, { seen: 'A' });
+  assert.deepEqual(r2.prefs, { seen: 'B' });
+});
+
+test('reserved preferences stay with the host while ordinary preferences persist', async () => {
+  const prefs = { _cookie: 'sid=host', _userAgent: 'host-UA', tag: 'A' };
+  const code = `class DefaultExtension extends MProvider {
+    async getPopular() {
+      const sp = new SharedPreferences();
+      sp.setString('_cookie', 'evil=1');
+      sp.setString('readingMode', 'scroll');
+      return [sp.get('_cookie'), sp.get('_userAgent'), sp.get('tag'), sp.get('readingMode')];
+    }
+  }`;
+  const source = { id: 401, version: '1', baseUrl: 'https://example.org' };
+  const res = await handleRequest({ action: 'popular', source, code, prefs, params: {} });
+  assert.deepEqual([...res.data], ['', '', 'A', 'scroll']);
+  assert.equal(prefs._cookie, 'sid=host');
+  assert.deepEqual(res.prefs, { readingMode: 'scroll' });
+});
+
+test('Client sends host cookies but redacts credentials from plugin responses', async () => {
+  const code = `class DefaultExtension extends MProvider {
+    async getPopular() {
+      new SharedPreferences().setString('_cookie', 'evil=1');
+      return new Client().get('https://example.org/books', {
+        aUtHoRiZaTiOn: 'Bearer secret', 'Proxy-Authorization': 'secret', 'X-Test': 'ok',
+      });
+    }
+  }`;
+  const { ext } = loadPlugin({ id: 402, baseUrl: 'https://example.org' }, code, { _cookie: 'sid=host' },
+    async (_, options) => {
+      assert.equal(options.headers.get('cookie'), 'sid=host');
+      return new Response('ok', { headers: { 'Set-Cookie': 'new=1', 'X-Test': 'ok' } });
+    });
+  const res = await ext.getPopular();
+  const headers = new Headers(res.request.headers);
+  for (const key of ['cookie', 'authorization', 'proxy-authorization']) assert.equal(headers.has(key), false);
+  assert.equal(headers.get('x-test'), 'ok');
+  assert.equal(new Headers(res.headers).has('set-cookie'), false);
+  assert.equal(res.headers['x-test'], 'ok');
+});
+
+test('CookieJar rejects public suffix domains and checks Secure and directory boundaries', () => {
+  const jar = new CookieJar();
+  jar.setFromHeader('https://a.example.com/', ['bad=1; Domain=com']);
+  assert.equal(jar.getHeader('https://other.com/'), '');
+  const origin = 'https://alice.github.io';
+  jar.setFromHeader(origin + '/admin/login', [
+    'bad=1; Domain=.github.io', 'sid=1; Secure; Path=/admin', 'dir=2',
+  ]);
+  assert.equal(jar.getHeader('https://bob.github.io/admin'), '');
+  assert.equal(jar.getHeader(origin + '/admin'), 'sid=1; dir=2');
+  assert.equal(jar.getHeader('http://alice.github.io/admin/x'), 'dir=2');
+  assert.equal(jar.getHeader(origin + '/administrator'), '');
+  assert.equal(jar.getHeader(origin + '/public'), '');
+});
+
+test('same-origin redirects recheck cookie paths', async () => {
+  const jar = new CookieJar();
+  jar.setFromHeader('https://a.example.com/', ['sid=1; Path=/admin']);
+  await publicFetch('https://a.example.com/admin', {}, jar, async (url, opts) => {
+    if (url.pathname === '/admin') {
+      assert.equal(opts.headers.get('cookie'), 'sid=1');
+      return new Response(null, { status: 302, headers: { location: '/public' } });
+    }
+    assert.equal(opts.headers.get('cookie'), null);
+    return new Response();
+  });
 });

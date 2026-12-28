@@ -13,7 +13,7 @@
     window.__crBootT0 = performance.now();
     window.__crBootPromise = fetch('/api/bootstrap', { credentials: 'same-origin' }).catch(function () { return null; });
   </script>
-  <link rel="stylesheet" href="/app.css?v=51" />
+  <link rel="stylesheet" href="/app.css?v=52" />
 </head>
 <body>
   <!-- Persistent Opaque Top Status Bar Shield (prevents iOS 26 top blur bleed) -->
@@ -298,6 +298,7 @@
 
     <div id="manga-hud-bottom" class="hud hud-bottom">
       <div class="hud-row">
+        <button type="button" id="manga-tap-scroll-btn" class="hud-btn small hidden">點下翻屏</button>
         <span id="manga-page-label" class="page-label">1 / 1</span>
         <input id="manga-slider" type="range" min="0" max="0" value="0" />
       </div>
@@ -327,15 +328,19 @@
         <button id="novel-prev-ch" class="btn-secondary" type="button">← 上一章</button>
         <button id="novel-next-ch" class="btn-primary" type="button">下一章 →</button>
       </div>
+      <button type="button" class="pull-next-bar" id="novel-bottom-next"><span></span><i></i></button>
     </div>
+    <button type="button" id="novel-audio-locate" class="hidden">回到目前朗讀句</button>
 
     <!-- Bottom HUD Bar (toggled by tapping middle of screen) -->
     <div id="novel-hud-bottom" class="hud hud-bottom novel-hud-bottom">
       <div class="hud-row novel-hud-meta">
         <span id="novel-hud-ch-info" class="novel-hud-ch-info">第 1 / 1 章</span>
+        <button id="novel-tap-seek" type="button" class="hud-btn small hidden">點句跳轉</button>
         <span id="novel-hud-pct" class="page-label">0%</span>
       </div>
       <div class="hud-row" style="margin-top:6px">
+        <output id="novel-ch-preview" hidden></output>
         <input id="novel-ch-slider" type="range" min="0" max="0" value="0" aria-label="快速切換章節" />
       </div>
       <div class="hud-row hud-nav">
@@ -406,6 +411,21 @@
         <input id="line-height-slider" type="range" min="1.5" max="2.4" step="0.1" value="1.9" />
       </div>
       <div class="sheet-row">
+        <label for="novel-mx">左右邊距 <strong id="novel-mx-val">20px</strong></label>
+        <input id="novel-mx" type="range" min="12" max="36" step="4" value="20" />
+      </div>
+      <div class="sheet-row">
+        <label for="novel-gap">段距 <strong id="novel-gap-val">1.0em</strong></label>
+        <input id="novel-gap" type="range" min="0.4" max="1.8" step="0.2" value="1.0" />
+      </div>
+      <div class="sheet-row">
+        <span>首行縮排</span>
+        <div class="seg-group">
+          <button class="seg-btn" data-indent="true" type="button">縮排</button>
+          <button class="seg-btn" data-indent="false" type="button">無縮排</button>
+        </div>
+      </div>
+      <div class="sheet-row">
         <span>簡轉繁（OpenCC 台灣用詞）</span>
         <div class="seg-group">
           <button class="seg-btn" data-opencc="off" type="button">原文</button>
@@ -462,6 +482,6 @@
 
   <input id="backup-file-input" type="file" accept="application/json,.json" class="hidden" />
   <div id="toast" class="toast hidden"></div>
-  <script src="/app.js?v=51"></script>
+  <script src="/app.js?v=52"></script>
 </body>
 </html>

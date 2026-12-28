@@ -3,8 +3,10 @@ package pcqueue
 import (
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
+
+	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -46,6 +48,8 @@ type Task struct {
 	Limit           int                     `json:"limit,omitempty"`
 	IncrementalOnly bool                    `json:"incrementalOnly,omitempty"`
 
+	ClaimToken   string                 `json:"claimToken,omitempty"`
+	Attempt      int                    `json:"attempt"`
 	Status       string                 `json:"status"` // pending | running | done | error
 	Done         int                    `json:"done"`
 	Total        int                    `json:"total"`
@@ -83,13 +87,15 @@ func (m *Manager) loadFromDisk() {
 		return
 	}
 	var list []*Task
-	if json.Unmarshal(b, &list) == nil {
+	if guard.DecodeState(m.filePath, b, &list) == nil {
 		m.tasks = list
 	}
 }
 
 func (m *Manager) saveLocked() {
-	_ = guard.WriteJSON(m.filePath, m.tasks)
+	if err := guard.WriteJSON(m.filePath, m.tasks); err != nil {
+		log.Printf("[ERROR] save queue %s: %v", m.filePath, err)
+	}
 }
 
 func newTaskID() string {
@@ -162,7 +168,7 @@ func (m *Manager) Enqueue(req EnqueueRequest) (*Task, error) {
 	m.tasks = append(m.tasks, t)
 	for len(m.tasks) > 60 {
 		i := 0
-		for i < len(m.tasks) && m.tasks[i].Status != "done" && m.tasks[i].Status != "error" {
+		for i < len(m.tasks) && !terminal(m.tasks[i].Status) {
 			i++
 		}
 		if i == len(m.tasks) {
@@ -185,6 +191,7 @@ func (m *Manager) ListSlim() []Task {
 	out := make([]Task, 0, len(m.tasks))
 	for i := len(m.tasks) - 1; i >= 0; i-- {
 		cp := cloneTask(m.tasks[i])
+		cp.ClaimToken = ""
 		cp.Chapters = nil
 		out = append(out, cp)
 	}
@@ -211,6 +218,10 @@ func (m *Manager) ClaimNext(workerName string) *Task {
 	for _, t := range m.tasks {
 		isStaleRunning := t.Status == "running" && now.Sub(t.UpdatedAt) > 25*time.Minute
 		if t.Status == "pending" || isStaleRunning {
+			var token [16]byte
+			rand.Read(token[:])
+			t.ClaimToken = hex.EncodeToString(token[:])
+			t.Attempt++
 			t.Status = "running"
 			t.WorkerName = m.worker
 			if isStaleRunning && t.Cursor > 1 {
@@ -227,10 +238,21 @@ func (m *Manager) ClaimNext(workerName string) *Task {
 	return nil
 }
 
-// ReportStats carries optional stats forwarded by the PC worker.
+var ErrConflict = errors.New("stale claim or task already finished")
+var ErrStatus = errors.New("invalid report status")
+
+func terminal(status string) bool {
+	switch status {
+	case "done", "error", "failed", "cancelled":
+		return true
+	}
+	return false
+}
+
 type ReportStats struct {
-	Image   *archiver.ImageStats
-	Chapter *archiver.ChapterStats
+	ClaimToken string
+	Image      *archiver.ImageStats
+	Chapter    *archiver.ChapterStats
 }
 
 func (m *Manager) Report(id, status string, done, total, cursor int, msg, errMsg, bookName string, imageStats ...*archiver.ImageStats) (*Task, error) {
@@ -245,12 +267,16 @@ func (m *Manager) ReportWithStats(id, status string, done, total, cursor int, ms
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := time.Now().UTC()
-	m.lastSeen = now
+	if status != "running" && !terminal(status) {
+		return nil, ErrStatus
+	}
 	for _, t := range m.tasks {
 		if t.ID == id {
-			if status != "" {
-				t.Status = status
+			if terminal(t.Status) || t.ClaimToken != rs.ClaimToken {
+				return nil, ErrConflict
 			}
+			m.lastSeen = now
+			t.Status = status
 			if done >= 0 {
 				t.Done = done
 			}
@@ -274,7 +300,7 @@ func (m *Manager) ReportWithStats(id, status string, done, total, cursor int, ms
 				t.ChapterStats = rs.Chapter.Clone()
 			}
 			t.UpdatedAt = now
-			if t.Status == "done" || t.Status == "error" {
+			if terminal(t.Status) {
 				// Release chapter slice once finished to keep disk file tiny
 				t.Chapters = nil
 			}
