@@ -7,7 +7,7 @@ import (
 )
 
 func TestValidateChapterHTML(t *testing.T) {
-	for _, empty := range []string{"", "  ", "<p></p>", "<script>var x=1</script>", "<p>&nbsp;　</p>"} {
+	for _, empty := range []string{"", "  ", "<p></p>", "<script>var x=1</script>", "<p>&nbsp;　</p>", `<img width="1" height="1" src="a.png">`, `<img style="display:none" src="a.jpg">`, `<img src="tracker.jpg">`, `<img src="javascript:bad()">`, "<script>unclosed malicious script", "請先登入後閱讀", "VIP 章節需訂閱", "403 Forbidden", "access denied", "Cloudflare captcha"} {
 		if err := validateChapterHTML(empty); !errors.Is(err, ErrEmptyChapter) {
 			t.Fatalf("empty %q should fail: %v", empty, err)
 		}

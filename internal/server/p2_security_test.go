@@ -3,6 +3,7 @@ package server
 import (
 	"archive/zip"
 	"cloud-reader/internal/library"
+	"cloud-reader/internal/ops"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -24,6 +25,15 @@ func p2Request(h http.Handler, method, path, body, site, token string) *httptest
 	h.ServeHTTP(w, r)
 	return w
 }
+func TestBackupRestoreLimit(t *testing.T) {
+	s, h := newSecurityTestServer(t, "", "")
+	s.ops = ops.NewManager(s.cfg, nil)
+	w := p2Request(h, "POST", "/api/backup/restore", strings.Repeat(" ", ops.MaxBackupBytes+1), "", "")
+	if w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatal(w.Code, w.Body)
+	}
+}
+
 func TestSessionLifecycle(t *testing.T) {
 	s, h := newSecurityTestServer(t, "secret", "")
 	login := func() string {
@@ -42,6 +52,11 @@ func TestSessionLifecycle(t *testing.T) {
 		}
 	}
 	old := login()
+	other := login()
+	if w := p2Request(h, "POST", "/api/auth/logout", "", "", ""); w.Code != 401 {
+		t.Fatal(w.Code)
+	}
+	check(other, 200)
 	check(old, 200)
 	check(s.signSession(time.Now().Unix()-1, 0), 401)
 	check(old+"0", 401)
@@ -49,6 +64,7 @@ func TestSessionLifecycle(t *testing.T) {
 		t.Fatal(w.Code)
 	}
 	check(old, 401)
+	check(other, 200)
 	check(login(), 200)
 }
 func TestReadRequestSecurity(t *testing.T) {

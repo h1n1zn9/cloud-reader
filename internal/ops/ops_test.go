@@ -167,3 +167,21 @@ func TestRestoreWriteRollback(t *testing.T) {
 		}
 	}
 }
+
+func TestBackupSizeLimit(t *testing.T) {
+	dir := t.TempDir()
+	m := NewManager(&config.Config{DataDir: dir}, nil)
+	raw := []byte(`"` + strings.Repeat("x", MaxBackupBytes-2) + `"`)
+	if err := os.WriteFile(filepath.Join(dir, "state.json"), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if out, _, err := m.ExportSnapshot(); out != nil || !errors.Is(err, ErrBackupTooLarge) {
+		t.Fatal(err)
+	}
+	if err := m.BackupToDrive(context.Background()); !errors.Is(err, ErrBackupTooLarge) || m.BackupStatus().LastError == "" {
+		t.Fatal(err)
+	}
+	if _, err := m.RestoreSnapshot(append(raw, ' ')); !errors.Is(err, ErrBackupTooLarge) {
+		t.Fatal(err)
+	}
+}

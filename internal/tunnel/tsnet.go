@@ -32,14 +32,15 @@ type Status struct {
 }
 
 type Manager struct {
-	root    context.Context
-	cancel  context.CancelFunc
-	closed  bool
-	done    chan struct{}
-	mu      sync.RWMutex
-	status  Status
-	tsSrv   *tsnet.Server
-	servers []*http.Server
+	root      context.Context
+	cancel    context.CancelFunc
+	closed    bool
+	done      chan struct{}
+	mu        sync.RWMutex
+	status    Status
+	tsSrv     *tsnet.Server
+	listeners sync.WaitGroup
+	servers   []*http.Server
 }
 
 func NewDisabled() *Manager {
@@ -98,6 +99,7 @@ func StartAsync(dataDir, hostname, authKey string, useFunnel bool, handler http.
 			for _, hs := range servers {
 				_ = hs.Close()
 			}
+			m.listeners.Wait()
 			tsSrv.Close()
 			select {
 			case <-m.root.Done():
@@ -131,7 +133,7 @@ func (m *Manager) run(tsSrv *tsnet.Server, useFunnel bool, handler http.Handler)
 			Enabled:  true,
 			Mode:     "error",
 			Hostname: tsSrv.Hostname,
-			Error:    err.Error(),
+			State:    "restarting", LastError: err.Error(), Error: err.Error(),
 		})
 		return true
 	}
@@ -226,6 +228,7 @@ func (m *Manager) waitForFailure(failures <-chan error) bool {
 		}
 		st := m.Status()
 		st.Connected = false
+		st.URL = ""
 		st.State = "restarting"
 		st.LastError = err.Error()
 		st.Error = err.Error()
@@ -247,12 +250,24 @@ func (m *Manager) serveListener(ln net.Listener, handler http.Handler, failures 
 		ln.Close()
 		return
 	}
+	m.listeners.Add(1)
 	m.servers = append(m.servers, hs)
 	m.mu.Unlock()
 
 	go func() {
-		if err := hs.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) && m.root.Err() == nil {
-			failures <- err
+		defer m.listeners.Done()
+		err := hs.Serve(ln)
+		if errors.Is(err, http.ErrServerClosed) || m.root.Err() != nil {
+			return
+		}
+		if err == nil {
+			err = errors.New("listener stopped unexpectedly")
+		}
+		// One failure is sufficient for the entire generation.
+		select {
+		case failures <- err:
+		case <-m.root.Done():
+
 		}
 	}()
 }
@@ -296,8 +311,11 @@ func (m *Manager) Close() {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	for _, hs := range servers {
-		_ = hs.Shutdown(ctx)
+		if hs.Shutdown(ctx) != nil {
+			_ = hs.Close()
+		}
 	}
+	m.listeners.Wait()
 	if tsSrv != nil {
 		_ = tsSrv.Close()
 	}

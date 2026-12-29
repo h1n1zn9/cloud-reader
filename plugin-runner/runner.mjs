@@ -96,15 +96,21 @@ export async function publicFetch(input, options = {}, cookieJar = null, fetchIm
     await res.body?.cancel().catch(() => {});
     if (curOpts.redirect === 'error') throw new Error('Redirect blocked');
     const next = new URL(location, url);
-    if (next.origin !== url.origin) {
-      baseCookie = '';
-      headers.delete('cookie');
-      headers.delete('authorization');
-    }
-    if (res.status === 303 || (res.status <= 302 && curOpts.method === 'POST')) {
+    if (res.status === 303 || (res.status <= 302 && curOpts.method?.toUpperCase() === 'POST')) {
       curOpts = { ...curOpts, method: 'GET', body: undefined };
       headers.delete('content-type');
       headers.delete('content-length');
+    }
+    if (next.origin !== url.origin) {
+      baseCookie = '';
+      const allowed = new Set(['user-agent', 'accept', 'accept-language', 'accept-encoding', 'cache-control', 'pragma']);
+      if (!['GET', 'HEAD'].includes((curOpts.method || 'GET').toUpperCase())) {
+        allowed.add('content-type');
+        allowed.add('content-length');
+      }
+      for (const key of [...headers.keys()]) {
+        if (!allowed.has(key)) headers.delete(key);
+      }
     }
     url = next;
   }

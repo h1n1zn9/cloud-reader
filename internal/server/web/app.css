@@ -140,7 +140,7 @@ textarea.pref-textarea { min-height: 76px; font-family: ui-monospace, SFMono-Reg
 /* Book Grid & Cards */
 .book-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px 11px; }
 @media (min-width: 560px) { .book-grid { grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 18px 14px; } }
-.book-card { position: relative; display: flex; flex-direction: column; text-align: left; cursor: pointer; content-visibility: auto; contain-intrinsic-size: auto 230px; transition: transform 0.14s ease; }
+.book-card { position: relative; display: flex; flex-direction: column; text-align: left; cursor: pointer; content-visibility: auto; contain-intrinsic-size: auto 240px; transition: transform 0.14s ease; }
 .book-card:active { transform: scale(0.97); }
 .cover-wrap {
   position: relative; width: 100%; aspect-ratio: 2 / 3; border-radius: 13px; overflow: hidden;
@@ -219,6 +219,7 @@ textarea.pref-textarea { min-height: 76px; font-family: ui-monospace, SFMono-Reg
 .stat-val { font-size: 1.05rem; font-weight: 700; margin-top: 4px; }
 
 /* Overlays & Modals (Zero blur) */
+#login-view { z-index: 210; background: #05070c; }
 .overlay { position: fixed; inset: 0; z-index: 100; background: rgba(5, 7, 12, 0.86); display: flex; align-items: center; justify-content: center; padding: 18px; overscroll-behavior: none; }
 .login-card, .modal-card { width: 100%; max-width: 430px; background: var(--surface); border: 1px solid var(--border-strong); border-radius: 22px; padding: 22px; box-shadow: 0 24px 60px rgba(0, 0, 0, 0.6); }
 .login-card { text-align: center; }

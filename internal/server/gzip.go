@@ -114,15 +114,14 @@ func (g *gzipResponseWriter) Close() {
 	}
 }
 
+func skipGzipPath(p string) bool {
+	return strings.Contains(p, "/audio/stream/") || strings.Contains(p, "/manga/page/") ||
+		strings.Contains(p, "/epub-asset/") || strings.Contains(p, "/md-asset/") || strings.Contains(p, "/cover")
+}
+
 func withGzip(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		for _, seg := range []string{"/audio/stream/", "/manga/page/", "/epub-asset/", "/md-asset/", "/cover"} {
-			if strings.Contains(r.URL.Path, seg) {
-				next.ServeHTTP(w, r)
-				return
-			}
-		}
-		if r.Method == http.MethodHead || !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+		if skipGzipPath(r.URL.Path) || r.Method == http.MethodHead || !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
 			next.ServeHTTP(w, r)
 			return
 		}

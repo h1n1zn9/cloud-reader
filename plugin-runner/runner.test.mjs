@@ -23,7 +23,7 @@ test('publicFetch preserves Set-Cookie across 3xx redirect hops and strips secre
   const jar = new CookieJar();
   const seen = [];
   const fakeFetch = async (url, opts) => {
-    seen.push({ url: url.href, cookie: opts.headers.get('cookie'), auth: opts.headers.get('authorization') });
+    seen.push({ headers: Object.fromEntries(opts.headers), url: url.href, cookie: opts.headers.get('cookie'), auth: opts.headers.get('authorization') });
     if (url.href === 'https://a.example.com/start') {
       return new Response(null, { status: 302, headers: { location: '/next', 'set-cookie': 'step1=ok; Path=/' } });
     }
@@ -32,11 +32,14 @@ test('publicFetch preserves Set-Cookie across 3xx redirect hops and strips secre
     }
     return new Response('done', { status: 200 });
   };
-  const res = await publicFetch('https://a.example.com/start', { headers: { Authorization: 'Bearer secret' } }, jar, fakeFetch);
+  const res = await publicFetch('https://a.example.com/start', { headers: { Authorization: 'Bearer secret', 'X-Api-Key': 'key', 'X-Token': 'token', Referer: 'https://a.example.com/?secret', Accept: 'text/html', 'User-Agent': 'agent' } }, jar, fakeFetch);
   assert.equal(await res.text(), 'done');
   assert.equal(seen[1].cookie, 'step1=ok');
   assert.equal(seen[2].cookie, null);
   assert.equal(seen[2].auth, null);
+  assert.equal(seen[1].auth, 'Bearer secret');
+  for (const key of ['x-api-key', 'x-token', 'referer']) assert.equal(seen[1].headers[key], seen[0].headers[key]);
+  assert.deepEqual(seen[2].headers, { accept: 'text/html', 'user-agent': 'agent' });
 });
 
 test('readBodyWithLimit cancels stream and aborts controller when over limit', async () => {
@@ -180,4 +183,18 @@ test('same-origin redirects recheck cookie paths', async () => {
     assert.equal(opts.headers.get('cookie'), null);
     return new Response();
   });
+});
+
+test('cross-origin redirects keep entity headers only for retained POST bodies', async () => {
+  for (const status of [302, 307]) {
+    await publicFetch('https://a.example.com/start', {
+      method: 'POST', body: 'abc',
+      headers: { 'content-type': 'text/plain', 'content-length': '3', 'x-secret': 'secret', cookie: 'sid=1' },
+    }, null, async (url, opts) => {
+      if (url.pathname === '/start') return new Response(null, { status, headers: { location: 'https://other.example.net/end' } });
+      assert.equal(opts.method, status === 302 ? 'GET' : 'POST');
+      assert.deepEqual(Object.fromEntries(opts.headers), status === 302 ? {} : { 'content-type': 'text/plain', 'content-length': '3' });
+      return new Response('ok');
+    });
+  }
 });

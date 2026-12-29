@@ -2,6 +2,8 @@ package library
 
 import (
 	"bytes"
+	"encoding/json"
+	"io"
 
 	"os"
 	"path/filepath"
@@ -26,6 +28,8 @@ type Store struct {
 
 	mu         sync.RWMutex
 	index      LibraryIndex
+	slimBooks  []Book
+	snapshot   SlimBooksSnapshot
 	bookMap    map[string]Book
 	state      UserState
 	userStates map[string]UserState
@@ -84,10 +88,45 @@ func (s *Store) ReloadUserData() {
 	s.userStates = make(map[string]UserState)
 }
 
+// SlimBooksSnapshot shares immutable JSON across requests and survives rescans.
+type SlimBooksSnapshot struct {
+	ScannedAt     time.Time
+	Version       uint64
+	slimBooksJSON json.RawMessage
+}
+
+func (v SlimBooksSnapshot) JSON() json.RawMessage { return bytes.Clone(v.slimBooksJSON) }
+func (v SlimBooksSnapshot) WriteTo(w io.Writer) (int64, error) {
+	n, err := w.Write(v.slimBooksJSON)
+	return int64(n), err
+}
+
+func (s *Store) GetSlimBooksSnapshot() SlimBooksSnapshot {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.snapshot
+}
+
+func (s *Store) prepareSlim(books []Book, at time.Time) error {
+	slim := make([]Book, len(books))
+	for i, b := range books {
+		b.ImageFiles, b.ChapterFiles, b.AssetFiles, b.AudioFiles = nil, nil, nil, nil
+		slim[i] = b
+	}
+	raw, err := json.Marshal(slim)
+	if err != nil {
+		return err
+	}
+	s.slimBooks = slim
+	s.snapshot = SlimBooksSnapshot{at, s.snapshot.Version + 1, raw}
+	return nil
+}
+
 func (s *Store) loadFromDisk() {
+	s.snapshot.slimBooksJSON = json.RawMessage("[]")
 	if b, err := os.ReadFile(filepath.Join(s.dataDir, "library.json")); err == nil {
 		var idx LibraryIndex
-		if guard.DecodeState(filepath.Join(s.dataDir, "library.json"), b, &idx) == nil {
+		if guard.DecodeState(filepath.Join(s.dataDir, "library.json"), b, &idx) == nil && s.prepareSlim(idx.Books, idx.ScannedAt) == nil {
 			s.index = idx
 			for _, bk := range idx.Books {
 				s.bookMap[bk.ID] = bk
@@ -109,8 +148,13 @@ func (s *Store) SetBooks(books []Book) error {
 	dst := filepath.Join(s.dataDir, "library.json")
 	defer guard.Lock(dst)()
 	s.mu.Lock()
+	at := time.Now().UTC()
+	if err := s.prepareSlim(books, at); err != nil {
+		s.mu.Unlock()
+		return err
+	}
 	s.index = LibraryIndex{
-		ScannedAt: time.Now().UTC(),
+		ScannedAt: at,
 		Books:     books,
 	}
 	s.bookMap = make(map[string]Book, len(books))
@@ -165,10 +209,8 @@ func (s *Store) loadUserStateLocked(uid string) UserState {
 		return cur
 	}
 	// Keep in-memory user cache bounded on 256MB containers
-	if len(s.userStates) > 32 {
-		s.userStates = make(map[string]UserState)
-	}
-	s.userStates[uid] = st
+
+	s.cacheUserLocked(uid, st)
 	return st
 }
 
@@ -221,7 +263,7 @@ func (s *Store) SaveUserProgress(uid string, p Progress) error {
 		p = mergeProgress(prev, p)
 	}
 	st.Progress[p.BookID] = p
-	s.userStates[uid] = st
+	s.cacheUserLocked(uid, st)
 	stCopy := cloneUserState(st)
 	s.mu.Unlock()
 	return guard.WriteJSON(dst, stCopy)
@@ -284,7 +326,7 @@ func (s *Store) ImportLegacyProgress(uid string) (int, error) {
 			imported++
 		}
 	}
-	s.userStates[uid] = st
+	s.cacheUserLocked(uid, st)
 	stCopy := cloneUserState(st)
 	s.mu.Unlock()
 	return imported, guard.WriteJSON(dst, stCopy)
@@ -576,4 +618,14 @@ func (s *Store) enforceCacheBudget() {
 	}
 	s.cacheBytes.Store(total)
 	s.cacheBytesInited.Store(true)
+}
+
+func (s *Store) cacheUserLocked(uid string, st UserState) {
+	if _, ok := s.userStates[uid]; !ok && len(s.userStates) >= 32 {
+		for key := range s.userStates {
+			delete(s.userStates, key)
+			break
+		}
+	}
+	s.userStates[uid] = st
 }

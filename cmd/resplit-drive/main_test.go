@@ -3,6 +3,9 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"image"
+	"image/png"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -98,5 +101,48 @@ func TestMergeSameFileOccurrences(t *testing.T) {
 		if got := mergeAndSortChapters([]parsedChapter{a, b, b}); len(got) != 2 {
 			t.Fatalf("%+v", got)
 		}
+	}
+}
+
+func TestResplitImageIntegrity(t *testing.T) {
+	entries := map[string]string{"content.opf": `<package><manifest><item id="a" href="a.xhtml"/></manifest><spine><itemref idref="a"/></spine></package>`, "a.xhtml": `<body><p onerror="bad()">chapter text<br></p><script>bad()</script><img src="a.png" onerror="bad()"></body>`}
+	for _, size := range []int{-1, 0, (20 << 20) + 1} {
+		if size >= 0 {
+			entries["a.png"] = strings.Repeat("x", size)
+		}
+		if _, _, _, err := readEPUBChapters(testEPUB(t, entries), 0); err == nil {
+			t.Fatal(size)
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 20, 20))); err != nil {
+		t.Fatal(err)
+	}
+	entries["a.png"] = buf.String()
+	_, _, chs, err := readEPUBChapters(testEPUB(t, entries), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(t.TempDir(), "out.epub")
+	if err := buildVolumeEPUB(out, "book", "author", embeddedImg{}, chs); err != nil {
+		t.Fatal(err)
+	}
+	z, err := zip.OpenReader(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer z.Close()
+	r, err := z.Open("OEBPS/Text/ch_0001.xhtml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	b, err := io.ReadAll(r)
+	if err != nil || strings.Contains(string(b), "script") || strings.Contains(string(b), "onerror") || !strings.Contains(string(b), "../Images/img_001.png") {
+		t.Fatal(string(b), err)
+	}
+	chs[0].Images[0].Data = []byte("invalid")
+	if err := buildVolumeEPUB(filepath.Join(t.TempDir(), "bad.epub"), "book", "author", embeddedImg{}, chs); err == nil {
+		t.Fatal("invalid image passed validation")
 	}
 }

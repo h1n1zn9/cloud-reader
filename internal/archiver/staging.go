@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
 // stagedFile is one fully-built output waiting in a staging directory.
@@ -22,6 +24,7 @@ type stagedFile struct {
 type stagingArea struct {
 	dir   string
 	files []stagedFile
+	stale []string
 	seq   int
 }
 
@@ -132,6 +135,18 @@ func (s *stagingArea) commit(deliver deliverFunc, localDstFor func(f stagedFile)
 		}
 		done = append(done, delivered{dst: localDst, backup: backup})
 	}
+	for i, dst := range s.stale {
+		backup := filepath.Join(s.dir, fmt.Sprintf("stale_%d", i))
+		if err := copyFile(dst, backup); err != nil {
+			rollback()
+			return err
+		}
+		if err := os.Remove(dst); err != nil {
+			rollback()
+			return err
+		}
+		done = append(done, delivered{dst: dst, backup: backup})
+	}
 	return nil
 }
 
@@ -145,4 +160,103 @@ func (s *stagingArea) commitToManager(ctx context.Context, m *Manager, j *Job) e
 			return filepath.Join(m.archive, filepath.FromSlash(f.subPath), f.filename)
 		},
 	)
+}
+
+var chapterFile = regexp.MustCompile(`^[0-9]{3,}_.+\.md$`)
+var illustrationFile = regexp.MustCompile(`^img_([0-9]{3,}|[a-f0-9]{64})\.(jpg|jpeg|png|gif|webp|avif)$`)
+
+func fullChapterExport(req StartRequest, stopped bool) bool {
+	return !stopped && !req.IncrementalOnly && req.StartFrom <= 1 && req.EndAt <= 0 && !req.isTruncated && req.VolumeLabel == ""
+}
+
+func (s *stagingArea) prepareMarkdown(root, book string, req StartRequest, stopped bool) error {
+	s.stale = nil
+	if !fullChapterExport(req, stopped) {
+		// Only compare files that this partial job will replace.
+		for _, f := range s.files {
+			if f.subPath != book || !chapterFile.MatchString(f.filename) {
+				continue
+			}
+			dst := filepath.Join(root, book, f.filename)
+			old, err := os.ReadFile(dst)
+			if os.IsNotExist(err) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			next, err := os.ReadFile(f.local)
+			if err != nil {
+				return err
+			}
+			if err := checkOverwrite(EPUBInfo{TextRunes: utf8.RuneCount(next)}, EPUBInfo{TextRunes: utf8.RuneCount(old)}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	var old, next EPUBInfo
+	count := func(info *EPUBInfo, file string) error {
+		b, err := os.ReadFile(file)
+		if err != nil {
+			return err
+		}
+		info.Chapters++
+		info.TextRunes += utf8.RuneCount(b)
+		return nil
+	}
+	keep := map[string]bool{}
+	for _, f := range s.files {
+		keep[strings.ToLower(filepath.Join(f.subPath, f.filename))] = true
+		if f.subPath == book && chapterFile.MatchString(f.filename) {
+			if err := count(&next, f.local); err != nil {
+				return err
+			}
+		}
+	}
+	var stale []string
+	for _, sub := range []string{book, book + "/images"} {
+		dir := filepath.Join(root, sub)
+		info, err := os.Lstat(dir)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("非本機資料夾: %s", dir)
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return err
+		}
+		for _, e := range entries {
+			if !e.Type().IsRegular() {
+				continue
+			}
+			name := e.Name()
+			dst := filepath.Join(dir, name)
+			if sub == book {
+				if !chapterFile.MatchString(name) {
+					continue
+				}
+				if err := count(&old, dst); err != nil {
+					return err
+				}
+			} else if !illustrationFile.MatchString(name) {
+				continue
+			}
+			if !keep[strings.ToLower(filepath.Join(sub, name))] {
+				stale = append(stale, dst)
+			}
+		}
+	}
+	if err := checkOverwrite(next, old); err != nil {
+		return err
+	}
+	if old.Chapters > 0 {
+		s.stale = stale
+	}
+	return nil
 }

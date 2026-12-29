@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -14,6 +15,14 @@ import (
 	"sync/atomic"
 	"time"
 )
+
+func driveReadError(op string, status int, body []byte) error {
+	err := fmt.Errorf("drive %s error (%d): %s", op, status, body)
+	if status == http.StatusNotFound {
+		return fmt.Errorf("%v: %w", err, fs.ErrNotExist)
+	}
+	return err
+}
 
 const FolderMimeType = "application/vnd.google-apps.folder"
 const ShortcutMimeType = "application/vnd.google-apps.shortcut"
@@ -152,7 +161,7 @@ func (c *Client) GetFileMeta(ctx context.Context, fileID string) (*FileMeta, err
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("drive meta error (%d): %s", resp.StatusCode, string(body))
+		return nil, driveReadError("meta", resp.StatusCode, body)
 	}
 	var m FileMeta
 	if err := json.Unmarshal(body, &m); err != nil {
@@ -238,7 +247,7 @@ func (c *Client) FetchRange(ctx context.Context, fileID string, start, end int64
 	}
 	if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("drive range error (%d): %s", resp.StatusCode, string(errBody))
+		return nil, driveReadError("range", resp.StatusCode, errBody)
 	}
 
 	if resp.StatusCode == http.StatusPartialContent {
@@ -295,7 +304,7 @@ func (c *Client) OpenStream(ctx context.Context, fileID string) (io.ReadCloser, 
 	if resp.StatusCode != http.StatusOK {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		resp.Body.Close()
-		return nil, "", 0, fmt.Errorf("drive stream error (%d): %s", resp.StatusCode, string(errBody))
+		return nil, "", 0, driveReadError("stream", resp.StatusCode, errBody)
 	}
 	return resp.Body, resp.Header.Get("Content-Type"), resp.ContentLength, nil
 }

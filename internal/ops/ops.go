@@ -47,6 +47,10 @@ var validUserDataFiles = []string{"state.json", "favorites.json", "categories.js
 var validUserFileRelRe = regexp.MustCompile(`^users/[a-zA-Z0-9_-]{6,64}/(state|favorites|categories)\.json$`)
 var validUserDirNameRe = regexp.MustCompile(`^[a-zA-Z0-9_-]{6,64}$`)
 
+const MaxBackupBytes = 20 << 20
+
+var ErrBackupTooLarge = fmt.Errorf("備份超過還原上限 20 MiB（%d bytes）", MaxBackupBytes)
+
 type Snapshot struct {
 	Version    string                     `json:"version"`
 	AppVersion string                     `json:"appVersion"`
@@ -179,6 +183,11 @@ func (m *Manager) ExportSnapshot() ([]byte, int, error) {
 	if err != nil {
 		return nil, 0, err
 	}
+	if len(out) > MaxBackupBytes {
+		err := fmt.Errorf("%w，實際大小 %d bytes", ErrBackupTooLarge, len(out))
+		m.recordBackupErr(err.Error())
+		return nil, 0, err
+	}
 	return out, len(snap.Files), nil
 }
 
@@ -186,7 +195,10 @@ func (m *Manager) RestoreSnapshot(data []byte) (int, error) {
 	return m.restoreSnapshot(data, guard.Write)
 }
 func (m *Manager) restoreSnapshot(data []byte, write func(string, io.Reader) error) (int, error) {
-	if len(data) == 0 || len(data) > 20<<20 {
+	if len(data) > MaxBackupBytes {
+		return 0, ErrBackupTooLarge
+	}
+	if len(data) == 0 {
 		return 0, fmt.Errorf("備份檔大小無效")
 	}
 	var snap Snapshot

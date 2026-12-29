@@ -1,14 +1,19 @@
 name: CI
 on:
   push:
-    branches: [main]
+    branches: [main, test, 'test/**']
   pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
   verify:
+    timeout-minutes: 15
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -21,6 +26,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
+      - run: node --check internal/server/web/app.js
+      - run: node --check internal/server/web/sw.js
       - run: npm ci --prefix plugin-runner
       - run: go test ./...
       - run: go build ./...
@@ -28,4 +35,5 @@ jobs:
       - run: node --test scripts/*.test.mjs
       - run: node --test internal/server/web_test.mjs
       - run: python -m unittest discover -s scripts -p "test_*.py" -v
-      - run: python -m py_compile bot.py scripts/*.py
+      - run: |
+          python -c "from pathlib import Path; import py_compile; [py_compile.compile(p, doraise=True) for p in [Path('bot.py'), *Path('scripts').glob('*.py')]]"

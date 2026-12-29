@@ -45,15 +45,15 @@ func ParseEPUBMetaContext(ctx context.Context, zc *ZipCache, book library.Book) 
 	opfPath := "OEBPS/content.opf"
 	if cf := arch.FindEntry("META-INF/container.xml"); cf != nil {
 		b, _, err := arch.ReadEntryBytes(ctx, cf, 2<<20)
-		if err != nil {
-			return nil, err
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
 		var container struct {
 			Rootfiles []struct {
 				FullPath string `xml:"full-path,attr"`
 			} `xml:"rootfiles>rootfile"`
 		}
-		if xml.Unmarshal(b, &container) == nil && len(container.Rootfiles) > 0 && container.Rootfiles[0].FullPath != "" {
+		if err == nil && xml.Unmarshal(b, &container) == nil && len(container.Rootfiles) > 0 && container.Rootfiles[0].FullPath != "" {
 			opfPath = container.Rootfiles[0].FullPath
 		}
 	}
@@ -98,7 +98,8 @@ func ParseEPUBMetaContext(ctx context.Context, zc *ZipCache, book library.Book) 
 		Spine struct {
 			Toc      string `xml:"toc,attr"`
 			Itemrefs []struct {
-				IDRef string `xml:"idref,attr"`
+				Linear string `xml:"linear,attr"`
+				IDRef  string `xml:"idref,attr"`
 			} `xml:"itemref"`
 		} `xml:"spine"`
 	}
@@ -185,19 +186,23 @@ func ParseEPUBMetaContext(ctx context.Context, zc *ZipCache, book library.Book) 
 	if ncxPath != "" {
 		if nf := arch.FindEntry(ncxPath); nf != nil {
 			nb, _, err := arch.ReadEntryBytes(ctx, nf, 2<<20)
-			if err != nil {
-				return nil, err
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
 			}
-			parseNCXTitles(nb, path.Dir(ncxPath), tocTitles)
+			if err == nil {
+				parseNCXTitles(nb, path.Dir(ncxPath), tocTitles)
+			}
 		}
 	}
 	if len(tocTitles) == 0 && navPath != "" {
 		if nf := arch.FindEntry(navPath); nf != nil {
 			nb, _, err := arch.ReadEntryBytes(ctx, nf, 2<<20)
-			if err != nil {
-				return nil, err
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
 			}
-			parseNavTitles(string(nb), path.Dir(navPath), tocTitles)
+			if err == nil {
+				parseNavTitles(string(nb), path.Dir(navPath), tocTitles)
+			}
 		}
 	}
 
@@ -206,12 +211,40 @@ func ParseEPUBMetaContext(ctx context.Context, zc *ZipCache, book library.Book) 
 		title = book.Title
 	}
 
-	var chapters []EPUBChapter
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	var linear, supplemental, nav []manifestItem
 	for _, ref := range pkg.Spine.Itemrefs {
 		it, ok := manifest[ref.IDRef]
 		if !ok {
 			continue
 		}
+		media := strings.ToLower(strings.TrimSpace(it.MediaType))
+		ext := strings.ToLower(path.Ext(it.Href))
+		if media != "application/xhtml+xml" && media != "text/html" && !(media == "" && (ext == ".htm" || ext == ".html" || ext == ".xhtml")) {
+			continue
+		}
+		props := " " + strings.Join(strings.Fields(it.Properties), " ") + " "
+		switch {
+		case strings.Contains(props, " cover-image "):
+			continue
+		case strings.Contains(props, " nav "):
+			nav = append(nav, it)
+		case strings.EqualFold(ref.Linear, "no"):
+			supplemental = append(supplemental, it)
+		default:
+			linear = append(linear, it)
+		}
+	}
+	if len(linear) == 0 {
+		linear = supplemental
+	}
+	if len(linear) == 0 {
+		linear = nav
+	}
+	var chapters []EPUBChapter
+	for _, it := range linear {
 		chTitle := tocTitles[it.Href]
 		if chTitle == "" {
 			chTitle = fmt.Sprintf("第 %d 節", len(chapters)+1)

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"cloud-reader/internal/guard"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -505,10 +506,11 @@ func (m *Manager) runVolumeSplit(ctx context.Context, j *Job, req StartRequest, 
 		if groups, hasVols := GroupChaptersByVolume(req.Chapters); hasVols {
 			if len(groups) > 1 {
 				totalAll, doneOffset, archivedVols := len(req.Chapters), 0, 0
+				used := map[string]int{}
 				for gi, grp := range groups {
 					subReq := req
 					subReq.Chapters = grp.Chapters
-					subReq.VolumeLabel = grp.Label
+					subReq.VolumeLabel = UniqueVolumeLabel(grp.Label, used)
 					stoppedEarly, volDone, err := runOne(ctx, j, subReq, doneOffset, totalAll, gi+1, len(groups))
 					doneOffset += volDone
 					if err != nil {
@@ -710,6 +712,10 @@ func (m *Manager) archiveSingleNovelEPUB(ctx context.Context, j *Job, req StartR
 		}
 
 		chBody = guard.CleanXHTML(StripLeadingDuplicateTitleHTML(chBody, ch.Name))
+		if err := validateChapterBody(chBody); err != nil {
+			chStats.addFailure(ch.Name, err.Error())
+			return false, successCount, err
+		}
 
 		successCount++
 		chStats.Succeeded = successCount
@@ -907,6 +913,7 @@ func (m *Manager) archiveSingleNovelMarkdown(ctx context.Context, j *Job, req St
 	}
 
 	bookSubPath := "輕小說-MD/" + srcFolder + "/" + safeBook
+	var illustrations imageBudget
 	imgSubPath := bookSubPath + "/images"
 	imgSeq := 0
 	imgMap := make(map[string]string)
@@ -950,9 +957,13 @@ func (m *Manager) archiveSingleNovelMarkdown(ctx context.Context, j *Job, req St
 			}
 			continue
 		}
+		var imgErr error
 		preMD, chExpected := rewriteChapterImages(chHTML, func(c imageCandidate) string {
 			if c.Ignored {
 				stats.Ignored++
+				return ""
+			}
+			if imgErr != nil {
 				return ""
 			}
 			stats.Expected++
@@ -976,6 +987,9 @@ func (m *Manager) archiveSingleNovelMarkdown(ctx context.Context, j *Job, req St
 					return "\n\n![插圖](" + href + ")\n\n"
 				}
 			}
+			if imgErr = illustrations.reserve(); imgErr != nil {
+				return ""
+			}
 			data, ct, err := m.fetchImageCandidates(ctx, abs, req.SourceID, ch.URL)
 			if errors.Is(err, errIgnoredImage) {
 				stats.Expected--
@@ -988,6 +1002,10 @@ func (m *Manager) archiveSingleNovelMarkdown(ctx context.Context, j *Job, req St
 			}
 			imgSeq++
 			imgName := fmt.Sprintf("img_%03d%s", imgSeq, ExtFromMime(ct))
+			if !fullChapterExport(req, stoppedEarly) {
+				// A partial export must not overwrite another chapter's numbered image.
+				imgName = fmt.Sprintf("img_%x%s", sha256.Sum256(data), ExtFromMime(ct))
+			}
 			if err := stage.write(data, imgSubPath, imgName, ct); err != nil {
 				stats.addFailure(ch.Name, "圖片暫存寫入失敗: "+err.Error())
 				return ""
@@ -1004,7 +1022,14 @@ func (m *Manager) archiveSingleNovelMarkdown(ctx context.Context, j *Job, req St
 			stats.addFailure(ch.Name, "插圖章回傳 0 張圖")
 		}
 
-		mdBody := StripLeadingDuplicateTitleMD(reader.HTMLToMarkdown(preMD), ch.Name)
+		if imgErr != nil {
+			return false, successCount, imgErr
+		}
+		mdBody := StripLeadingDuplicateTitleMD(reader.HTMLToMarkdown(guard.Clean(preMD)), ch.Name)
+		if err := validateChapterBody(mdBody); err != nil && !strings.Contains(mdBody, "![插圖](") {
+			chStats.addFailure(ch.Name, err.Error())
+			return false, successCount, err
+		}
 		successCount++
 		chStats.Succeeded = successCount
 		if actualFirstIdx == 0 {
@@ -1065,6 +1090,11 @@ func (m *Manager) archiveSingleNovelMarkdown(ctx context.Context, j *Job, req St
 			return stoppedEarly, successCount, err
 		}
 		if err := stage.write([]byte(singleBuf.String()), "輕小說-MD/"+srcFolder+"/"+safeBook, safeBook+suffix+".md", "text/markdown"); err != nil {
+			return stoppedEarly, successCount, err
+		}
+	}
+	if isChapters && !m.UploadConfigured() {
+		if err := stage.prepareMarkdown(m.archive, bookSubPath, req, stoppedEarly); err != nil {
 			return stoppedEarly, successCount, err
 		}
 	}
@@ -1598,7 +1628,7 @@ type imageBudget int
 
 func (n *imageBudget) reserve() error {
 	if *n >= maxEPUBImages {
-		return fmt.Errorf("EPUB exceeds %d illustrations", maxEPUBImages)
+		return fmt.Errorf("archive exceeds %d illustrations", maxEPUBImages)
 	}
 	*n++
 	return nil

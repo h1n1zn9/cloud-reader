@@ -53,3 +53,16 @@ func TestWriteJSONCreatesParentAndWritesAtomically(t *testing.T) {
 		t.Fatalf("unexpected content: %s", b)
 	}
 }
+
+func TestRelativeAPIPaths(t *testing.T) {
+	for _, s := range []string{"./api/books", "foo/../api/books", "%2e/api/books", "%2E%2E/api/books", "API/books", "./API/x", "%252e%252fapi/x", "a%255cb", "x%00"} {
+		if isSafeHTMLURL("href", s) {
+			t.Error(s)
+		}
+	}
+	for _, s := range []string{"chapter2.html", "images/cover.jpg", "#sec1", "https://example.com/a"} {
+		if !isSafeHTMLURL("href", s) {
+			t.Error(s)
+		}
+	}
+}

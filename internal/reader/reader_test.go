@@ -183,3 +183,32 @@ func BenchmarkZipArchiveLookupAndCBZPages(b *testing.B) {
 		}
 	}
 }
+
+func TestOptionalMetadataAndSpine(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "fallback.epub")
+	f, err := os.Create(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	z := zip.NewWriter(f)
+	large := strings.Repeat("x", 2<<20+1)
+	for name, data := range map[string]string{"META-INF/container.xml": large, "toc.ncx": large, "nav.xhtml": large, "book.opf": `<package><manifest><item id="t" href="toc.ncx" media-type="application/x-dtbncx+xml"/><item id="n" href="nav.xhtml" properties="nav"/><item id="i" href="fake.html" media-type="image/jpeg"/><item id="x" href="extra.htm"/><item id="a" href="a.xhtml"/></manifest><spine><itemref idref="n"/><itemref idref="i"/><itemref idref="x" linear="NO"/><itemref idref="a"/></spine></package>`, "a.xhtml": "正文"} {
+		w, err := z.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = w.Write([]byte(data)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = z.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	cache := NewZipCache(nil)
+	defer cache.CloseAll()
+	meta, err := ParseEPUBMeta(cache, library.Book{ID: "fallback", Source: "local", SourceID: p, Format: "epub"})
+	if err != nil || len(meta.Chapters) != 1 || meta.Chapters[0].Href != "a.xhtml" || meta.Chapters[0].Title != "第 1 節" {
+		t.Fatal(meta, err)
+	}
+}

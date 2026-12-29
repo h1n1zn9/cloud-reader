@@ -15,6 +15,7 @@ import (
 	"cloud-reader/internal/gdrive"
 )
 
+var volumeRe = regexp.MustCompile(`(?i)_(?:第\d+(?:\.\d+)?[卷冊集](?:-after)?|番外|外傳|短篇集)(?:_p?\d+)*$`)
 var chunkRe = regexp.MustCompile(`(?i)^(.*?)_ch(\d+)-(\d+)$`)
 
 type driveItem struct {
@@ -242,6 +243,15 @@ func planMoves(files []driveItem) []movePlan {
 			newName = fmt.Sprintf("%s_ch%03d-%03d%s", bookName, a, b, ext)
 		}
 
+		if ext == ".epub" {
+			base := bookName
+			if chunkRe.MatchString(stem) {
+				base = strings.TrimSuffix(base, "_inc")
+			}
+			if title := volumeRe.ReplaceAllString(base, ""); title != "" {
+				bookName = title
+			}
+		}
 		targetRel := rootBucket + "/" + sourceName + "/" + bookName
 		targets[strings.ToLower(targetRel+"/"+newName)]++
 		plans = append(plans, movePlan{

@@ -37,10 +37,12 @@ func main() {
 		log.Fatalf("init store: %v", err)
 	}
 
+	var driveInitErr error
 	var driveClient *gdrive.Client
 	if cfg.ServiceAccountJSON != "" {
 		tp, err := gdrive.NewTokenProviderFromJSON([]byte(cfg.ServiceAccountJSON), nil)
 		if err != nil {
+			driveInitErr = err
 			log.Printf("[WARN] SERVICE_ACCOUNT_JSON 無效: %v", err)
 		} else {
 			driveClient = gdrive.NewClient(tp)
@@ -49,12 +51,18 @@ func main() {
 	} else if _, err := os.Stat(cfg.ServiceAccountFile); err == nil {
 		tp, err := gdrive.NewTokenProviderFromFile(cfg.ServiceAccountFile, nil)
 		if err != nil {
+			driveInitErr = err
 			log.Printf("[WARN] 無法載入 %s: %v", cfg.ServiceAccountFile, err)
 		} else {
 			driveClient = gdrive.NewClient(tp)
 			log.Printf("[Drive] 已載入服務帳戶金鑰 (%s): %s", cfg.ServiceAccountFile, driveClient.ClientEmail())
 		}
 	} else {
+		if !os.IsNotExist(err) {
+			driveInitErr = err
+		} else if cfg.GDriveFolderID != "" {
+			driveInitErr = fmt.Errorf("已設定 GDRIVE_FOLDER_ID 但找不到服務帳戶金鑰 (%s)", cfg.ServiceAccountFile)
+		}
 		log.Printf("[Drive] 尚未找到服務帳戶金鑰 (%s)，請放入 JSON 並設定 GDRIVE_FOLDER_ID", cfg.ServiceAccountFile)
 	}
 
@@ -80,6 +88,7 @@ func main() {
 	}
 
 	srv := server.New(cfg, driveClient, store, srcMgr, nil)
+	srv.SetDriveInitError(driveInitErr)
 	archMgr := archiver.NewManager(cfg, srcMgr, func(ctx context.Context) {
 		_, _ = srv.ScanLibrary(ctx)
 	})
@@ -120,7 +129,7 @@ func main() {
 
 	// Always scan library in background on boot AND periodically every 10 minutes so newly crawled
 	// Google Drive books (from local PC or another device) appear automatically on iPhone!
-	if (driveClient != nil && cfg.GDriveFolderID != "") || cfg.LocalLibraryDir != "" {
+	if driveInitErr != nil || cfg.GDriveFolderID != "" || cfg.LocalLibraryDir != "" {
 		go func() {
 			runScan := func(label string) {
 				if archMgr.IsBusy() || bgCtx.Err() != nil {

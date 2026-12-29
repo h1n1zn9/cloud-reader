@@ -51,3 +51,22 @@ class SyncPrefsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StopTest(unittest.TestCase):
+    def test_terminal_status(self):
+        for count, start, expected, cursor in ((2, 1, "error", 1), (16, 1, "error", 16), (1, 1, "done", 2), (1, 2, "error", 2)):
+            task = {"id": "t", "sourceId": 1, "itemType": 0, "chapters": [{}] * count, "startFrom": start}
+            responses = [{"job": {"id": "j"}}, {"jobs": [{"id": "j", "status": "done"}]}]
+            if count == 2:
+                responses[1]["jobs"][0].update(status="error", error="HTTP 429")
+            with (self.subTest(count=count, start=start), patch.object(mod, "STOP_REQUESTED", False),
+                  patch.object(mod, "sync_source_prefs"), patch.object(mod.time, "sleep"),
+                  patch.object(mod, "api_json", side_effect=responses),
+                  patch.object(mod, "sleep_interruptible", side_effect=lambda *a, **kw: setattr(mod, "STOP_REQUESTED", True)),
+                  patch("builtins.print") as log, patch.object(mod, "report_progress") as report):
+                mod._execute_task("local", "remote", "", task)
+                self.assertEqual("任務完成！" in str(log.call_args_list), expected == "done")
+                terminal = [c for c in report.call_args_list if c.args[3] != "running"]
+                self.assertEqual([c.args[3] for c in terminal], [expected])
+                self.assertEqual(terminal[0].kwargs["cursor"], cursor)

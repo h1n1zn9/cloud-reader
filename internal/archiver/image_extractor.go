@@ -206,7 +206,7 @@ func isPlaceholderURL(raw string) bool {
 	}
 	for _, kw := range []string{
 		"placeholder", "spacer", "blank.gif", "blank.png", "transparent.gif",
-		"transparent.png", "1x1", "pixel.gif", "pixel.png", "tracking",
+		"transparent.png", "1x1", "pixel.", "tracking",
 		"tracker", "beacon", "analytics", "collect.gif",
 	} {
 		if strings.Contains(base, kw) || strings.Contains(path, "/"+kw) {
@@ -256,11 +256,8 @@ func decorativeReason(n *html.Node) string {
 	}
 	w, wok := parseDimension(attrVal(n, "width"))
 	h, hok := parseDimension(attrVal(n, "height"))
-	if wok && hok && w <= 1 && h <= 1 {
-		return "1x1 size"
-	}
-	if (wok && w == 0) || (hok && h == 0) {
-		return "zero size"
+	if (wok && w <= 1) || (hok && h <= 1) {
+		return "tiny dimension"
 	}
 	ident := strings.ToLower(attrVal(n, "class") + " " + attrVal(n, "id"))
 	for _, kw := range []string{"tracking-pixel", "tracking_pixel", "tracker-pixel", "beacon", "spacer", "placeholder-img", "lazy-placeholder"} {

@@ -41,3 +41,42 @@ class ImageSecurity(unittest.TestCase):
                 else:
                     with self.assertRaises(ValueError):
                         books.fetch_url_bytes("https://8.8.8.8/a.jpg")
+
+    def test_local_proxy(self):
+        path = "/api/img-proxy?url=https%3A%2F%2Fexample.org%2Fa.jpg"
+        base = "http://127.0.0.1:3042"
+        with patch("urllib.request.OpenerDirector.open") as request:
+            for invalid in ("/api/auth/login", "/../secret", "/api/img-proxy?url=%2e%2e/secret"):
+                with self.assertRaises(ValueError):
+                    books.fetch_local_proxy_image(base, invalid)
+            for host in ("http://example.org:80", base + "@example.org", base + "/..", "http://localhost:0"):
+                with self.assertRaises(ValueError):
+                    books.fetch_local_proxy_image(host, path)
+            request.assert_not_called()
+            response = io.BytesIO(b"image")
+            response.status = 200
+            response.headers = {"Content-Type": "image/png"}
+            request.return_value = response
+            self.assertEqual(books.fetch_local_proxy_image(base, path), (b"image", "image/png"))
+            self.assertEqual(request.call_args.args[0].full_url, base + path)
+        with self.assertRaises(ValueError):
+            books.NoImageRedirect().redirect_request(Request(base + path), None, 302, "", {}, "https://example.org")
+
+    def test_layer_three_routes_cover_and_illustrations(self):
+        local = "http://127.0.0.1:3042"
+        path = "/api/img-proxy?url=https%3A%2F%2Fexample.org%2Fi"
+        external = "https://example.org/page.jpg"
+        replies = [{}, {"list": [{"name": "book", "link": "link"}]},
+                   {"imageUrl": external, "chapters": [{"name": "插圖", "url": "ch"}]},
+                   {"html": f'<img src="{path}"><img src="{external}">'}]
+        image = (b"x" * 8192, "image/png")
+        with (patch.object(books, "_ensure_temp_local_server", return_value=(local, None, None)),
+              patch.object(books, "_api_local", side_effect=replies), patch.object(books.time, "sleep"),
+              patch.object(books, "fetch_local_proxy_image", return_value=image) as proxy,
+              patch.object(books, "fetch_url_bytes", return_value=image) as remote):
+            volumes, cover, mime = books.fetch_cross_source_illustrations("book", None)
+            self.assertEqual((cover, mime), image)
+            self.assertEqual(volumes[1], [image, image])
+            self.assertEqual(proxy.call_count, 2)
+            proxy.assert_called_with(local, path)
+            remote.assert_called_once_with(external, timeout=20)

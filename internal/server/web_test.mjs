@@ -7,11 +7,11 @@ const read = file => readFileSync(new URL('./web/' + file, import.meta.url), 'ut
 const app = read('app.js');
 // Exercise the actual IIFE helpers without booting the reader UI.
 function helpers(names, globals = {}) {
-  const context = vm.createContext({ TextEncoder, ...globals });
+  const context = vm.createContext({ TextEncoder, encoder: new TextEncoder(), ...globals });
   for (const name of names) {
     const start = app.indexOf('function ' + name + '(');
     assert.ok(start >= 0);
-    vm.runInContext(app.slice(start, app.indexOf('\n  }', start) + 4), context);
+    vm.runInContext(app.slice(app.slice(start - 6, start) === 'async ' ? start - 6 : start, app.indexOf('\n  }', start) + 4), context);
   }
   return context;
 }
@@ -30,7 +30,7 @@ test('progress limits UTF-8 bytes and reports 401', async () => {
   let body, login, warning;
   const { sendProgress } = helpers(['trimChapterPositions', 'sendProgress'], {
     CSRF_HEADER: {}, console: { warn: (_, status) => warning = status },
-    show: (id, visible) => login = visible && id,
+    handleUnauthorized: () => login = 'login-view',
     fetch: async (_, options) => { body = options.body; return { ok: false, status: 401 }; },
   });
   const chapterPositions = Object.fromEntries(Array.from({ length: 300 }, (_, i) => [i, '書'.repeat(60)]));
@@ -94,4 +94,84 @@ test('offline hit returns immediately and survives failed refresh', async () => 
   sw.staleWhileRevalidate(event, 'cr-offline-v1', cache, await cache.match('book'));
   await pending;
   assert.equal(await (await cache.match('book')).text(), 'new');
+});
+
+test('login clears password before request and after either result', async () => {
+  for (const fail of [true, false]) {
+    const field = { value: 'secret' };
+    let submit, sent, visible;
+    const start = app.indexOf("on('login-form'");
+    vm.runInNewContext(app.slice(start, app.indexOf('const searchWithOpenCC', start)), {
+      on: (_, __, fn) => submit = fn, $: id => id === 'login-password' ? field : {},
+      show: (id, value) => { if (id === 'login-view') visible = value; },
+      loadAll() {}, unauthorizedCleanup: null,
+      postJson: async (_, body) => {
+        sent = [body.password, field.value];
+        field.value = 'refilled';
+        if (fail) throw Error('denied');
+      },
+    });
+    await submit({ preventDefault() {} });
+    assert.deepEqual(sent, ['secret', '']);
+    assert.equal(field.value, '');
+    assert.equal(visible, fail ? undefined : false);
+  }
+});
+
+test('401 and logout close private UI and coalesce cleanup', async () => {
+  for (const route of ['api', 'progress', 'logout']) {
+    const elements = {}, visibility = {};
+    const $ = id => elements[id] ??= { value: 'secret', src: 'image', text: 'private',
+      replaceChildren() { this.text = ''; }, removeAttribute(key) { delete this[key]; } };
+    let stops = 0, wipes = 0;
+    const ctx = helpers(['api', 'logout', 'handleUnauthorized', 'resetPrivateUI', 'sendProgress', 'trimChapterPositions'], {
+      $, show: (id, value) => visibility[id] = value, state: {}, initialState: () => ({}),
+      unauthorizedCleanup: null, clearPrivateSwCaches: async () => { wipes++; },
+      audioState: { book: {} }, stopAndCloseAudio() { stops++; }, document: { querySelectorAll: () => [] },
+      loads: new Map(), pendingProgressPayload: new Map(), preflightOpenMap: new Map(),
+      archiveDoneHandledKeys: new Set(), archiveActiveSeenBooks: new Set(),
+      rebuildBookIndex() {}, rebuildFavIndex() {}, rebuildSourceIndex() {}, revokeMangaBlobURLs() {},
+      progressSaveTimer: null, localMirrorTimer: null, setTimeout, clearTimeout, Headers, AbortController,
+      CSRF_HEADER: {}, toast() {}, fetch: async () => route === 'logout'
+        ? { ok: true, text: async () => '{}' } : { status: 401 },
+    });
+    if (route === 'api') await assert.rejects(ctx.api('/api/books'), /unauthorized/);
+    if (route === 'logout') await ctx.logout();
+    if (route === 'progress') {
+      ctx.sendProgress({ bookId: 'b' }, false);
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    assert.equal(visibility['login-view'], true);
+    for (const id of ['novel-toc-drawer', 'novel-vol-drawer', 'novel-settings-sheet', 'modal-overlay',
+      'lightbox', 'novel-reader', 'manga-reader', 'online-detail', 'novel-home', 'audio-mini-bar'])
+      assert.equal(visibility[id], false, id);
+    assert.equal($('login-password').value, '');
+    assert.equal($('modal-body').text, '');
+    assert.equal($('lightbox-img').src, undefined);
+    await ctx.handleUnauthorized();
+    assert.deepEqual([stops, wipes], [1, 1]);
+  }
+});
+
+test('login covers reader overlays', () => {
+  const css = read('app.css');
+  const z = selector => Number(css.split(selector + ' {')[1].split('}')[0].match(/z-index:\s*(\d+)/)[1]);
+  for (const selector of ['.lightbox', '.overlay', '.drawer', '.sheet']) assert.ok(z('#login-view') > z(selector));
+});
+
+test('shell and asset versions agree', () => {
+  const sw = read('sw.js'), html = read('index.html');
+  const version = app.match(/APP_ASSET_VERSION = '(\d+)'/)[1];
+  assert.equal(sw.match(/APP_VERSION = '(\d+)'/)[1], version);
+  assert.equal(html.match(/app\.css\?v=(\d+)/)[1], version);
+  assert.equal(html.match(/app\.js\?v=(\d+)/)[1], version);
+  assert.ok(Number(version) >= 54 && Number(sw.match(/cr-shell-v(\d+)/)[1]) >= 41);
+});
+
+test('CI covers development branches and checks both scripts', () => {
+  const ci = readFileSync(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
+  assert.match(ci, /branches: .*main.*test\/\*\*/);
+  for (const file of ['app.js', 'sw.js']) assert.ok(ci.includes('node --check internal/server/web/' + file));
+  for (const step of ['timeout-minutes: 15', 'cancel-in-progress: true', 'py_compile', 'github.ref'])
+    assert.ok(ci.includes(step));
 });

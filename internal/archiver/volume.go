@@ -23,7 +23,7 @@ var (
 	volEpRe       = regexp.MustCompile(`(?i)^(Ep|Alter)\.?\s*([0-9０-９]+(?:\.[0-9０-９]+)?)(?:\s|$)`)
 	volPreStoryRe = regexp.MustCompile(`^(前日[譚谭])(?:[^\n]*?(〈[上中下]〉|（[上中下]）|\([上中下]\)))?\s+\S+`)
 	volShortSeqRe = regexp.MustCompile(`^(?:(?:DB|BD)特典\s+\S+\s+)?(結|新)\s*([0-9０-９]+)\s+\S+`)
-	volNamedRe    = regexp.MustCompile(`(?i)^(SSS短篇集|SS短篇集|短篇集[0-9０-９零一二三四五六七八九十]*|生賀短篇|外[傳传][0-9０-９零一二三四五六七八九十]*|番外篇?[0-9０-９零一二三四五六七八九十]*|Web番外(?:\s+\S+)?|Special\s+book|特典集?[0-9０-９零一二三四五六七八九十]*|單行本|单行本|Web版|文[庫库]版|書[籍书]版)\s+\S+`)
+	volNamedRe    = regexp.MustCompile(`(?i)^(SSS短篇集|SS短篇集|短篇集[0-9０-９零一二三四五六七八九十]*|生賀短篇|外[傳传][0-9０-９零一二三四五六七八九十]*|番外篇?[0-9０-９零一二三四五六七八九十]*|Web番外(?:\s+\S+)?|Special\s+book|特典集?[0-9０-９零一二三四五六七八九十]*|單行本|单行本|Web版|文[庫库]版|書[籍书]版)(?:\s+\S+|$)`)
 )
 
 func toHalfWidthDigits(s string) string {
@@ -357,4 +357,25 @@ func StripLeadingDuplicateTitleMD(mdBody, chName string) string {
 		i++
 	}
 	return strings.Join(lines[i:], "\n")
+}
+
+// UniqueVolumeLabel reserves a case-insensitive filename within one book.
+func UniqueVolumeLabel(label string, used map[string]int) string {
+	base := SafeFileName(label)
+	key := strings.ToLower(base)
+	if used[key] == 0 {
+		used[key] = 1
+		return label
+	}
+	for {
+		used[key]++
+		suffix := fmt.Sprintf("_p%d", used[key])
+		r := []rune(base)
+		candidate := string(r[:min(len(r), 70-len(suffix))]) + suffix
+		k := strings.ToLower(candidate)
+		if used[k] == 0 {
+			used[k] = 1
+			return candidate
+		}
+	}
 }

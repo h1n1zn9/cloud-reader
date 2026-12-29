@@ -92,7 +92,24 @@ func isSafeHTMLURL(key, raw string) bool {
 		return isSafeReaderAssetPath(s)
 	}
 	// Block relative /api/ bypasses or traversal in src/href
-	return !strings.HasPrefix(strings.ToLower(s), "api/") && !strings.HasPrefix(path.Clean(s), "..")
+	p := u.Path
+	for depth := 0; depth < 4; depth++ {
+		if strings.ContainsAny(p, "\\\x00") || strings.HasPrefix(p, "/") {
+			return false
+		}
+		clean := strings.ToLower(path.Clean(p))
+		if clean == "api" || strings.HasPrefix(clean, "api/") || strings.HasPrefix(clean, "..") {
+			return false
+		}
+		if !strings.Contains(p, "%") {
+			return true
+		}
+		p, err = url.PathUnescape(p)
+		if err != nil {
+			return false
+		}
+	}
+	return false
 }
 
 func Clean(s string) string { return clean(s, false) }
@@ -108,6 +125,7 @@ func clean(s string, xhtml bool) string {
 		return ""
 	}
 	var b strings.Builder
+	b.Grow(len(s))
 	var walk func(*html.Node)
 	walk = func(n *html.Node) {
 		if n.Type == html.TextNode {

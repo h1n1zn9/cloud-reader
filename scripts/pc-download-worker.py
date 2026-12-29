@@ -232,6 +232,8 @@ def _execute_task(local_url, origin_url, secret, task):
         last_err = ""
         for det_try in range(6):
             if STOP_REQUESTED:
+                report_progress(origin_url, secret, task, "error", 0, 0, "電腦 Worker 已手動中斷",
+                                "stopped by user", book_name=book_name, cursor=task.get("cursor") or task.get("startFrom") or 1)
                 return
             try:
                 q = urllib.parse.urlencode({"url": link})
@@ -269,7 +271,11 @@ def _execute_task(local_url, origin_url, secret, task):
     if int(task.get("limit") or 0) > 0:
         end_at = min(end_at, start_from + int(task["limit"]) - 1)
 
-    target_count = max(1, end_at - start_from + 1)
+    target_count = end_at - start_from + 1
+    if target_count <= 0:
+        report_progress(origin_url, secret, task, "error", 0, 0, "章節範圍無效",
+                        f"起始章 {start_from} 超過終點 {end_at}", book_name=book_name, cursor=start_from)
+        return
     default_batch_size = 15 if item_type == 0 else 30
     vol_labels, has_volumes = ([""] * total_chs, False)
     if item_type != 0 and fmt != "md-chapters":
@@ -383,7 +389,7 @@ def _execute_task(local_url, origin_url, secret, task):
                 break
 
         if STOP_REQUESTED:
-            report_progress(origin_url, secret, task, "error", completed, target_count, "電腦 Worker 已手動中斷", "stopped by user", book_name=book_name)
+            report_progress(origin_url, secret, task, "error", completed, target_count, "電腦 Worker 已手動中斷", "stopped by user", book_name=book_name, cursor=cursor)
             return
 
         if job and job.get("status") == "done":
@@ -444,6 +450,11 @@ def _execute_task(local_url, origin_url, secret, task):
                 report_progress(origin_url, secret, task, "running", completed, target_count, f"遇錯誤暫停 5 分鐘後重試 ({hard_retries}/3)...", book_name=book_name)
                 sleep_interruptible(300, "錯誤冷卻 5 分鐘")
 
+    if STOP_REQUESTED or cursor <= end_at:
+        reason = "電腦 Worker 已手動中斷" if STOP_REQUESTED else "下載未完成"
+        report_progress(origin_url, secret, task, "error", completed, target_count, reason, reason,
+                        book_name=book_name, cursor=cursor)
+        return
     print(f"       ✅ 任務完成！《{book_name}》已整理上傳至 Google Drive！", flush=True)
     report_progress(origin_url, secret, task, "done", target_count, target_count, f"✅ 已整理上傳至 Google Drive（共 {target_count} 章）！", book_name=book_name, cursor=cursor)
 

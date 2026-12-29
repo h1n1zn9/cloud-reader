@@ -1,8 +1,10 @@
 package server
 
 import (
+	"cloud-reader/internal/ops"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -539,8 +541,13 @@ func (s *Server) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "ops not initialized"})
 		return
 	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 20<<20))
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, ops.MaxBackupBytes))
 	if err != nil {
+		var limit *http.MaxBytesError
+		if errors.As(err, &limit) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": ops.ErrBackupTooLarge.Error()})
+			return
+		}
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}

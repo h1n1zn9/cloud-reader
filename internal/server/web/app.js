@@ -8,7 +8,8 @@
   const progressPct = (cur, total) => total > 0 ? Math.min(100, Math.round((cur / total) * 100)) : 0;
   const parseJsonSafe = (raw, fb) => { try { return JSON.parse(raw || '') ?? fb; } catch { return fb; } };
 
-  const APP_ASSET_VERSION = '52';
+  const APP_ASSET_VERSION = '54';
+  const encoder = new TextEncoder();
   const SW_RELOAD_GUARD_KEY = 'cr_sw_reload_guard_v1';
   const SW_UPDATE_CHECK_COOLDOWN_MS = 15000;
   const OFFLINE_CACHE_NAME = 'cr-offline-v1';
@@ -43,7 +44,7 @@
     p.audioTapSeek = p.audioTapSeek === true;
     return p;
   }
-  const state = {
+  const initialState = () => ({
     activeTab: 'shelf',
     books: [], progress: {}, stats: null, sources: [], repos: [], favorites: [],
     categories: DEFAULT_CATS.slice(),
@@ -64,7 +65,8 @@
     globalSearchSeq: 0, globalSearchGroups: [],
     userId: '', profile: null, passwordRequired: false,
     updateStatus: null, backupStatus: null, offlineStats: null, offlineJobCancel: false,
-  };
+  });
+  const state = initialState();
 
   const prefetched = new Set();
   const offlinePrefetched = new Set();
@@ -248,8 +250,7 @@
     try {
       const res = await fetch(path, { ...opts, method, headers, signal: controller.signal });
       if (res.status === 401) {
-        clearPrivateSwCaches().catch(() => {});
-        resetPrivateUI();
+        handleUnauthorized();
         throw new Error('unauthorized');
       }
       const text = await res.text();
@@ -293,13 +294,42 @@
       } catch { finish(null); }
     });
   }
+  let unauthorizedCleanup = null;
+  function handleUnauthorized() {
+    if (!unauthorizedCleanup) {
+      unauthorizedCleanup = clearPrivateSwCaches().catch(() => {});
+      resetPrivateUI();
+    }
+    return unauthorizedCleanup;
+  }
   function resetPrivateUI() {
-    state.books = []; state.favorites = []; state.progress = {}; state.profile = null;
-    state.driveDetailSeries = null; state.novelHomeSeries = null; state.novelHomeBook = null;
-    rebuildBookIndex(); rebuildFavIndex();
-    ['online-detail', 'novel-home', 'manga-reader', 'novel-reader', 'modal-overlay', 'lightbox'].forEach((id) => show(id, false));
     show('login-view', true);
-    renderActiveTab();
+    if ($('login-password')) $('login-password').value = '';
+    if (audioState.book) stopAndCloseAudio();
+    for (const key of loads.keys()) cancelLoad(key);
+    revokeMangaBlobURLs();
+    clearTimeout(progressSaveTimer);
+    clearTimeout(localMirrorTimer);
+    pendingProgressPayload.clear();
+    for (const { controller } of preflightOpenMap.values()) controller.abort();
+    preflightOpenMap.clear();
+    archiveDoneHandledKeys.clear();
+    archiveActiveSeenBooks.clear();
+    Object.assign(state, initialState(), {
+      activeTab: state.activeTab, passwordRequired: state.passwordRequired, offlineJobCancel: true,
+      globalSearchSeq: state.globalSearchSeq + 1, novelHomeSeq: state.novelHomeSeq + 1,
+      novelHomeOpenSeq: state.novelHomeOpenSeq + 1, novelAudiobook: null,
+    });
+    rebuildBookIndex(); rebuildFavIndex(); rebuildSourceIndex();
+    ['online-detail', 'novel-home', 'manga-reader', 'novel-reader', 'novel-toc-drawer',
+      'novel-vol-drawer', 'novel-settings-sheet', 'modal-overlay', 'lightbox', 'audio-mini-bar',
+      'novel-audio-locate', 'global-search-panel'].forEach((id) => show(id, false));
+    ['modal-title', 'modal-body', 'detail-body', 'novel-home-body', 'novel-content', 'manga-stage',
+      'novel-toc-list', 'novel-vol-list', 'global-search-body', 'online-grid', 'settings-body',
+      'shelf-grid', 'drive-folder-grid', 'drive-book-grid', 'audio-mini-title', 'audio-mini-track']
+      .forEach((id) => $(id)?.replaceChildren());
+    ['lightbox-img', 'audio-mini-cover'].forEach((id) => $(id)?.removeAttribute('src'));
+    document.querySelectorAll('input[type=search]').forEach((input) => { input.value = ''; });
   }
   async function clearPrivateSwCaches() {
     clearPrivateMemoryCaches();
@@ -407,14 +437,18 @@
   const toTrad = (s) => convertCached(s, openccConverter, openccTradCache);
   const toSimp = (s) => convertCached(s, openccT2CN, openccSimpCache);
   function matchBilingual(haystack, rawQuery) {
+    return matchPreparedBilingual(haystack, prepareBilingualQuery(rawQuery));
+  }
+  function prepareBilingualQuery(rawQuery) {
     const q = String(rawQuery || '').trim().toLowerCase();
+    return { q, qTrad: q && toTrad(q).toLowerCase(), qSimp: q && toSimp(q).toLowerCase() };
+  }
+  function matchPreparedBilingual(haystack, { q, qTrad, qSimp }) {
     if (!q) return true;
     const h = String(haystack || '').toLowerCase();
     if (h.includes(q)) return true;
     if (!openccConverter && !openccT2CN) return false;
-    const qTrad = toTrad(q).toLowerCase();
     if (qTrad && toTrad(h).toLowerCase().includes(qTrad)) return true;
-    const qSimp = toSimp(q).toLowerCase();
     return Boolean(qSimp && (h.includes(qSimp) || toSimp(h).toLowerCase().includes(qSimp)));
   }
   function sourcePrefersSimplified(src) {
@@ -648,8 +682,7 @@
       if (boot.appTitle) { if ($('login-title')) $('login-title').textContent = boot.appTitle; document.title = boot.appTitle; }
       state.passwordRequired = Boolean(boot.passwordRequired);
       if (boot.passwordRequired && !boot.authenticated) {
-        await clearPrivateSwCaches();
-        resetPrivateUI();
+        await handleUnauthorized();
         if ($('shelf-subtitle')) $('shelf-subtitle').textContent = '請先輸入密碼解鎖';
         return;
       }
@@ -668,9 +701,7 @@
   }
   async function logout() {
     try { await api('/api/auth/logout', { method: 'POST' }); } catch {}
-    if (audioState.book) stopAndCloseAudio();
-    await clearPrivateSwCaches();
-    resetPrivateUI();
+    await handleUnauthorized();
     toast('已登出並清除裝置私密快取');
   }
   async function loadAll() {
@@ -860,7 +891,12 @@
     const pillHost = $('shelf-cat-pills');
     const counts = { __all__: state.favorites.length, __uncat__: 0 };
     state.categories.forEach((c) => { counts[c] = 0; });
+    let mangaCnt = 0, novelCnt = 0, audioCnt = 0, unreadBooks = 0;
     state.favorites.forEach((f) => {
+      if (f.itemType === 0) mangaCnt++;
+      if (f.itemType === 2) novelCnt++;
+      if (f.itemType === 3) audioCnt++;
+      if (f.unreadCount > 0) unreadBooks++;
       const cs = f.categories || [];
       if (!cs.length) counts.__uncat__++;
       else cs.forEach((c) => { counts[c] = (counts[c] || 0) + 1; });
@@ -869,35 +905,41 @@
     if (counts.__uncat__ > 0) pills.push({ id: '__uncat__', label: `未分類 (${counts.__uncat__})` });
     if (!pills.some((p) => p.id === state.shelfCat)) state.shelfCat = '__all__';
     pillHost.innerHTML = pills.map((p) => `<button class="chip ${p.id === state.shelfCat ? 'active' : ''}" data-cat="${escapeAttr(p.id)}" type="button">${escapeHtml(p.label)}</button>`).join('');
-    pillHost.querySelectorAll('.chip').forEach((btn) => { btn.onclick = () => { state.shelfCat = btn.dataset.cat; renderShelf(); }; });
-
-    const mangaCnt = state.favorites.filter((f) => f.itemType === 0).length;
-    const novelCnt = state.favorites.filter((f) => f.itemType === 2).length;
-    const audioCnt = state.favorites.filter((f) => f.itemType === 3).length;
-    const unreadBooks = state.favorites.filter((f) => (f.unreadCount || 0) > 0).length;
+    pillHost.onclick = (event) => {
+      const btn = event.target.closest('.chip');
+      if (btn) { state.shelfCat = btn.dataset.cat; renderShelf(); }
+    };
     $('shelf-subtitle').textContent = `${state.favorites.length} 部收藏 · ${mangaCnt} 漫畫 · ${novelCnt} 輕小說 · ${audioCnt} 有聲` + (unreadBooks > 0 ? ` · 🔴 ${unreadBooks} 部有新章` : '');
     renderShelfUpdateBanner();
     renderContinueStrip();
 
     const q = state.shelfSearch.trim().toLowerCase();
+    const preparedQuery = prepareBilingualQuery(q);
     const typeMap = { manga: 0, novel: 2, audiobook: 3 };
     let list = state.favorites.filter((f) => {
       if (state.shelfCat === '__uncat__' && (f.categories || []).length > 0) return false;
       if (state.shelfCat !== '__all__' && state.shelfCat !== '__uncat__' && !(f.categories || []).includes(state.shelfCat)) return false;
       if (state.shelfType in typeMap && f.itemType !== typeMap[state.shelfType]) return false;
-      return !q || matchBilingual(f.name, q) || matchBilingual(f.sourceName, q) || matchBilingual(f.note, q);
+      return !q || matchPreparedBilingual(f.name, preparedQuery) || matchPreparedBilingual(f.sourceName, preparedQuery) || matchPreparedBilingual(f.note, preparedQuery);
     });
+    const times = new Map();
+    if (state.shelfSort !== 'name') {
+      for (const f of list) {
+        const progress = state.shelfSort === 'recent' && state.progress[favProgressKey(f)];
+        times.set(f, { added: +new Date(f.addedAt || 0), updated: progress ? +new Date(progress.updatedAt) : 0 });
+      }
+    }
     list.sort((a, b) => {
       if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
       if (state.shelfSort === 'updated' && (b.unreadCount || 0) !== (a.unreadCount || 0)) return (b.unreadCount || 0) - (a.unreadCount || 0);
       if (state.shelfSort === 'rating' && (b.rating || 0) !== (a.rating || 0)) return (b.rating || 0) - (a.rating || 0);
       if (state.shelfSort === 'name') return (a.name || '').localeCompare(b.name || '', 'zh-Hant');
       if (state.shelfSort === 'recent') {
-        const ta = state.progress[favProgressKey(a)] ? new Date(state.progress[favProgressKey(a)].updatedAt).getTime() : 0;
-        const tb = state.progress[favProgressKey(b)] ? new Date(state.progress[favProgressKey(b)].updatedAt).getTime() : 0;
+        const ta = times.get(a).updated;
+        const tb = times.get(b).updated;
         if (tb !== ta) return tb - ta;
       }
-      return new Date(b.addedAt || 0).getTime() - new Date(a.addedAt || 0).getTime();
+      return times.get(b).added - times.get(a).added;
     });
 
     const grid = $('shelf-grid');
@@ -2463,12 +2505,13 @@
   }
   function sendProgress(payload, useBeacon, keepalive = true) {
     let body = JSON.stringify(payload);
-    const encoder = new TextEncoder();
+    let size = body.length <= 20000 ? 0 : encoder.encode(body).length;
     for (const max of [100, 30, 1]) {
-      if (encoder.encode(body).length <= 60000) break;
+      if (size <= 60000) break;
       body = JSON.stringify({ ...payload, chapterPositions: trimChapterPositions(payload.chapterPositions, payload.chapter, max) });
+      size = body.length <= 20000 ? 0 : encoder.encode(body).length;
     }
-    if (encoder.encode(body).length > 65536) {
+    if (size > 65536) {
       console.warn('[progress] sync failed: payload exceeds 64 KiB');
       return;
     }
@@ -2478,7 +2521,7 @@
     fetch('/api/progress', { method: 'POST', headers: { 'Content-Type': 'application/json', ...CSRF_HEADER }, body, keepalive })
       .then(res => {
         if (!res.ok) console.warn('[progress] sync failed:', res.status);
-        if (res.status === 401) show('login-view', true);
+        if (res.status === 401) handleUnauthorized();
       })
       .catch(err => console.warn('[progress] sync failed:', err));
   }
@@ -2709,8 +2752,17 @@
     document.querySelectorAll('.tabbar-btn').forEach((btn) => { btn.onclick = () => switchTab(btn.dataset.tab); });
     on('login-form', 'onsubmit', async (e) => {
       e.preventDefault(); show('login-error', false);
-      try { await postJson('/api/auth/login', { password: $('login-password').value }); show('login-view', false); await loadAll(); }
+      const password = $('login-password').value;
+      $('login-password').value = '';
+      try {
+        await postJson('/api/auth/login', { password });
+        await unauthorizedCleanup;
+        unauthorizedCleanup = null;
+        show('login-view', false);
+        await loadAll();
+      }
       catch (err) { $('login-error').textContent = err.message; show('login-error', true); }
+      finally { $('login-password').value = ''; }
     });
     const searchWithOpenCC = (query, render) => { render(); if (query.trim() && !openccConverter) ensureOpenCC().then(render).catch(() => {}); };
     const debouncedShelf = debounce(renderShelf, 120), debouncedHub = debounce(renderSourcesHub, 120), debouncedDrive = debounce(renderDriveBrowser, 120);
@@ -3646,7 +3698,9 @@
   }
   function stopAndCloseAudio() {
     cancelLoad('sentence'); ++audioState.loadSeq; audioState.timing = null;
-    saveAudioProgressNow({ beacon: false }); clearNovelAudioHighlight();
+    if (!unauthorizedCleanup) saveAudioProgressNow({ beacon: false });
+    else clearTimeout(audioState.remoteSaveTimer);
+    clearNovelAudioHighlight();
     const el = getAudioEl();
     if (el) { el.pause(); el.removeAttribute('src'); el.load(); }
     audioState.book = audioState.meta = audioState.pendingSeekSec = audioState.pendingStartPct = null; audioState.tracks = [];

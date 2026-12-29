@@ -56,8 +56,11 @@ type loginEntry struct {
 }
 
 type Server struct {
-	sessionSecret          []byte
+	sessionMACKey          []byte
 	sessionVersion         atomic.Int64
+	sessionMu              sync.Mutex
+	sessions               map[string]int64
+	driveInitErr           error
 	switchMu               sync.Mutex
 	switches               map[string]loginEntry
 	cfg                    *config.Config
@@ -103,7 +106,9 @@ func New(cfg *config.Config, drive *gdrive.Client, store *library.Store, srcMgr 
 	if _, err := rand.Read(secret); err != nil {
 		panic(err)
 	}
-	s := &Server{sessionSecret: secret,
+	key := hmac.New(sha256.New, secret)
+	key.Write([]byte(cfg.AppPassword))
+	s := &Server{sessionMACKey: key.Sum(nil),
 		cfg:         cfg,
 		drive:       drive,
 		store:       store,
@@ -142,6 +147,9 @@ func (s *Server) SetOps(o *ops.Manager) {
 func (s *Server) SetPCQueue(q *pcqueue.Manager) {
 	s.pcQueue = q
 }
+
+// SetDriveInitError is called before starting scans.
+func (s *Server) SetDriveInitError(err error) { s.driveInitErr = err }
 
 func (s *Server) ScanLibrary(ctx context.Context) (int, error) {
 	s.scanMu.Lock()
@@ -196,6 +204,12 @@ func (s *Server) ScanLibrary(ctx context.Context) (int, error) {
 	if s.drive != nil && s.cfg.GDriveFolderID != "" {
 		books, err := library.ScanGDrive(ctx, s.drive, s.cfg.GDriveFolderID)
 		merge("gdrive", books, err)
+	} else if s.drive == nil && (s.driveInitErr != nil || s.cfg.GDriveFolderID != "") {
+		err := s.driveInitErr
+		if err == nil {
+			err = errors.New("Google Drive client unavailable")
+		}
+		merge("gdrive", nil, err)
 	}
 	if s.cfg.LocalLibraryDir != "" {
 		books, err := library.ScanLocal(s.cfg.LocalLibraryDir)
@@ -495,15 +509,39 @@ func (s *Server) withCSRF(next http.Handler) http.Handler {
 // --- Auth ---
 
 func (s *Server) authToken() string {
-	return s.signSession(time.Now().Add(30*24*time.Hour).Unix(), s.sessionVersion.Load())
+	exp := time.Now().Add(30 * 24 * time.Hour).Unix()
+	token := s.signSession(exp, s.sessionVersion.Load())
+	s.sessionMu.Lock()
+	defer s.sessionMu.Unlock()
+	if s.sessions == nil {
+		s.sessions = make(map[string]int64)
+	}
+	// Evict the earliest expiry when the active session limit is reached.
+	if len(s.sessions) >= 1024 {
+		var oldest string
+		for id, until := range s.sessions {
+			if oldest == "" || until < s.sessions[oldest] {
+				oldest = id
+			}
+		}
+		delete(s.sessions, oldest)
+	}
+	s.sessions[token] = exp
+	return token
 }
 
 func (s *Server) signSession(exp, version int64) string {
-	payload := fmt.Sprintf("%d.%d", exp, version)
-	key := hmac.New(sha256.New, s.sessionSecret)
-	key.Write([]byte(s.cfg.AppPassword))
-	mac := hmac.New(sha256.New, key.Sum(nil))
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		panic(err)
+	}
+	return s.signedToken(exp, version, hex.EncodeToString(nonce[:]))
+}
+func (s *Server) signedToken(exp, version int64, nonce string) string {
+	payload := fmt.Sprintf("%d.%d.%s", exp, version, nonce)
+	mac := hmac.New(sha256.New, s.sessionMACKey)
 	mac.Write([]byte(payload))
+
 	return payload + "." + hex.EncodeToString(mac.Sum(nil))
 }
 
@@ -518,7 +556,7 @@ func (s *Server) isAuthed(r *http.Request) bool {
 		return false
 	}
 	parts := strings.Split(c.Value, ".")
-	if len(parts) != 3 || len(s.sessionSecret) != 32 {
+	if len(parts) != 4 || len(parts[2]) != 32 || len(s.sessionMACKey) != 32 {
 		return false
 	}
 	exp, err := strconv.ParseInt(parts[0], 10, 64)
@@ -526,7 +564,12 @@ func (s *Server) isAuthed(r *http.Request) bool {
 		return false
 	}
 	version, err := strconv.ParseInt(parts[1], 10, 64)
-	return err == nil && version == s.sessionVersion.Load() && hmac.Equal([]byte(c.Value), []byte(s.signSession(exp, version)))
+	if err != nil || version != s.sessionVersion.Load() || !hmac.Equal([]byte(c.Value), []byte(s.signedToken(exp, version, parts[2]))) {
+		return false
+	}
+	s.sessionMu.Lock()
+	defer s.sessionMu.Unlock()
+	return s.sessions[c.Value] == exp
 }
 
 func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
@@ -562,17 +605,8 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	}
 
 	uid := s.ensureUserID(w, r)
-	idx := s.store.GetIndex()
+	snapshot := s.store.GetSlimBooksSnapshot()
 	progress := s.store.GetUserProgress(uid)
-
-	slim := make([]library.Book, len(idx.Books))
-	for i, b := range idx.Books {
-		b.ImageFiles = nil
-		b.ChapterFiles = nil
-		b.AssetFiles = nil
-		b.AudioFiles = nil
-		slim[i] = b
-	}
 
 	var (
 		srcList      []sources.SourceMeta
@@ -615,8 +649,7 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 			"favoriteCount": len(favorites),
 			"hasLegacy":     s.hasLegacyUserData(),
 		},
-		"scannedAt":        idx.ScannedAt,
-		"books":            slim,
+		"scannedAt":        snapshot.ScannedAt,
 		"progress":         progress,
 		"sources":          srcList,
 		"repos":            repos,
@@ -635,8 +668,13 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
-	sum := sha256.Sum256(raw)
-	etag := `"` + hex.EncodeToString(sum[:8]) + `"`
+	// Append the pre-encoded array without making encoding/json rescan it.
+	raw = append(raw[:len(raw)-1], `,"books":`...)
+	digest := sha256.New()
+	digest.Write(raw)
+	snapshot.WriteTo(digest)
+	digest.Write([]byte("}"))
+	etag := `"` + hex.EncodeToString(digest.Sum(nil)[:8]) + `"`
 	w.Header().Set("ETag", etag)
 	w.Header().Set("Vary", "Cookie")
 	w.Header().Set("Cache-Control", "private, no-cache")
@@ -647,6 +685,8 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(raw)
+	snapshot.WriteTo(w)
+	io.WriteString(w, "}")
 }
 
 func checkCredential(r *http.Request, mu *sync.Mutex, store *map[string]loginEntry, valid func() bool) int {
@@ -752,7 +792,15 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 405, map[string]string{"error": "POST required"})
 		return
 	}
-	s.sessionVersion.Add(1)
+	if !s.isAuthed(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		return
+	}
+	if c, err := r.Cookie("cr_session"); err == nil {
+		s.sessionMu.Lock()
+		delete(s.sessions, c.Value)
+		s.sessionMu.Unlock()
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name: "cr_session", Secure: isHTTPS(r), Value: "",
 		Path:     "/",
@@ -962,25 +1010,28 @@ func (s *Server) handleProfileImportLegacy(w http.ResponseWriter, r *http.Reques
 
 func (s *Server) handleBooks(w http.ResponseWriter, r *http.Request) {
 	uid := s.ensureUserID(w, r)
-	idx := s.store.GetIndex()
-	progress := s.store.GetUserProgress(uid)
-
-	// Strip large per-file arrays from list payload to keep response tiny
-	slim := make([]library.Book, len(idx.Books))
-	for i, b := range idx.Books {
-		b.ImageFiles = nil
-		b.ChapterFiles = nil
-		b.AssetFiles = nil
-		b.AudioFiles = nil
-		slim[i] = b
+	snapshot := s.store.GetSlimBooksSnapshot()
+	progress, err := json.Marshal(s.store.GetUserProgress(uid))
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
 	}
-
-	writeJSON(w, http.StatusOK, map[string]any{
-		"scannedAt": idx.ScannedAt,
-		"userId":    uid,
-		"books":     slim,
-		"progress":  progress,
-	})
+	_, gzip := w.(*gzipResponseWriter)
+	tag := fmt.Sprintf(`"%s-%d-%d-%t-%x"`, uid, snapshot.Version, snapshot.ScannedAt.UnixNano(), gzip, sha256.Sum256(progress))
+	w.Header().Set("ETag", tag)
+	w.Header().Set("Cache-Control", "private, no-cache")
+	w.Header().Set("Vary", "Cookie, Accept-Encoding")
+	if checkETagMatch(r.Header.Get("If-None-Match"), tag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	// uid is restricted to URL-safe ASCII by ensureUserID.
+	fmt.Fprintf(w, `{"scannedAt":%q,"userId":%q,"books":`, snapshot.ScannedAt.Format(time.RFC3339Nano), uid)
+	snapshot.WriteTo(w)
+	io.WriteString(w, `,"progress":`)
+	w.Write(progress)
+	io.WriteString(w, "}\n")
 }
 
 func (s *Server) handleScan(w http.ResponseWriter, r *http.Request) {
@@ -1159,41 +1210,53 @@ func (s *Server) serveCover(w http.ResponseWriter, r *http.Request, book library
 
 func (s *Server) loadAndCacheCover(ctx context.Context, book library.Book) ([]byte, string, error) {
 	key := coverKey(book)
-	if s.coverMissing(key) {
-		return nil, "", nil
-	}
-	if data, ct, ok := s.store.ReadCoverCache(key); ok {
-		return data, ct, nil
-	}
-
-	// Singleflight cover fetch & thumbnail decode so concurrent mobile shelf loads don't duplicate work
-	s.coverMu.Lock()
-	if call, ok := s.coverFlight[key]; ok {
-		s.coverMu.Unlock()
-		select {
-		case <-call.done:
-			return call.data, call.ct, call.err
-		case <-ctx.Done():
+	for attempt := 0; ; attempt++ {
+		if ctx.Err() != nil {
 			return nil, "", ctx.Err()
 		}
-	}
-	call := &coverFlightCall{done: make(chan struct{})}
-	s.coverFlight[key] = call
-	s.coverMu.Unlock()
+		if s.coverMissing(key) {
+			return nil, "", nil
+		}
+		if data, ct, ok := s.store.ReadCoverCache(key); ok {
+			return data, ct, nil
+		}
 
-	data, ct, err := s.fetchCover(ctx, book, key)
-	s.coverMu.Lock()
-	if ctx.Err() == nil && (err != nil || len(data) == 0) {
-		s.missing.Store(key, time.Now().Add(30*time.Minute))
-	}
-	call.data = data
-	call.ct = ct
-	call.err = err
-	delete(s.coverFlight, key)
-	close(call.done)
-	s.coverMu.Unlock()
+		// Singleflight cover fetch & thumbnail decode so concurrent mobile shelf loads don't duplicate work
+		s.coverMu.Lock()
+		if call, ok := s.coverFlight[key]; ok {
+			s.coverMu.Unlock()
+			select {
+			case <-call.done:
+				if attempt < 2 && ctx.Err() == nil && coverContextError(call.err) {
+					continue
+				}
+				return call.data, call.ct, call.err
+			case <-ctx.Done():
+				return nil, "", ctx.Err()
+			}
+		}
+		call := &coverFlightCall{done: make(chan struct{})}
+		s.coverFlight[key] = call
+		s.coverMu.Unlock()
 
-	return data, ct, err
+		data, ct, err := s.fetchCover(ctx, book, key)
+		s.coverMu.Lock()
+		if ctx.Err() == nil && len(data) == 0 && (err == nil || errors.Is(err, fs.ErrNotExist)) {
+			s.missing.Store(key, time.Now().Add(30*time.Minute))
+		}
+		call.data = data
+		call.ct = ct
+		call.err = err
+		delete(s.coverFlight, key)
+		close(call.done)
+		s.coverMu.Unlock()
+
+		return data, ct, err
+	}
+
+}
+func coverContextError(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
 func (s *Server) serveMangaPages(w http.ResponseWriter, r *http.Request, book library.Book) {

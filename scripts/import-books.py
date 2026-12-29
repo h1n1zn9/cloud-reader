@@ -319,6 +319,30 @@ def fetch_url_bytes(url, referer="", timeout=20):
     req.image_addresses = addresses
     opener = urllib.request.build_opener(
         urllib.request.ProxyHandler({}), ImageRedirect(), ImageHTTP(), ImageHTTPS())
+    return read_image(opener, req, timeout)
+
+
+class NoImageRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise ValueError("Local image redirect blocked")
+
+
+def fetch_local_proxy_image(base_url, path_and_query, timeout=20):
+    match = re.fullmatch(r"http://(?:127\.0\.0\.1|localhost):([0-9]{1,5})", base_url)
+    if not match or not 1 <= int(match[1]) <= 65535:
+        raise ValueError("Invalid local image server")
+    if (not path_and_query.startswith("/api/img-proxy?") or
+            ".." in urllib.parse.unquote(path_and_query) or
+            re.search(r"[\x00-\x20\x7f#\\]", path_and_query)):
+        raise ValueError("Invalid local image path")
+    # Like _api_local, use the password-free helper, never the remote worker secret.
+    url = f"http://127.0.0.1:{match[1]}" + path_and_query
+    req = urllib.request.Request(url, headers={"User-Agent": DEFAULT_UA})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoImageRedirect())
+    return read_image(opener, req, timeout)
+
+
+def read_image(opener, req, timeout):
     with opener.open(req, timeout=timeout) as resp:
         if resp.status != 200:
             raise RuntimeError(f"HTTP {resp.status}")
@@ -461,9 +485,9 @@ def fetch_cross_source_illustrations(book_title, wanted_vols):
                     cov_u = det.get("imageUrl") or match.get("imageUrl")
                     pq = urllib.parse.urlencode({"url": cov_u, "sourceId": str(sid)})
                     try:
-                        cover_bytes, cover_ct = fetch_url_bytes(f"{base_url}/api/img-proxy?{pq}", timeout=20)
-                    except Exception:
-                        pass
+                        cover_bytes, cover_ct = fetch_local_proxy_image(base_url, f"/api/img-proxy?{pq}")
+                    except Exception as exc:
+                        print(f"   ⚠️ {sname} 封面下載失敗：{exc}", flush=True)
 
                 illus_chs = [c for c in reversed(det.get("chapters") or []) if is_illus_heading(c.get("name"))]
                 if not illus_chs:
@@ -486,13 +510,16 @@ def fetch_cross_source_illustrations(book_title, wanted_vols):
                     img_urls = img_src_re.findall(html_str)
                     fetched = []
                     for iu in img_urls:
-                        full_u = base_url + iu if iu.startswith("/") else iu
+                        path = iu[len(base_url):] if iu.startswith(base_url + "/") else iu
                         try:
-                            data, ct = fetch_url_bytes(full_u, timeout=20)
+                            if path.startswith("/api/img-proxy?"):
+                                data, ct = fetch_local_proxy_image(base_url, path)
+                            else:
+                                data, ct = fetch_url_bytes(iu, timeout=20)
                             if len(data) >= 8 * 1024:
                                 fetched.append((data, ct))
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            print(f"   ⚠️ {sname} 插圖下載失敗：{exc}", flush=True)
                     if fetched:
                         by_vol[vnum] = fetched
                         print(f"   🖼️ 已補入第 {vnum} 卷插圖（共 {len(fetched)} 張）", flush=True)
@@ -500,7 +527,8 @@ def fetch_cross_source_illustrations(book_title, wanted_vols):
 
                 if by_vol:
                     break
-            except Exception:
+            except Exception as exc:
+                print(f"   ⚠️ 補圖失敗：{exc}", flush=True)
                 continue
     finally:
         if proc is not None:

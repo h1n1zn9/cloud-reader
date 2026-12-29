@@ -4,11 +4,14 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"unicode"
+
+	"cloud-reader/internal/guard"
 )
 
 // ChapterStats tracks dispatched vs successfully fetched chapters.
@@ -105,9 +108,34 @@ func chapterContentRunes(rawHTML string) (textRunes, images int) {
 // validateChapterHTML rejects empty/placeholder chapter bodies so they
 // enter the retry path instead of being silently skipped or packaged.
 func validateChapterHTML(rawHTML string) error {
+	// Normalize legitimate source URLs (including root-relative and lazy images)
+	// before applying the reader's stricter URL policy.
+	body, _ := rewriteChapterImages(rawHTML, func(c imageCandidate) string {
+		if !c.Ignored {
+			for _, src := range c.URLs {
+				u, err := url.Parse(src)
+				if err == nil && (u.Scheme == "http" || u.Scheme == "https" || u.Scheme == "") && (u.Path != "" || u.Host != "") {
+					return `<img src="illustration.jpg">`
+				}
+			}
+		}
+		return ""
+	})
+	return validateChapterBody(guard.Clean(body))
+}
+
+var blockedChapter = regexp.MustCompile(`(?i)請(?:先)?登[入錄]|请(?:先)?登[录入]|登[入錄录]後閱讀|登录后阅读|vip章[節节]|需[訂订][閱阅]|accessdenied|cloudflare|403forbidden|captcha`)
+
+func validateChapterBody(rawHTML string) error {
 	text, images := chapterContentRunes(rawHTML)
 	if images >= 1 {
 		return nil
+	}
+	if text < 60 {
+		visible := html.UnescapeString(tagRe.ReplaceAllString(rawHTML, ""))
+		if blockedChapter.MatchString(strings.Join(strings.Fields(visible), "")) {
+			return fmt.Errorf("%w（登入、訂閱或存取限制提示）", ErrEmptyChapter)
+		}
 	}
 	if text < 5 {
 		return fmt.Errorf("%w（正文 %d 字、圖片 %d 張）", ErrEmptyChapter, text, images)

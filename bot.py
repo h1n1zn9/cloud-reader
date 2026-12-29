@@ -6,6 +6,7 @@ import tempfile
 import os
 import platform
 import shutil
+import subprocess
 import stat
 import sys
 import tarfile
@@ -54,6 +55,28 @@ def download_and_verify(url, destination, expected, max_bytes=MAX_NODE_ARCHIVE_B
         os.replace(partial, destination)
 
 
+def read_manifest(version):
+    with urllib.request.urlopen(f"https://nodejs.org/dist/{version}/SHASUMS256.txt", timeout=20) as response:
+        data = response.read(MAX_SHASUM_BYTES + 1)
+    if len(data) > MAX_SHASUM_BYTES:
+        raise ValueError("Node checksum list too large")
+    return data.decode("ascii")
+
+
+def latest_node22():
+    manifest = read_manifest("latest-v22.x")
+    versions = re.findall(r"^[a-fA-F0-9]{64} +node-(v22\.[0-9]+\.[0-9]+)-linux-x64\.tar\.gz$", manifest, re.M)
+    if len(versions) != 1:
+        raise ValueError("Invalid Node 22 manifest")
+    return versions[0]
+
+
+def version_key(version):
+    if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", version):
+        raise ValueError("Invalid NODE_VERSION")
+    return tuple(map(int, version[1:].split(".")))
+
+
 def ensure_portable_node():
     if not (Path(BASE_DIR) / "plugin-runner" / "runner.mjs").exists():
         return
@@ -63,22 +86,24 @@ def ensure_portable_node():
     # PATH already includes BIN_DIR, so check managed installations first.
     if not node.exists() and shutil.which("node"):
         return
-    version = os.environ.get("NODE_VERSION", "v22.14.0")
     try:
-        if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", version):
-            raise ValueError("Invalid NODE_VERSION")
-        if node.is_file() and marker.is_file() and marker.read_bytes().strip() == version.encode():
-            return
+        version = os.environ.get("NODE_VERSION") or latest_node22()
+        target = version_key(version)
+        if node.is_file():
+            try:
+                current = marker.read_text(encoding="ascii").strip() if marker.is_file() else subprocess.check_output(
+                    [str(node), "--version"], timeout=5, text=True).strip()
+                if version_key(current) >= target:
+                    return
+            except (ValueError, OSError, subprocess.SubprocessError):
+                current = "未知"
+            print(f"[Boot] ⚠️ Node {current} 版本過舊或無法確認，嘗試更新至 {version}", flush=True)
         directory.mkdir(exist_ok=True)
         arch = "arm64" if is_arm64 else "x64"
         root = f"node-{version}-linux-{arch}"
         filename = root + ".tar.gz"
         base = f"https://nodejs.org/dist/{version}/"
-        with urllib.request.urlopen(base + "SHASUMS256.txt", timeout=20) as response:
-            manifest = response.read(MAX_SHASUM_BYTES + 1)
-        if len(manifest) > MAX_SHASUM_BYTES:
-            raise ValueError("Node checksum list too large")
-        expected = parse_shasum(manifest.decode("ascii"), filename)
+        expected = parse_shasum(read_manifest(version), filename)
         with tempfile.TemporaryDirectory(dir=directory) as staging:
             archive = Path(staging) / filename
             binary = Path(staging) / "node"
@@ -86,7 +111,7 @@ def ensure_portable_node():
             download_and_verify(base + filename, archive, expected)
             with tarfile.open(archive, "r:gz") as tf:
                 member = tf.getmember(root + "/bin/node")
-                if not member.isfile() or not member.size:
+                if not member.isfile() or not 0 < member.size <= 256 * 1024 * 1024:
                     raise ValueError("Invalid Node executable")
                 with tf.extractfile(member) as src, binary.open("wb") as out:
                     shutil.copyfileobj(src, out, length=256 * 1024)
@@ -96,7 +121,7 @@ def ensure_portable_node():
             os.replace(stamp, marker)
         print(f"[Boot] Node {version} 已就緒", flush=True)
     except Exception as e:
-        print(f"[Boot] 自動下載 Node 失敗 ({e})，Google Drive 書庫仍可正常運作", flush=True)
+        print(f"[Boot] ⚠️ Node 更新檢查或下載失敗 ({e})，{'保留既有 Node' if node.is_file() else '未安裝 Node'}", flush=True)
 
 
 def main():

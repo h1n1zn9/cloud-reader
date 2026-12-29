@@ -25,8 +25,10 @@ import (
 	"cloud-reader/internal/archiver"
 	"cloud-reader/internal/config"
 	"cloud-reader/internal/gdrive"
+	"cloud-reader/internal/guard"
 	"cloud-reader/internal/library"
 	"cloud-reader/internal/reader"
+	xhtml "golang.org/x/net/html"
 )
 
 type driveFile struct {
@@ -57,8 +59,8 @@ var (
 	chunkSuffixRe = regexp.MustCompile(`(?i)_ch(\d+)-(\d+)$`)
 	chLeadNumRe   = regexp.MustCompile(`^\s*(\d{1,5})\s*[|｜]\s*`)
 	bodyExtractRe = regexp.MustCompile(`(?is)<body[^>]*>(.*)</body>`)
-	imgTagRe      = regexp.MustCompile(`(?i)<img\b[^>]*\bsrc\s*=\s*["']([^"']+)["'][^>]*>`)
-	alreadyVolRe  = regexp.MustCompile(`(?i)^.+_(?:第\d+(?:\.\d+)?[卷冊集部]|Ep\.\d+|Alter\.\d+|前日譚|SSS短篇集|SS短篇集|短篇集|生賀短篇|外[傳传]|番外|Web番外|Special book|單行本|[結新]\d+).*\.epub$`)
+
+	alreadyVolRe = regexp.MustCompile(`(?i)^.+_(?:第\d+(?:\.\d+)?[卷冊集部]|Ep\.\d+|Alter\.\d+|前日譚|SSS短篇集|SS短篇集|短篇集|生賀短篇|外[傳传]|番外|Web番外|Special book|單行本|[結新]\d+).*\.epub$`)
 )
 
 func main() {
@@ -370,10 +372,7 @@ func main() {
 				if len(subBatches) > 1 {
 					lbl = fmt.Sprintf("%s_p%d", g.Label, si+1)
 				}
-				usedNames[lbl]++
-				if usedNames[lbl] > 1 {
-					lbl = fmt.Sprintf("%s_%d", lbl, usedNames[lbl])
-				}
+				lbl = archiver.UniqueVolumeLabel(lbl, usedNames)
 				fname := safeBook + "_" + archiver.SafeFileName(lbl) + ".epub"
 				imgCnt := 0
 				for _, c := range sub {
@@ -407,9 +406,9 @@ func main() {
 			continue
 		}
 
-		// Build and upload each volume EPUB
+		// Validate every volume before the first upload.
 		uploadedNames := map[string]bool{}
-		uploadFailed := false
+		uploadFailed := len(outputs) == 0
 		for oi, o := range outputs {
 			outPath := filepath.Join(tmpDir, fmt.Sprintf("out_%03d.epub", oi))
 			if err := buildVolumeEPUB(outPath, o.Title, author, bestCover, o.Chapters); err != nil {
@@ -417,7 +416,18 @@ func main() {
 				uploadFailed = true
 				break
 			}
-			st, _ := os.Stat(outPath)
+		}
+		for oi, o := range outputs {
+			if uploadFailed {
+				break
+			}
+			outPath := filepath.Join(tmpDir, fmt.Sprintf("out_%03d.epub", oi))
+			st, err := os.Stat(outPath)
+			if err != nil {
+				fmt.Println(err)
+				uploadFailed = true
+				break
+			}
 			fmt.Printf("   ⬆️  上傳 (%d/%d) %s (%.2f MB)...\n", oi+1, len(outputs), o.Filename, float64(st.Size())/1024/1024)
 			var upErr error
 			for attempt := 1; attempt <= 3; attempt++ {
@@ -674,20 +684,42 @@ func readEPUBChapters(epubPath string, fileRank int) (string, embeddedImg, []par
 			chDir = ""
 		}
 		var imgs []embeddedImg
-		bodyWithPlaceholders := imgTagRe.ReplaceAllStringFunc(content, func(tag string) string {
-			sub := imgTagRe.FindStringSubmatch(tag)
-			if len(sub) < 2 {
-				return tag
+		var body strings.Builder
+		z := xhtml.NewTokenizer(strings.NewReader(content))
+		for {
+			kind := z.Next()
+			if kind == xhtml.ErrorToken {
+				if z.Err() != io.EOF {
+					return "", embeddedImg{}, nil, z.Err()
+				}
+				break
 			}
-			src := strings.TrimSpace(sub[1])
+			raw := string(z.Raw())
+			if kind != xhtml.StartTagToken && kind != xhtml.SelfClosingTagToken {
+				body.WriteString(raw)
+				continue
+			}
+			token := z.Token()
+			if token.Data != "img" {
+				body.WriteString(raw)
+				continue
+			}
+			var src string
+			for _, attr := range token.Attr {
+				if attr.Key == "src" {
+					src = strings.TrimSpace(attr.Val)
+					break
+				}
+			}
 			low := strings.ToLower(src)
-			if strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://") || strings.HasPrefix(low, "data:") {
-				return tag
+			if strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://") || strings.HasPrefix(low, "data:") || strings.HasPrefix(low, "//") {
+				continue
 			}
+			src, _, _ = strings.Cut(src, "?")
 			resolved := resolveRel(chDir, src)
 			data, ok := readEntry(resolved)
-			if !ok || len(data) == 0 {
-				return ""
+			if src == "" || !ok || len(data) == 0 {
+				return "", embeddedImg{}, nil, fmt.Errorf("%s: 圖片 %q 缺失、空白、讀取失敗或超過 20 MiB", it.Href, resolved)
 			}
 			mime := archiver.MimeFromExt(path.Ext(resolved))
 			sum := sha256.Sum256(data)
@@ -698,8 +730,8 @@ func readEPUBChapters(epubPath string, fileRank int) (string, embeddedImg, []par
 				Ext:  archiver.ExtFromMime(mime),
 				Hash: hex.EncodeToString(sum[:12]),
 			})
-			return fmt.Sprintf(`<img src="{{IMG:%d}}" alt="illustration"/>`, idx)
-		})
+			fmt.Fprintf(&body, `<img src="{{IMG:%d}}" alt="illustration"/>`, idx)
+		}
 
 		order := 0
 		if nm := chLeadNumRe.FindStringSubmatch(title); len(nm) == 2 {
@@ -711,7 +743,7 @@ func readEPUBChapters(epubPath string, fileRank int) (string, embeddedImg, []par
 			FileRank:  fileRank,
 			SpineRank: si,
 			Title:     title,
-			BodyHTML:  strings.TrimSpace(bodyWithPlaceholders),
+			BodyHTML:  strings.TrimSpace(body.String()),
 			Images:    imgs,
 		})
 	}
@@ -916,6 +948,7 @@ func buildVolumeEPUB(outPath, title, author string, cover embeddedImg, chs []par
 			}
 			body = strings.ReplaceAll(body, fmt.Sprintf("{{IMG:%d}}", idx), "../"+href)
 		}
+		body = guard.CleanXHTML(body)
 		chID := fmt.Sprintf("ch_%04d", i+1)
 		chHref := fmt.Sprintf("Text/%s.xhtml", chID)
 		xhtml := fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?>
@@ -983,7 +1016,10 @@ func buildVolumeEPUB(outPath, title, author string, cover embeddedImg, chs []par
 	if err := zw.Close(); err != nil {
 		return err
 	}
-	return f.Close()
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return archiver.ValidateEPUBChapters(outPath, imgSeq, len(chs))
 }
 
 func splitNonEmpty(p string) []string {
