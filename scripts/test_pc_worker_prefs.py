@@ -55,9 +55,11 @@ if __name__ == "__main__":
 
 class StopTest(unittest.TestCase):
     def test_terminal_status(self):
-        for count, start, expected, cursor in ((2, 1, "error", 1), (16, 1, "error", 16), (1, 1, "done", 2), (1, 2, "error", 2)):
+        for count, start, expected, cursor in ((2, 1, "error", 1), (16, 1, "error", 16), (1, 1, "done", 2), (1, 2, "error", 2), (3, 1, "error", 1), (4, 1, "error", 1)):
             task = {"id": "t", "sourceId": 1, "itemType": 0, "chapters": [{}] * count, "startFrom": start}
             responses = [{"job": {"id": "j"}}, {"jobs": [{"id": "j", "status": "done"}]}]
+            if count != 4:
+                responses[1]["jobs"][0]["destination"] = "local" if count == 3 else "gdrive"
             if count == 2:
                 responses[1]["jobs"][0].update(status="error", error="HTTP 429")
             with (self.subTest(count=count, start=start), patch.object(mod, "STOP_REQUESTED", False),

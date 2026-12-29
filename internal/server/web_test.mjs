@@ -58,7 +58,7 @@ test('reader removes overlay classes while preserving image alt', () => {
 });
 
 function worker(fetch) {
-  const context = vm.createContext({ self: { addEventListener() {} }, fetch });
+  const context = vm.createContext({ self: { addEventListener() {} }, fetch, Response, Headers });
   vm.runInContext(read('sw.js'), context);
   return context;
 }
@@ -174,4 +174,70 @@ test('CI covers development branches and checks both scripts', () => {
   for (const file of ['app.js', 'sw.js']) assert.ok(ci.includes('node --check internal/server/web/' + file));
   for (const step of ['timeout-minutes: 15', 'cancel-in-progress: true', 'py_compile', 'github.ref'])
     assert.ok(ci.includes(step));
+});
+
+test('both cache writers persist byte counts without rereading bodies', async () => {
+  for (const ctx of [worker(), helpers(['responseSize', 'prepareCacheResponse', 'cacheURLOffline'], {
+    URL, Headers, Response, window: { caches: {}, location: { origin: 'https://book.test' } },
+    OFFLINE_CACHE_NAME: 'offline', offlineTrimTimer: null, clearTimeout() {}, setTimeout() {},
+    fetch: async () => new Response('彩頁'),
+  })]) {
+    const cache = mockCache();
+    const key = 'https://book.test/book';
+    ctx.caches = { open: async () => cache };
+    if (ctx.storeResponse) await ctx.storeResponse('cr-media-v1', cache, key, new Response('彩頁'));
+    else await ctx.cacheURLOffline(key);
+    const hit = await cache.match(key);
+    assert.equal(hit.headers.get('X-CR-Cache-Bytes'), '6');
+    hit.blob = () => assert.fail('body reread');
+    assert.equal(await ctx.responseSize(hit), 6);
+  }
+});
+
+test('background 401 clears both caches and warns every window', async () => {
+  const sw = worker(async () => new Response(null, { status: 401 }));
+  const deleted = [], messages = [];
+  sw.caches = { delete: async key => deleted.push(key) };
+  sw.self.clients = { matchAll: async () => [1, 2].map(() => ({ postMessage: msg => messages.push(msg.type) })) };
+  let pending;
+  sw.staleWhileRevalidate({ request: 'book', waitUntil: p => pending = p }, 'cr-media-v1', mockCache(), new Response('old'));
+  await pending;
+  assert.deepEqual(deleted.sort(), ['cr-media-v1', 'cr-offline-v1']);
+  assert.deepEqual(messages, ['UNAUTHORIZED', 'UNAUTHORIZED']);
+});
+
+test('protected snapshots and legacy snapshots cannot hydrate the shelf', () => {
+  for (const passwordRequired of [true, undefined]) {
+    const ctx = helpers(['hydrateBootSnapshot'], { state: {}, BOOT_SNAPSHOT_KEY: 'boot',
+      lsGet: () => JSON.stringify({ passwordRequired, books: ['private'] }), parseJsonSafe: JSON.parse });
+    assert.equal(ctx.hydrateBootSnapshot(), false);
+    assert.equal(ctx.state.books, undefined);
+  }
+});
+
+test('logout removes every user progress key and preserves unrelated settings', () => {
+  const keys = ['boot', 'cr_progress_a', 'cr_audio_prog_a', 'theme', 'cr_progress_b', 'cr_audio_prog_b'];
+  const globals = {
+    localStorage: {
+      get length() { return keys.length; },
+      key: i => keys[i],
+      removeItem(key) { keys.splice(keys.indexOf(key), 1); },
+    },
+    BOOT_SNAPSHOT_KEY: 'boot', mergedMemo: null,
+  };
+  for (const key of ['audioTimingCache', 'offlinePrefetched', 'prefetched', 'novelMemCache', 'novelMetaMemCache', 'onlineDetailCache']) {
+    globals[key] = new Map();
+  }
+  helpers(['clearPrivateMemoryCaches'], globals).clearPrivateMemoryCaches();
+  assert.deepEqual(keys, ['theme']);
+});
+
+test('a burst of small SW writes shares cache scans', async () => {
+  const sw = worker();
+  const cache = mockCache();
+  const keys = cache.keys;
+  let scans = 0;
+  cache.keys = () => { scans++; return keys(); };
+  for (let i = 0; i < 32; i++) await sw.storeResponse('cr-media-v1', cache, i, new Response('x'));
+  assert.ok(scans > 0 && scans <= 3);
 });

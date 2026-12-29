@@ -1,5 +1,5 @@
-const SHELL_CACHE = 'cr-shell-v41';
-const APP_VERSION = '54';
+const SHELL_CACHE = 'cr-shell-v42';
+const APP_VERSION = '55';
 const VENDOR_CACHE = 'cr-vendor-v1';
 const MEDIA_CACHE = 'cr-media-v1';
 const OFFLINE_CACHE = 'cr-offline-v1';
@@ -114,7 +114,17 @@ const CACHE_LIMITS = {
 };
 
 async function responseSize(response) {
-  return Number(response.headers.get('content-length')) || (await response.blob()).size;
+  const bytes = Number(response.headers.get('x-cr-cache-bytes')) || Number(response.headers.get('content-length'));
+  if (bytes || response.headers.get('x-cr-cache-bytes') === '0') return bytes;
+  return (await response.blob()).size;
+}
+
+async function prepareCacheResponse(response) {
+  if (response.headers.get('content-length')) return response;
+  const blob = await response.blob();
+  const headers = new Headers(response.headers);
+  headers.set('X-CR-Cache-Bytes', String(blob.size));
+  return new Response(blob, { status: response.status, statusText: response.statusText, headers });
 }
 
 async function trimCacheIfNeeded(cache, { maxEntries, maxBytes }) {
@@ -130,10 +140,17 @@ async function trimCacheIfNeeded(cache, { maxEntries, maxBytes }) {
   await Promise.all(keys.slice(0, first).map(key => cache.delete(key)));
 }
 
+const trimStats = new Map();
 const trimQueues = new Map();
 async function storeResponse(name, cache, req, response) {
-  if (await responseSize(response.clone()) > 10 * 1024 * 1024) return;
+  response = await prepareCacheResponse(response);
+  const bytes = await responseSize(response);
+  if (bytes > 10 * 1024 * 1024) return;
   await cache.put(req, response);
+  const stats = trimStats.get(name) || { writes: 0, bytes: 0, last: 0 };
+  stats.bytes += bytes;
+  if (++stats.writes < 16 && stats.bytes < 5 * 1024 * 1024 && Date.now() - stats.last < 5000) return;
+  trimStats.set(name, { writes: 0, bytes: 0, last: Date.now() });
   const trim = (trimQueues.get(name) || Promise.resolve()).catch(() => {})
     .then(() => trimCacheIfNeeded(cache, CACHE_LIMITS[name]));
   trimQueues.set(name, trim);
@@ -144,7 +161,13 @@ async function storeResponse(name, cache, req, response) {
 function staleWhileRevalidate(event, name, cache, hit) {
   const req = event.request;
   const network = fetch(req, { cache: 'no-cache' });
-  event.waitUntil(network.then(response => {
+  event.waitUntil(network.then(async response => {
+    if (response.status === 401) {
+      await clearPrivateCaches();
+      const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+      for (const client of windows) client.postMessage({ type: 'UNAUTHORIZED' });
+      return;
+    }
     if (response.ok) return storeResponse(name, cache, req, hit ? response : response.clone());
   }).catch(() => {}));
   return hit || network;

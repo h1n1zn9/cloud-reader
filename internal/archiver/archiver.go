@@ -1213,16 +1213,11 @@ func (m *Manager) deliverFileResult(ctx context.Context, j *Job, localTmp, subPa
 			x.Message = "上傳至 Google Drive：" + filename
 		})
 		if err := m.uploadViaAppsScript(ctx, localTmp, subPath, filename, mimeType); err != nil {
-			log.Printf("[Archiver] Google Drive 上傳失敗 (%v)，改存本機歸檔資料夾備援", err)
-			m.updateJob(j, func(x *Job) {
-				x.Destination = "local"
-			})
-		} else {
-			return "", nil
+			return "", fmt.Errorf("Google Drive 上傳失敗: %w", err)
 		}
+		m.updateJob(j, func(x *Job) { x.Destination = "gdrive" })
+		return "", nil
 	}
-
-	// Local archived folder fallback (auto-scanned into CloudReader library!)
 	dstDir := filepath.Join(m.archive, filepath.FromSlash(subPath))
 	if err := os.MkdirAll(dstDir, 0o755); err != nil {
 		return "", err

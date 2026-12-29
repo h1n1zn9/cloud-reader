@@ -685,6 +685,7 @@ func readEPUBChapters(epubPath string, fileRank int) (string, embeddedImg, []par
 		}
 		var imgs []embeddedImg
 		var body strings.Builder
+		svgDepth := 0
 		z := xhtml.NewTokenizer(strings.NewReader(content))
 		for {
 			kind := z.Next()
@@ -695,18 +696,37 @@ func readEPUBChapters(epubPath string, fileRank int) (string, embeddedImg, []par
 				break
 			}
 			raw := string(z.Raw())
+			if kind == xhtml.EndTagToken && svgDepth > 0 {
+				if z.Token().Data == "svg" {
+					svgDepth--
+				}
+				continue
+			}
 			if kind != xhtml.StartTagToken && kind != xhtml.SelfClosingTagToken {
+				if svgDepth > 0 {
+					continue
+				}
 				body.WriteString(raw)
 				continue
 			}
 			token := z.Token()
-			if token.Data != "img" {
+			if token.Data == "svg" {
+				if kind == xhtml.StartTagToken {
+					svgDepth++
+				}
+				continue
+			}
+			svgImage := svgDepth > 0 && token.Data == "image"
+			if svgDepth > 0 && !svgImage {
+				continue
+			}
+			if !svgImage && token.Data != "img" {
 				body.WriteString(raw)
 				continue
 			}
 			var src string
 			for _, attr := range token.Attr {
-				if attr.Key == "src" {
+				if (!svgImage && attr.Key == "src") || (svgImage && (attr.Key == "xlink:href" || attr.Key == "href") && strings.TrimSpace(attr.Val) != "") {
 					src = strings.TrimSpace(attr.Val)
 					break
 				}

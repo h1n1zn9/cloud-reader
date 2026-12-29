@@ -393,6 +393,10 @@ def _execute_task(local_url, origin_url, secret, task):
             return
 
         if job and job.get("status") == "done":
+            if job.get("destination") != "gdrive":
+                report_progress(origin_url, secret, task, "error", completed, target_count,
+                                "Google Drive 上傳未確認", "destination != gdrive", book_name=book_name, cursor=cursor)
+                return
             partial_note = job.get("partialNote") or ""
             if partial_note:
                 last_ok = parse_partial_last_chapter(partial_note)

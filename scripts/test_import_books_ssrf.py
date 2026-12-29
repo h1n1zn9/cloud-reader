@@ -64,11 +64,11 @@ class ImageSecurity(unittest.TestCase):
 
     def test_layer_three_routes_cover_and_illustrations(self):
         local = "http://127.0.0.1:3042"
-        path = "/api/img-proxy?url=https%3A%2F%2Fexample.org%2Fi"
+        path = "/api/img-proxy?url=https%3A%2F%2Fexample.org%2Fi&sourceId=2&referer=book"
         external = "https://example.org/page.jpg"
         replies = [{}, {"list": [{"name": "book", "link": "link"}]},
                    {"imageUrl": external, "chapters": [{"name": "插圖", "url": "ch"}]},
-                   {"html": f'<img src="{path}"><img src="{external}">'}]
+                   {"html": f'<img src="{path.replace("&", "&amp;")}"><img src="{external}">'}]
         image = (b"x" * 8192, "image/png")
         with (patch.object(books, "_ensure_temp_local_server", return_value=(local, None, None)),
               patch.object(books, "_api_local", side_effect=replies), patch.object(books.time, "sleep"),

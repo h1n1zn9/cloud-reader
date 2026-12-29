@@ -8,7 +8,7 @@
   const progressPct = (cur, total) => total > 0 ? Math.min(100, Math.round((cur / total) * 100)) : 0;
   const parseJsonSafe = (raw, fb) => { try { return JSON.parse(raw || '') ?? fb; } catch { return fb; } };
 
-  const APP_ASSET_VERSION = '54';
+  const APP_ASSET_VERSION = '55';
   const encoder = new TextEncoder();
   const SW_RELOAD_GUARD_KEY = 'cr_sw_reload_guard_v1';
   const SW_UPDATE_CHECK_COOLDOWN_MS = 15000;
@@ -277,7 +277,13 @@
     novelMetaMemCache.clear();
     onlineDetailCache.clear();
     mergedMemo = null;
-    try { localStorage.removeItem(BOOT_SNAPSHOT_KEY); } catch {}
+    try {
+      localStorage.removeItem(BOOT_SNAPSHOT_KEY);
+      for (let i = localStorage.length - 1; i >= 0; --i) {
+        const key = localStorage.key(i);
+        if (key?.startsWith('cr_progress_') || key?.startsWith('cr_audio_prog_')) localStorage.removeItem(key);
+      }
+    } catch {}
   }
   async function postSwMessage(msg, timeoutMs = 600) {
     const ctrl = ('serviceWorker' in navigator) ? navigator.serviceWorker.controller : null;
@@ -377,6 +383,9 @@
   }
   function registerServiceWorker() {
     if (!('serviceWorker' in navigator)) return;
+    navigator.serviceWorker.addEventListener('message', event => {
+      if (event.data?.type === 'UNAUTHORIZED') handleUnauthorized();
+    });
     let hadController = Boolean(navigator.serviceWorker.controller);
     navigator.serviceWorker.addEventListener('controllerchange', async () => {
       if (!hadController) { hadController = true; return; }
@@ -465,6 +474,21 @@
     while ((node = walker.nextNode())) if (node.nodeValue && node.nodeValue.trim() !== '') node.nodeValue = converter(node.nodeValue);
   }
 
+  async function responseSize(response) {
+    const bytes = Number(response.headers.get('x-cr-cache-bytes')) || Number(response.headers.get('content-length'));
+    if (bytes || response.headers.get('x-cr-cache-bytes') === '0') return bytes;
+    return (await response.blob()).size;
+  }
+
+  async function prepareCacheResponse(response) {
+    if (response.headers.get('content-length')) return response;
+    const blob = await response.blob();
+    const headers = new Headers(response.headers);
+    headers.set('X-CR-Cache-Bytes', String(blob.size));
+    return new Response(blob, { status: response.status, statusText: response.statusText, headers });
+  }
+
+  let offlineTrimTimer;
   async function cacheURLOffline(url) {
     if (!('caches' in window) || !url) return null;
     try {
@@ -475,10 +499,12 @@
       if (existing) return existing;
       const resp = await fetch(abs.href);
       if (resp?.ok) {
-        const bytes = Number(resp.headers.get('content-length')) || (await resp.clone().blob()).size;
+        const stored = await prepareCacheResponse(resp.clone());
+        const bytes = await responseSize(stored);
         if (bytes > 10 * 1024 * 1024) return null;
-        await cache.put(abs.href, resp.clone());
-        await inspectOfflineCache(cache, true);
+        await cache.put(abs.href, stored);
+        clearTimeout(offlineTrimTimer);
+        offlineTrimTimer = setTimeout(() => inspectOfflineCache(cache, true).catch(() => {}), 1500);
         return resp;
       }
     } catch {}
@@ -552,7 +578,7 @@
     for (const [index, key] of keys.entries()) {
       const resp = await cache.match(key);
       if (!resp) continue;
-      const size = Number(resp.headers.get('content-length')) || (await resp.blob()).size;
+      const size = await responseSize(resp);
       if (trim && (count >= 150 || bytes + size > 60 * 1024 * 1024)) {
         await Promise.all(keys.slice(index).map(old => cache.delete(old)));
         break;
@@ -609,6 +635,10 @@
   function hydrateBootSnapshot() {
     const snap = parseJsonSafe(lsGet(BOOT_SNAPSHOT_KEY), null);
     if (!snap || typeof snap !== 'object') return false;
+    if (snap.passwordRequired !== false) {
+      state.passwordRequired = true;
+      return false;
+    }
     const cookieUid = readCookieValue('cr_uid');
     if (cookieUid && snap.userId && cookieUid !== snap.userId) return false;
     if (snap.appTitle) { if ($('login-title')) $('login-title').textContent = snap.appTitle; document.title = snap.appTitle; }
@@ -628,6 +658,7 @@
   }
   function saveBootSnapshot(data) {
     lsSet(BOOT_SNAPSHOT_KEY, JSON.stringify({
+      passwordRequired: Boolean(data?.passwordRequired ?? state.passwordRequired),
       appTitle: data?.appTitle || document.title,
       userId: state.userId, profile: state.profile, books: state.books, sources: state.sources,
       repos: state.repos, favorites: state.favorites, categories: state.categories,
@@ -677,6 +708,7 @@
       let bootResp = window.__crBootPromise ? await window.__crBootPromise : null;
       window.__crBootPromise = null;
       if (!bootResp) bootResp = await fetch('/api/bootstrap', { credentials: 'same-origin' });
+      if (bootResp.status === 401) return handleUnauthorized();
       if (!bootResp.ok) throw new Error(`HTTP ${bootResp.status}`);
       const boot = await bootResp.json();
       if (boot.appTitle) { if ($('login-title')) $('login-title').textContent = boot.appTitle; document.title = boot.appTitle; }
@@ -693,6 +725,7 @@
       if (state.novelPrefs.opencc === 'twp') ensureOpenCC().then(renderActiveTab).catch(() => {});
       setTimeout(refreshStats, 300);
     } catch (e) {
+      if (state.passwordRequired) show('login-view', true);
       if (!hydrated) {
         if ($('shelf-subtitle')) $('shelf-subtitle').textContent = '連線失敗，請重新整理';
         toast('連線伺服器失敗：' + (e?.message || e));

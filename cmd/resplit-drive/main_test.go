@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"image"
+	"image/jpeg"
 	"image/png"
 	"io"
 	"os"
@@ -144,5 +145,20 @@ func TestResplitImageIntegrity(t *testing.T) {
 	chs[0].Images[0].Data = []byte("invalid")
 	if err := buildVolumeEPUB(filepath.Join(t.TempDir(), "bad.epub"), "book", "author", embeddedImg{}, chs); err == nil {
 		t.Fatal("invalid image passed validation")
+	}
+}
+
+func TestSVGIllustration(t *testing.T) {
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 20, 20)), nil); err != nil {
+		t.Fatal(err)
+	}
+	entries := map[string]string{"content.opf": `<package><manifest><item id="a" href="Text/a.xhtml"/></manifest><spine><itemref idref="a"/></spine></package>`, "Text/a.xhtml": `<body><p>chapter text</p><svg xmlns="http://www.w3.org/2000/svg"><image xlink:href="../Images/p001.jpg"/></svg></body>`, "Images/p001.jpg": buf.String()}
+	_, _, chs, err := readEPUBChapters(testEPUB(t, entries), 0)
+	if err != nil || len(chs) != 1 || len(chs[0].Images) != 1 {
+		t.Fatal(err, chs)
+	}
+	if err := buildVolumeEPUB(filepath.Join(t.TempDir(), "out.epub"), "book", "author", embeddedImg{}, chs); err != nil {
+		t.Fatal(err)
 	}
 }

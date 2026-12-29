@@ -404,7 +404,7 @@ def collect_local_illustrations(txt_path):
             try:
                 with open(hpath, "rb") as fp:
                     raw, _ = decode_text_bytes(fp.read())
-                urls = img_re.findall(raw)
+                urls = [html.unescape(url) for url in img_re.findall(raw)]
                 for u in urls:
                     if not u.startswith(("http://", "https://")):
                         continue
@@ -507,7 +507,7 @@ def fetch_cross_source_illustrations(book_title, wanted_vols):
                         print(f"   ⚠️ 略過 {sname} 插圖章 ({ch.get('name')}): {e}", flush=True)
                         continue
                     html_str = cres.get("html") or ""
-                    img_urls = img_src_re.findall(html_str)
+                    img_urls = [html.unescape(url) for url in img_src_re.findall(html_str)]
                     fetched = []
                     for iu in img_urls:
                         path = iu[len(base_url):] if iu.startswith(base_url + "/") else iu

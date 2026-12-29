@@ -241,6 +241,8 @@ func (m *Manager) waitForFailure(failures <-chan error) bool {
 func (m *Manager) serveListener(ln net.Listener, handler http.Handler, failures chan<- error) {
 	hs := &http.Server{
 		Handler:           handler,
+		ReadTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 		ReadHeaderTimeout: 15 * time.Second,
 		IdleTimeout:       90 * time.Second,
 	}

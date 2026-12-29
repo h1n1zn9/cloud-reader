@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	xhtml "golang.org/x/net/html"
+	"golang.org/x/net/html/atom"
 	"io"
 	"log"
 	"net"
@@ -1450,9 +1452,7 @@ func (m *Manager) ProxyImage(w http.ResponseWriter, r *http.Request) {
 }
 
 var (
-	htmlImgSrcRe        = regexp.MustCompile(`(?i)(<img\b[^>]*?\b(?:src|data-src|data-original)\s*=\s*)(["'])([^"']+)(["'])`)
-	htmlScriptRe        = regexp.MustCompile(`(?is)<script[^>]*>.*?</script>`)
-	dataAttrNormalizeRe = regexp.MustCompile(`(?i)data-(?:src|original)`)
+	htmlScriptRe = regexp.MustCompile(`(?is)<script[^>]*>.*?</script>`)
 )
 
 // RewriteNovelHTML sanitizes scripts and routes remote illustration URLs through /api/img-proxy
@@ -1469,30 +1469,88 @@ func RewriteNovelHTML(rawHTML string, sourceID int64, chapterURL, baseURL string
 		referer = baseURL
 	}
 
-	return guard.Clean(htmlImgSrcRe.ReplaceAllStringFunc(clean, func(match string) string {
-		sub := htmlImgSrcRe.FindStringSubmatch(match)
-		if len(sub) != 5 {
-			return match
+	root := &xhtml.Node{Type: xhtml.ElementNode, Data: "div", DataAtom: atom.Div}
+	nodes, err := xhtml.ParseFragment(strings.NewReader(clean), root)
+	if err != nil {
+		return ""
+	}
+	for _, n := range nodes {
+		root.AppendChild(n)
+	}
+	var walk func(*xhtml.Node)
+	walk = func(parent *xhtml.Node) {
+		for n := parent.FirstChild; n != nil; {
+			next := n.NextSibling
+			if n.Type == xhtml.ElementNode && n.Data == "img" {
+				if !rewriteIllustration(n, baseParsed, sourceID, referer) {
+					parent.RemoveChild(n)
+				}
+			} else {
+				walk(n)
+			}
+			n = next
 		}
-		orig := strings.TrimSpace(sub[3])
-		if orig == "" || strings.HasPrefix(strings.ToLower(orig), "data:") || strings.HasPrefix(orig, "/api/") {
+	}
+	walk(root)
+	var out strings.Builder
+	for n := root.FirstChild; n != nil; n = n.NextSibling {
+		if xhtml.Render(&out, n) != nil {
 			return ""
 		}
-		if strings.HasPrefix(orig, "//") {
-			orig = "https:" + orig
-		} else if !strings.HasPrefix(strings.ToLower(orig), "http://") && !strings.HasPrefix(strings.ToLower(orig), "https://") && baseParsed != nil {
-			if resolved, err := baseParsed.Parse(orig); err == nil {
-				orig = resolved.String()
+	}
+	return guard.Clean(out.String())
+}
+
+func rewriteIllustration(n *xhtml.Node, baseParsed *url.URL, sourceID int64, referer string) bool {
+	attrs := map[string]string{}
+	keep := n.Attr[:0]
+	for _, a := range n.Attr {
+		switch a.Key {
+		case "src", "data-original", "data-src", "data-lazy-src", "srcset":
+			attrs[a.Key] = strings.TrimSpace(a.Val)
+		default:
+			keep = append(keep, a)
+		}
+	}
+	src := ""
+	for _, key := range []string{"data-original", "data-src", "data-lazy-src", "src", "srcset"} {
+		raw := attrs[key]
+		if key == "srcset" {
+			if fields := strings.Fields(raw); len(fields) > 0 {
+				raw = strings.TrimSuffix(fields[0], ",")
+				if !strings.HasPrefix(strings.ToLower(raw), "data:") {
+					raw, _, _ = strings.Cut(raw, ",")
+				}
 			}
 		}
-		proxied := fmt.Sprintf("/api/img-proxy?url=%s&sourceId=%d&referer=%s",
-			url.QueryEscape(orig), sourceID, url.QueryEscape(referer))
-		// Normalize data-src/data-original to src so browsers render immediately
-		prefix := sub[1]
-		lowerPrefix := strings.ToLower(prefix)
-		if strings.Contains(lowerPrefix, "data-src") || strings.Contains(lowerPrefix, "data-original") {
-			prefix = dataAttrNormalizeRe.ReplaceAllString(prefix, "src")
+		if raw == "" || strings.HasPrefix(strings.ToLower(raw), "data:") {
+			continue
 		}
-		return prefix + sub[2] + proxied + sub[4]
-	}))
+		if strings.HasPrefix(raw, "/api/") {
+			if u, e := url.Parse(raw); e == nil && u.Path == "/api/img-proxy" && u.Query().Get("url") != "" {
+				src = raw
+			}
+			continue
+		}
+		if strings.HasPrefix(raw, "//") {
+			raw = "https:" + raw
+		}
+		u, e := url.Parse(raw)
+		if e != nil {
+			continue
+		}
+		if !u.IsAbs() && baseParsed != nil {
+			u, e = baseParsed.Parse(raw)
+		}
+		if e != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") {
+			continue
+		}
+		src = fmt.Sprintf("/api/img-proxy?url=%s&sourceId=%d&referer=%s", url.QueryEscape(u.String()), sourceID, url.QueryEscape(referer))
+		break
+	}
+	if src == "" {
+		return false
+	}
+	n.Attr = append(keep, xhtml.Attribute{Key: "src", Val: src})
+	return true
 }

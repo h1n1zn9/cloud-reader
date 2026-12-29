@@ -198,3 +198,19 @@ test('cross-origin redirects keep entity headers only for retained POST bodies',
     });
   }
 });
+
+test('bridge promises, errors and search filters belong to the plugin realm', async () => {
+  const code = `class DefaultExtension extends MProvider {
+    async search(q,p,filters) {
+      const pending = evaluateJavascriptViaWebview('bad');
+      const local = x => x.constructor.constructor === Function;
+      let sync, rejection;
+      try { new URL('bad'); } catch(e) { sync = local(e); }
+      try { await pending; } catch(e) { rejection = local(e); }
+      return local(pending) && sync && rejection && local(filters) && local(filters[0]);
+    }
+  }`;
+  const source = { id: 890, version: '1', baseUrl: 'https://example.org' };
+  const result = await handleRequest({ action: 'search', source, code, prefs: {}, params: { filters: [{}] } });
+  assert.equal(result.data, true);
+});

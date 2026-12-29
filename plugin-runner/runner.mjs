@@ -391,11 +391,23 @@ function isReservedPrefKey(key) {
 const BLOCKED_BRIDGE_KEYS = new Set(['__proto__', 'constructor', 'prototype', 'process', 'globalThis', 'require', 'module', 'exports', 'child_process']);
 
 function createHostDispatcher(table) {
-  const call = (key, ...args) => {
-    if (typeof key !== 'string' || BLOCKED_BRIDGE_KEYS.has(key) || !Object.hasOwn(table, key)) {
-      throw new Error('Blocked bridge call');
+  const success = value => JSON.stringify({ ok: true, value });
+  const failure = err => {
+    try { return JSON.stringify({ ok: false, error: String(err?.message ?? err) }); }
+    catch { return '{"ok":false,"error":"Bridge failed"}'; }
+  };
+  const call = (key, reply, ...args) => {
+    try {
+      if (typeof key !== 'string' || BLOCKED_BRIDGE_KEYS.has(key) || !Object.hasOwn(table, key)) {
+        throw new Error('Blocked bridge call');
+      }
+      const value = table[key](...args);
+      if (!reply) return success(value);
+      Promise.resolve(value).then(success).catch(failure).then(reply);
+    } catch (err) {
+      if (reply) reply(failure(err));
+      else return failure(err);
     }
-    return table[key](...args);
   };
   Object.setPrototypeOf(call, null);
   return call;
@@ -542,7 +554,15 @@ function registerUrlAndEncodingBridge(table) {
 // and exposes VM-owned classes/functions so .constructor.constructor cannot reach host Function.
 const VM_BOOTSTRAP_SRC = `
 (() => {
-  const __call = globalThis.__hostCall;
+  const dispatch = globalThis.__hostCall;
+  function unwrap(raw) {
+    const res = parse(raw);
+    if (!res.ok) throw new Error(res.error);
+    return res.value;
+  }
+  const __call = (key, ...args) => unwrap(dispatch(key, null, ...args));
+  const __asyncCall = async (key, ...args) =>
+    unwrap(await new Promise(resolve => dispatch(key, resolve, ...args)));
   delete globalThis.__hostCall;
   const parse = JSON.parse;
   const strfy = JSON.stringify;
@@ -668,7 +688,7 @@ const VM_BOOTSTRAP_SRC = `
     class Client {
       constructor(reqcopyWith) { this.reqcopyWith = reqcopyWith || {}; }
       async _req(method, url, headers = {}, body = undefined) {
-        const resJson = await __call('http.req', strfy({
+        const resJson = await __asyncCall('http.req', strfy({
           method, url: String(url), headers: headers || {}, body,
           followRedirects: this.reqcopyWith.followRedirects !== false,
         }));
@@ -691,7 +711,7 @@ const VM_BOOTSTRAP_SRC = `
     globalThis.decryptAESCryptoJS = (e, p) => __call('util.aes', e, p);
     globalThis.cryptoHandler = (t, iv, k, enc) => __call('util.crypto', t, iv, k, Boolean(enc));
     globalThis.parseDates = (list) => parse(__call('util.dates', strfy(Array.isArray(list) ? list : [])));
-    globalThis.evaluateJavascriptViaWebview = (u, h, s, t) => __call('wv.eval', String(u), strfy(h || {}), strfy(s || []), t);
+    globalThis.evaluateJavascriptViaWebview = async (u, h, s, t) => __asyncCall('wv.eval', String(u), strfy(h || {}), strfy(s || []), t);
   };
   globalThis.__crInstallWebview = (locJson, ua) => {
     class DOMParser { parseFromString(html) { return new VDomDocument(html); } }
@@ -711,7 +731,7 @@ const VM_BOOTSTRAP_SRC = `
       navigator: Object.assign(Object.create(null), { userAgent: ua, platform: 'Win32', language: 'zh-TW' }),
       document: new VDomDocument(__call('wv.html')),
       DOMParser,
-      fetch: async (input, init = {}) => makeResp(parse(await __call('wv.fetch', String(input), strfy({
+      fetch: async (input, init = {}) => makeResp(parse(await __asyncCall('wv.fetch', String(input), strfy({
         method: init.method, headers: init.headers || {}, body: init.body, redirect: init.redirect,
       })))),
       setTimeout: (fn, ms, ...a) => __call('timer.set', false, fn, ms, a),
@@ -981,6 +1001,7 @@ export function loadPlugin(sourceMeta, code, savedPrefs, fetchImpl = fetch) {
   const sandbox = Object.create(null);
   sandbox.__hostCall = createHostDispatcher(table);
   const context = vm.createContext(sandbox);
+  const parseParams = vm.runInContext("JSON.parse", context);
   vm.runInContext(VM_BOOTSTRAP_SRC, context, { timeout: 3000 });
   vm.runInContext(
     `globalThis.__crInstallPlugin(); delete globalThis.__crInstallPlugin; delete globalThis.__crInstallWebview; (${installStringHelpers.toString()})(String.prototype);`,
@@ -1012,7 +1033,7 @@ export function loadPlugin(sourceMeta, code, savedPrefs, fetchImpl = fetch) {
     }
   } catch {}
 
-  return { ext, cookieJar };
+  return { ext, cookieJar, parseParams };
 }
 
 // --- Linovelib (1827634460) Pure-HTTP Dual-Layer Search (Disk-cached 24h) ---
@@ -1126,7 +1147,7 @@ async function searchLinovelibPureHTTP(query, ext) {
 }
 
 export async function handleRequest(req) {
-  const { action, source, code, prefs, params } = req;
+  const { action, source, code, prefs } = req;
   const cacheKey = `${source.id}:${source.version || ''}`;
   let entry = pluginCache.get(cacheKey);
   if (!entry) {
@@ -1138,7 +1159,9 @@ export async function handleRequest(req) {
     entry = loadPlugin(source, code, prefs);
     pluginCache.set(cacheKey, entry);
   }
-  const { ext } = entry;
+  const { ext, parseParams } = entry;
+  const params = parseParams(JSON.stringify(req.params || {}));
+  if (!params.filters) params.filters = parseParams('[]');
   // Isolate prefs per request via AsyncLocalStorage so concurrent calls never race on shared state.
   const reqPrefs = normalizePrefsForSource(source, prefs);
   const dirty = new Set();
@@ -1159,7 +1182,7 @@ export async function handleRequest(req) {
         return {
           data: String(source.id) === '1827634460'
             ? await searchLinovelibPureHTTP(params.query || '', ext)
-            : await ext.search(params.query || '', params.page || 1, params.filters || []),
+            : await ext.search(params.query || '', params.page || 1, params.filters),
           prefs: visiblePrefs(),
         };
       case 'detail':
