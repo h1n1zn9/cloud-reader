@@ -8,7 +8,7 @@
   const progressPct = (cur, total) => total > 0 ? Math.min(100, Math.round((cur / total) * 100)) : 0;
   const parseJsonSafe = (raw, fb) => { try { return JSON.parse(raw || '') ?? fb; } catch { return fb; } };
 
-  const APP_ASSET_VERSION = '55';
+  const APP_ASSET_VERSION = '56';
   const encoder = new TextEncoder();
   const SW_RELOAD_GUARD_KEY = 'cr_sw_reload_guard_v1';
   const SW_UPDATE_CHECK_COOLDOWN_MS = 15000;
