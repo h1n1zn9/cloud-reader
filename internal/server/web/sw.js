@@ -140,12 +140,13 @@ async function trimCacheIfNeeded(cache, { maxEntries, maxBytes }) {
   await Promise.all(keys.slice(0, first).map(key => cache.delete(key)));
 }
 
+const MAX_CACHE_ITEM_BYTES = 10 * 1024 * 1024;
 const trimStats = new Map();
 const trimQueues = new Map();
 async function storeResponse(name, cache, req, response) {
   response = await prepareCacheResponse(response);
   const bytes = await responseSize(response);
-  if (bytes > 10 * 1024 * 1024) return;
+  if (bytes > MAX_CACHE_ITEM_BYTES) return;
   await cache.put(req, response);
   const stats = trimStats.get(name) || { writes: 0, bytes: 0, last: 0 };
   stats.bytes += bytes;
@@ -161,14 +162,21 @@ async function storeResponse(name, cache, req, response) {
 function staleWhileRevalidate(event, name, cache, hit) {
   const req = event.request;
   const network = fetch(req, { cache: 'no-cache' });
-  event.waitUntil(network.then(async response => {
+  // Register the clone before the page can start consuming a cache miss.
+  const forCache = hit ? network : network.then(response => {
+    if (!response.ok) return response;
+    if (Number(response.headers.get('content-length')) > MAX_CACHE_ITEM_BYTES) return null;
+    return response.clone();
+  });
+  event.waitUntil(forCache.then(async response => {
+    if (!response) return;
     if (response.status === 401) {
       await clearPrivateCaches();
       const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
       for (const client of windows) client.postMessage({ type: 'UNAUTHORIZED' });
       return;
     }
-    if (response.ok) return storeResponse(name, cache, req, hit ? response : response.clone());
+    if (response.ok) return storeResponse(name, cache, req, response);
   }).catch(() => {}));
   return hit || network;
 }

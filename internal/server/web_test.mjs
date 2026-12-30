@@ -194,6 +194,55 @@ test('both cache writers persist byte counts without rereading bodies', async ()
   }
 });
 
+test('cache miss without Content-Length preserves both bodies and records UTF-8 bytes', async () => {
+  const body = '彩頁📖';
+  const sw = worker(async () => new Response(body));
+  const cache = mockCache();
+  let pending;
+  const event = { request: 'book', waitUntil: p => pending = p };
+  const page = await sw.staleWhileRevalidate(event, 'cr-media-v1', cache, null);
+  assert.equal(page.headers.has('Content-Length'), false);
+  assert.equal(await page.text(), body);
+  await pending;
+  const cached = await cache.match('book');
+  assert.equal(cached.headers.get('X-CR-Cache-Bytes'), String(Buffer.byteLength(body)));
+  assert.equal(await cached.text(), body);
+});
+
+test('401 on cache miss reaches the page, clears private caches and warns every window', async () => {
+  const response = new Response('expired', { status: 401 });
+  const sw = worker(async () => response);
+  const deleted = [], messages = [];
+  sw.caches = { delete: async key => deleted.push(key) };
+  sw.self.clients = { matchAll: async () => [1, 2].map(id => ({
+    postMessage: msg => messages.push([id, msg.type]),
+  })) };
+  let pending;
+  const event = { request: 'book', waitUntil: p => pending = p };
+  const page = await sw.staleWhileRevalidate(event, 'cr-media-v1', mockCache(), null);
+  await pending;
+  assert.equal(page.status, 401);
+  assert.equal(await page.text(), 'expired');
+  assert.deepEqual(deleted.sort(), ['cr-media-v1', 'cr-offline-v1']);
+  assert.deepEqual(messages, [[1, 'UNAUTHORIZED'], [2, 'UNAUTHORIZED']]);
+});
+
+test('oversized cache miss returns the original response without cloning or storing it', async () => {
+  const response = new Response('large', { headers: { 'Content-Length': '10485761' } });
+  let clones = 0;
+  response.clone = () => { clones++; return Response.prototype.clone.call(response); };
+  const sw = worker(async () => response);
+  const cache = mockCache();
+  let pending;
+  const event = { request: 'book', waitUntil: p => pending = p };
+  const page = await sw.staleWhileRevalidate(event, 'cr-media-v1', cache, null);
+  assert.equal(page, response);
+  assert.equal(await page.text(), 'large');
+  await pending;
+  assert.equal(clones, 0);
+  assert.deepEqual(await cache.keys(), []);
+});
+
 test('background 401 clears both caches and warns every window', async () => {
   const sw = worker(async () => new Response(null, { status: 401 }));
   const deleted = [], messages = [];
