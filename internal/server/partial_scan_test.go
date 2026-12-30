@@ -5,11 +5,13 @@ import (
 	"cloud-reader/internal/gdrive"
 	"cloud-reader/internal/library"
 	"context"
+	"encoding/json"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestScanRetainsUnavailableDrive(t *testing.T) {
@@ -153,5 +155,54 @@ func TestCoverRetryAndMissing(t *testing.T) {
 	data, _, err := s.loadAndCacheCover(waiter, b)
 	if err != nil || len(data) == 0 {
 		t.Fatal(err)
+	}
+}
+
+func TestScanAsyncAndSync(t *testing.T) {
+	store, err := library.NewStore(t.TempDir(), t.TempDir(), 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := New(&config.Config{LocalLibraryDir: t.TempDir()}, nil, store, nil, nil)
+	defer s.bgCancel()
+	request := func(path string, status int) map[string]any {
+		t.Helper()
+		w := httptest.NewRecorder()
+		s.handleScan(w, httptest.NewRequest("POST", path, nil))
+		var body map[string]any
+		if w.Code != status || json.Unmarshal(w.Body.Bytes(), &body) != nil || body["ok"] != true {
+			t.Fatal(w.Code, w.Body)
+		}
+		return body
+	}
+	if !s.beginScan(false) {
+		t.Fatal("unexpected active scan")
+	}
+	busy := request("/api/scan?async=1", 200)
+	if busy["started"] != false || busy["scanning"] != true || s.rescanPending.Load() {
+		t.Fatal(busy)
+	}
+	if _, err := s.runScan(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	started := request("/api/scan?async=1", 202)
+	if started["started"] != true || started["scanning"] != true {
+		t.Fatal(started)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		s.scanMu.Lock()
+		active := s.scanning
+		s.scanMu.Unlock()
+		if !active {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("scan did not finish")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if got := request("/api/scan", 200); got["count"] != float64(0) {
+		t.Fatal(got)
 	}
 }

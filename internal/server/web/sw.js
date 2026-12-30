@@ -1,5 +1,5 @@
-const SHELL_CACHE = 'cr-shell-v43';
-const APP_VERSION = '56';
+const SHELL_CACHE = 'cr-shell-v44';
+const APP_VERSION = '57';
 const VENDOR_CACHE = 'cr-vendor-v1';
 const MEDIA_CACHE = 'cr-media-v1';
 const OFFLINE_CACHE = 'cr-offline-v1';

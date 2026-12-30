@@ -477,3 +477,13 @@ body.novel-reader-open.has-audio-mini { --mini-offset: calc(var(--audio-mini-h) 
 .is-error .manga-page-state span { color: #ffa9ab; }
 #manga-bottom-next { width: calc(100% - 28px); }
 #manga-hud-bottom button:disabled { opacity: .4; }
+
+#tab-shelf .header-top > div:first-child { min-width: 0; }
+#tab-shelf .page-title { white-space: nowrap; flex-shrink: 0; }
+#tab-shelf .header-actions { flex-shrink: 0; }
+#shelf-subtitle { line-height: 1.45; }
+@media (max-width: 719.98px) {
+  #tab-shelf .header-top { flex-direction: column; align-items: stretch; gap: 6px; }
+  #tab-shelf .header-actions { gap: 5px; flex-wrap: wrap; }
+  #shelf-sort { margin-left: auto; }
+}

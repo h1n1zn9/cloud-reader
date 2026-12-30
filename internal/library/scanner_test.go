@@ -2,6 +2,8 @@ package library
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -103,5 +105,105 @@ func TestScanGDriveAudiobook(t *testing.T) {
 				t.Errorf("order %+v", b.AudioFiles)
 			}
 		}
+	}
+}
+
+type changeTree struct {
+	*fakeGDriveLister
+	batches               [][]string
+	single, starts, polls int
+	fail, truncated       bool
+	changes               []gdrive.ChangeMeta
+}
+
+func (f *changeTree) ListChildren(ctx context.Context, id string) ([]gdrive.FileMeta, error) {
+	f.single++
+	return f.children[id], nil
+}
+func (f *changeTree) ListChildrenBatch(ctx context.Context, ids []string) (map[string][]gdrive.FileMeta, error) {
+	f.batches = append(f.batches, ids)
+	if f.fail && len(ids) > 1 {
+		return nil, errors.New("failed batch")
+	}
+	result := map[string][]gdrive.FileMeta{}
+	for _, id := range ids {
+		result[id] = f.children[id]
+	}
+	return result, nil
+}
+func (f *changeTree) GetStartPageToken(context.Context) (string, error) {
+	f.starts++
+	return "start", nil
+}
+func (f *changeTree) ListChanges(context.Context, string, int) ([]gdrive.ChangeMeta, string, bool, error) {
+	f.polls++
+	return f.changes, fmt.Sprint(f.polls), f.truncated, nil
+}
+func driveFixture() *changeTree {
+	return &changeTree{fakeGDriveLister: &fakeGDriveLister{children: map[string][]gdrive.FileMeta{
+		"root": {{ID: "a", Name: "A", MimeType: gdrive.FolderMimeType}, {ID: "b", Name: "B", MimeType: gdrive.FolderMimeType}},
+		"a":    {{ID: "one", Name: "one.epub"}},
+		"b":    {{ID: "two", Name: "two.txt"}},
+	}}}
+}
+func TestDriveBatchFallback(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		f := driveFixture()
+		f.fail = fail
+		books, err := scanGDrive(t.Context(), f, "root")
+		if err != nil || len(books) != 2 || len(f.batches) != 2 || len(f.batches[1]) != 2 || fail != (f.single == 2) {
+			t.Fatal(books, err, f)
+		}
+	}
+}
+func TestDriveChangesCache(t *testing.T) {
+	f := driveFixture()
+	s := &GDriveScanner{client: f, rootFolderID: "root"}
+	scan := func(n int) {
+		t.Helper()
+		books, err := s.Scan(t.Context(), false)
+		if err != nil || len(books) != n {
+			t.Fatal(books, err)
+		}
+	}
+	scan(2)
+	scan(2)
+	if f.starts != 1 || f.polls != 1 || len(f.batches) != 2 || s.pageToken != "1" {
+		t.Fatal(f)
+	}
+	f.changes = []gdrive.ChangeMeta{{FileID: "outside", File: &gdrive.FileMeta{Parents: []string{"other"}}}}
+	scan(2)
+	if len(f.batches) != 2 || s.pageToken != "2" {
+		t.Fatal(f)
+	}
+	f.children["a"] = append(f.children["a"], gdrive.FileMeta{ID: "sub", Name: "sub", MimeType: gdrive.FolderMimeType})
+	f.children["sub"] = []gdrive.FileMeta{{ID: "three", Name: "3.epub"}}
+	f.changes = []gdrive.ChangeMeta{{FileID: "sub", File: &gdrive.FileMeta{Parents: []string{"a"}}}}
+	scan(3)
+	if fmt.Sprint(f.batches[2:]) != "[[a] [sub]]" {
+		t.Fatal(f.batches)
+	}
+	f.children["a"] = nil
+	f.changes = []gdrive.ChangeMeta{{FileID: "sub", Removed: true}}
+	scan(1)
+	if s.folders["sub"] != nil || s.fileToParent["three"] != "" || len(f.batches) != 5 {
+		t.Fatal(f)
+	}
+	f.truncated = true
+	scan(1)
+	if f.starts != 2 {
+		t.Fatal(f)
+	}
+}
+func TestDepthTenImageFolder(t *testing.T) {
+	f := driveFixture()
+	for i := 0; i < 10; i++ {
+		f.children[fmt.Sprint(i)] = []gdrive.FileMeta{{ID: fmt.Sprint(i + 1), Name: "folder", MimeType: gdrive.FolderMimeType}}
+	}
+	f.children["10"] = []gdrive.FileMeta{{ID: "md", Name: "1.md"}, {ID: "img", Name: "images", MimeType: gdrive.FolderMimeType}}
+	f.children["img"] = []gdrive.FileMeta{{ID: "asset", Name: "1.jpg"}}
+	books, err := scanGDrive(t.Context(), f, "0")
+	if err != nil || len(books) != 1 || books[0].AssetFiles["images/1.jpg"] != "asset" {
+		t.Fatal(books, err)
 	}
 }

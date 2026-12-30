@@ -16,13 +16,13 @@ function helpers(names, globals = {}) {
   return context;
 }
 
-test('positions keep current and numerically highest chapters', () => {
+test('positions keep only the current chapter', () => {
   const { trimChapterPositions } = helpers(['trimChapterPositions']);
   const positions = Object.fromEntries(Array.from({ length: 1001 }, (_, i) => [i, i]));
   const result = trimChapterPositions(positions, 0);
-  assert.equal(Object.keys(result).length, 300);
+  assert.equal(Object.keys(result).length, 1);
   assert.equal(result[0], 0);
-  assert.equal(result[1000], 1000);
+  assert.equal(result[1000], undefined);
   assert.equal(result[701], undefined);
 });
 
@@ -289,4 +289,86 @@ test('a burst of small SW writes shares cache scans', async () => {
   cache.keys = () => { scans++; return keys(); };
   for (let i = 0; i < 32; i++) await sw.storeResponse('cr-media-v1', cache, i, new Response('x'));
   assert.ok(scans > 0 && scans <= 3);
+});
+
+test('returning from chapter 4 to chapter 3 starts at zero, including legacy data', () => {
+  const old = { chapter: 2, updatedAt: '2026-01-01', chapterPositions: { 2: 0.75 } };
+  const latest = { chapter: 3, updatedAt: '2026-01-02', chapterPositions: { 2: 0.75, 3: 1 }, page: 12 };
+  const ctx = helpers(['trimChapterPositions', 'mergeLocalAndServerProgress', 'getSavedChapterPosition',
+    'getSavedMangaChapterPage', 'getMergedAudioProgress', 'buildAudioProgressPayload'], {
+    state: { progress: { b: latest } }, readLocalAudioProgress: () => old,
+    audioState: { book: { id: 'b' }, tracks: [1, 2, 3], trackIdx: 2 }, getAudioEl: () => ({ currentTime: 0 }),
+  });
+  assert.equal(ctx.getSavedChapterPosition('b', 2), 0);
+  assert.equal(ctx.getSavedMangaChapterPage('b', 2), 0);
+  assert.equal(ctx.getSavedChapterPosition('b', 3), 1);
+  for (const [remote, local] of [[old, latest], [latest, old], [latest, undefined]]) {
+    const result = ctx.mergeLocalAndServerProgress({ b: remote }, local && { b: local });
+    assert.deepEqual({ ...result.b.chapterPositions }, { 3: 1 });
+  }
+  assert.deepEqual({ ...ctx.getMergedAudioProgress('b').chapterPositions }, { 3: 1 });
+  assert.deepEqual({ ...ctx.buildAudioProgressPayload().chapterPositions }, { 2: 0 });
+});
+
+test('continue keeps the latest volume and favors a favorite on ties', () => {
+  const first = { id: '1', type: 'novel', title: '貓娘同居日常_第1卷' };
+  const extra = { id: '2', type: 'novel', title: '貓娘同居日常_番外篇4' };
+  const ctx = helpers(['extractDriveBookMeta', 'continueWorkKey', 'dedupeContinueItems'], {
+    bookById: new Map([['1', first]]), toTrad: s => s,
+  });
+  vm.runInContext(app.split('\n').filter(l => /^  const (normTitle|EXTRA_VOL_SRC|DRIVE_FULL_VOL_RE|DRIVE_EXTRA_FULL_RE) =/.test(l)).join('\n'), ctx);
+  const newest = { driveBook: extra, updatedAt: 5 };
+  const items = [newest, { favorite: { kind: 'drive', bookId: '1' }, updatedAt: 2 },
+    { driveBook: { ...first, type: 'audiobook' }, updatedAt: 3 },
+    { driveBook: { ...first, type: 'manga' }, updatedAt: 1 }];
+  const result = ctx.dedupeContinueItems(items);
+  assert.equal(result.length, 2);
+  assert.equal(result[0], newest);
+  const online = { favorite: { kind: 'online', name: '貓娘同居日常', itemType: 1 }, updatedAt: 5 };
+  assert.equal(ctx.dedupeContinueItems([...items, online])[0], online);
+});
+
+test('chapter slider tracks vertical and horizontal scroll without overriding a drag', () => {
+  const scroll = { scrollWidth: 1200, clientWidth: 200, scrollHeight: 800, clientHeight: 200 };
+  const slider = {}, hud = {}, state = { novelPrefs: {} };
+  const ctx = helpers(['applyNovelScrollPct', 'updateNovelHudPct'], { state, novelSliderDragging: false,
+    $: id => ({ 'novel-scroll': scroll, 'novel-ch-slider': slider, 'novel-hud-pct': hud })[id] });
+  ctx.applyNovelScrollPct(0.25);
+  assert.equal(slider.value, '250');
+  assert.equal(scroll.scrollTop, 150);
+  state.novelPrefs.writing = 'vertical';
+  ctx.novelSliderDragging = true;
+  ctx.applyNovelScrollPct(0.7);
+  assert.equal(scroll.scrollLeft, -700);
+  assert.equal(hud.textContent, '70%');
+  assert.equal(slider.value, '250');
+});
+
+test('shelf opens details and continue resumes the exact Drive book', () => {
+  const b = { id: 'b', type: 'novel' }, fav = { kind: 'drive', bookId: 'b' };
+  const ctx = helpers(['openFavoriteQuickResume', 'openFavoriteDetail', 'computeMergedSeries', 'latestBookProg'], {
+    state: { books: [b], progress: {} }, bookById: new Map([['b', b]]),
+    extractDriveBookMeta: () => ({ seriesTitle: 'title' }), formatLabelForDrive: () => '',
+    normTitle: s => s, toTrad: s => s, compareDriveVolumeBooks: () => 0, continueWorkKey: () => 'different',
+    openNovelHome: () => 'home', openDriveSeriesDetail: () => 'detail', openDriveBook: book => book,
+  });
+  ctx.buildMergedDriveSeries = ctx.computeMergedSeries;
+  assert.equal(ctx.openFavoriteDetail(fav), 'home');
+  b.type = 'audiobook';
+  assert.equal(ctx.openFavoriteDetail(fav), 'detail');
+  b.type = 'manga';
+  assert.equal(ctx.openFavoriteDetail(fav), 'detail');
+  assert.equal(ctx.openFavoriteQuickResume(fav), b);
+});
+
+test('background scan shares polling and refreshes only books when finished', async () => {
+  const calls = [];
+  const ctx = helpers(['doDriveScan'], {
+    driveScanPending: false, $: () => ({ classList: { add() {}, remove() {} } }),
+    state: { books: [] }, setTimeout: fn => fn(), toast() {},
+    api: async path => { calls.push(path); return { scanning: calls.length < 3 }; },
+    refreshBooks: () => calls.push('books'), renderActiveTab: () => calls.push('render'),
+  });
+  await Promise.all([ctx.doDriveScan(), ctx.doDriveScan()]);
+  assert.deepEqual(calls, ['/api/scan?async=1', '/api/stats', '/api/stats', 'books', 'render']);
 });

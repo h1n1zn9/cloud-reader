@@ -81,6 +81,7 @@ func (s *Store) ReloadUserData() {
 			if st.Progress == nil {
 				st.Progress = make(map[string]Progress)
 			}
+			normalizeProgress(st)
 			s.state = st
 		}
 	}
@@ -139,6 +140,7 @@ func (s *Store) loadFromDisk() {
 			if st.Progress == nil {
 				st.Progress = make(map[string]Progress)
 			}
+			normalizeProgress(st)
 			s.state = st
 		}
 	}
@@ -201,6 +203,7 @@ func (s *Store) loadUserStateLocked(uid string) UserState {
 	if b, err := os.ReadFile(p); err == nil {
 		var parsed UserState
 		if guard.DecodeState(p, b, &parsed) == nil && parsed.Progress != nil {
+			normalizeProgress(parsed)
 			st = parsed
 		}
 	}
@@ -214,39 +217,19 @@ func (s *Store) loadUserStateLocked(uid string) UserState {
 	return st
 }
 
-func mergeProgress(prev, next Progress) Progress {
-	merged := make(map[string]float64)
-	for k, v := range prev.ChapterPositions {
-		merged[k] = v
+func normalizeProgress(st UserState) {
+	for id, p := range st.Progress {
+		st.Progress[id] = mergeProgress(Progress{}, p)
 	}
-	for k, v := range next.ChapterPositions {
-		merged[k] = v
+}
+
+func mergeProgress(_ Progress, next Progress) Progress {
+	key := strconv.Itoa(next.Chapter)
+	if value, ok := next.ChapterPositions[key]; ok {
+		next.ChapterPositions = map[string]float64{key: value}
+	} else {
+		next.ChapterPositions = nil
 	}
-	// Cap per-book chapter position map to avoid unbounded growth
-	if len(merged) > 300 {
-		keys := make([]string, 0, len(merged))
-		current := strconv.Itoa(next.Chapter)
-		for k := range merged {
-			if k != current {
-				keys = append(keys, k)
-			}
-		}
-		sort.Slice(keys, func(i, j int) bool {
-			a, ea := strconv.Atoi(keys[i])
-			b, eb := strconv.Atoi(keys[j])
-			if (ea == nil) != (eb == nil) {
-				return ea != nil
-			}
-			if a == b {
-				return keys[i] < keys[j]
-			}
-			return a < b
-		})
-		for _, k := range keys[:len(merged)-300] {
-			delete(merged, k)
-		}
-	}
-	next.ChapterPositions = merged
 	return next
 }
 
@@ -259,9 +242,7 @@ func (s *Store) SaveUserProgress(uid string, p Progress) error {
 	p.UpdatedAt = time.Now().UTC()
 	s.mu.Lock()
 	st := s.loadUserStateLocked(uid)
-	if prev, ok := st.Progress[p.BookID]; ok {
-		p = mergeProgress(prev, p)
-	}
+	p = mergeProgress(st.Progress[p.BookID], p)
 	st.Progress[p.BookID] = p
 	s.cacheUserLocked(uid, st)
 	stCopy := cloneUserState(st)
@@ -320,9 +301,12 @@ func (s *Store) ImportLegacyProgress(uid string) (int, error) {
 	imported := 0
 	for k, v := range s.state.Progress {
 		if existing, ok := st.Progress[k]; ok {
+			if existing.UpdatedAt.Before(v.UpdatedAt) {
+				existing = v
+			}
 			st.Progress[k] = mergeProgress(v, existing)
 		} else {
-			st.Progress[k] = v
+			st.Progress[k] = mergeProgress(Progress{}, v)
 			imported++
 		}
 	}
@@ -337,9 +321,7 @@ func (s *Store) SaveProgress(p Progress) error {
 	defer guard.Lock(dst)()
 	p.UpdatedAt = time.Now().UTC()
 	s.mu.Lock()
-	if prev, ok := s.state.Progress[p.BookID]; ok {
-		p = mergeProgress(prev, p)
-	}
+	p = mergeProgress(s.state.Progress[p.BookID], p)
 	s.state.Progress[p.BookID] = p
 	stCopy := cloneUserState(s.state)
 	s.mu.Unlock()

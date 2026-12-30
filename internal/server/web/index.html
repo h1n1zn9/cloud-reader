@@ -13,7 +13,7 @@
     window.__crBootT0 = performance.now();
     window.__crBootPromise = fetch('/api/bootstrap', { credentials: 'same-origin' }).catch(function () { return null; });
   </script>
-  <link rel="stylesheet" href="/app.css?v=56" />
+  <link rel="stylesheet" href="/app.css?v=57" />
 </head>
 <body>
   <!-- Persistent Opaque Top Status Bar Shield (prevents iOS 26 top blur bleed) -->
@@ -341,7 +341,7 @@
       </div>
       <div class="hud-row" style="margin-top:6px">
         <output id="novel-ch-preview" hidden></output>
-        <input id="novel-ch-slider" type="range" min="0" max="0" value="0" aria-label="快速切換章節" />
+        <input id="novel-ch-slider" type="range" min="0" max="1000" value="0" aria-label="本章閱讀進度" />
       </div>
       <div class="hud-row hud-nav">
         <button id="novel-hud-prev" class="hud-btn novel-nav-btn" type="button">← 上一章</button>
@@ -482,6 +482,6 @@
 
   <input id="backup-file-input" type="file" accept="application/json,.json" class="hidden" />
   <div id="toast" class="toast hidden"></div>
-  <script src="/app.js?v=56"></script>
+  <script src="/app.js?v=57"></script>
 </body>
 </html>

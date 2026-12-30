@@ -28,12 +28,14 @@ const FolderMimeType = "application/vnd.google-apps.folder"
 const ShortcutMimeType = "application/vnd.google-apps.shortcut"
 
 type FileMeta struct {
-	ID              string `json:"id"`
-	Name            string `json:"name"`
-	MimeType        string `json:"mimeType"`
-	Size            int64  `json:"size,string"`
-	ModifiedTime    string `json:"modifiedTime"`
-	ThumbnailLink   string `json:"thumbnailLink,omitempty"`
+	Parents         []string `json:"parents,omitempty"`
+	Trashed         bool     `json:"trashed,omitempty"`
+	ID              string   `json:"id"`
+	Name            string   `json:"name"`
+	MimeType        string   `json:"mimeType"`
+	Size            int64    `json:"size,string"`
+	ModifiedTime    string   `json:"modifiedTime"`
+	ThumbnailLink   string   `json:"thumbnailLink,omitempty"`
 	ShortcutDetails *struct {
 		TargetID       string `json:"targetId"`
 		TargetMimeType string `json:"targetMimeType"`
@@ -52,8 +54,8 @@ type Client struct {
 
 func NewClient(tokens *TokenProvider) *Client {
 	transport := &http.Transport{
-		MaxIdleConns:          32,
-		MaxIdleConnsPerHost:   16,
+		MaxIdleConns:          64,
+		MaxIdleConnsPerHost:   32,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 20 * time.Second,
@@ -171,13 +173,46 @@ func (c *Client) GetFileMeta(ctx context.Context, fileID string) (*FileMeta, err
 }
 
 func (c *Client) ListChildren(ctx context.Context, folderID string) ([]FileMeta, error) {
+	return c.listFiles(ctx, parentQuery(folderID))
+}
+
+func parentQuery(id string) string {
+	return "'" + strings.NewReplacer("\\", "\\\\", "'", "\\'").Replace(id) + "' in parents"
+}
+
+func (c *Client) ListChildrenBatch(ctx context.Context, folderIDs []string) (map[string][]FileMeta, error) {
+	out := make(map[string][]FileMeta)
+	var parts []string
+	for _, id := range folderIDs {
+		if _, ok := out[id]; !ok {
+			out[id] = nil
+			parts = append(parts, parentQuery(id))
+		}
+	}
+	if len(parts) == 0 {
+		return out, nil
+	}
+	files, err := c.listFiles(ctx, "("+strings.Join(parts, " or ")+")")
+	if err != nil {
+		return nil, err
+	}
+	for _, f := range files {
+		for _, p := range f.Parents {
+			if _, ok := out[p]; ok {
+				out[p] = append(out[p], f)
+			}
+		}
+	}
+	return out, nil
+}
+
+func (c *Client) listFiles(ctx context.Context, query string) ([]FileMeta, error) {
 	var all []FileMeta
 	pageToken := ""
-
 	for {
 		params := url.Values{}
-		params.Set("q", fmt.Sprintf("'%s' in parents and trashed = false", strings.NewReplacer("\\", "\\\\", "'", "\\'").Replace(folderID)))
-		params.Set("fields", "nextPageToken,files(id,name,mimeType,size,modifiedTime,shortcutDetails)")
+		params.Set("q", query+" and trashed = false")
+		params.Set("fields", "nextPageToken,files(id,name,mimeType,size,modifiedTime,shortcutDetails,parents,trashed)")
 		params.Set("pageSize", "1000")
 		params.Set("supportsAllDrives", "true")
 		params.Set("includeItemsFromAllDrives", "true")
@@ -216,6 +251,66 @@ func (c *Client) ListChildren(ctx context.Context, folderID string) ([]FileMeta,
 	}
 
 	return all, nil
+}
+
+type ChangeMeta struct {
+	FileID  string    `json:"fileId"`
+	Removed bool      `json:"removed"`
+	File    *FileMeta `json:"file,omitempty"`
+}
+
+func (c *Client) changePage(ctx context.Context, path string, q url.Values, dst any) error {
+	q.Set("supportsAllDrives", "true")
+	u := "https://www.googleapis.com/drive/v3/changes" + path + "?" + q.Encode()
+	resp, err := c.doAuthedRetry(ctx, func() (*http.Request, error) { return http.NewRequestWithContext(ctx, http.MethodGet, u, nil) })
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("drive changes (%d): %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
+	}
+	return json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(dst)
+}
+
+func (c *Client) GetStartPageToken(ctx context.Context) (string, error) {
+	var page struct{ StartPageToken string }
+	err := c.changePage(ctx, "/startPageToken", url.Values{}, &page)
+	if err == nil && page.StartPageToken == "" {
+		err = fmt.Errorf("missing Drive start token")
+	}
+	return page.StartPageToken, err
+}
+
+func (c *Client) ListChanges(ctx context.Context, pageToken string, maxChanges int) ([]ChangeMeta, string, bool, error) {
+	var changes []ChangeMeta
+	for {
+		q := url.Values{
+			"pageToken":                 {pageToken},
+			"pageSize":                  {"1000"},
+			"includeItemsFromAllDrives": {"true"},
+			"fields":                    {"nextPageToken,newStartPageToken,changes(fileId,removed,file(id,parents,trashed,mimeType,name))"},
+		}
+		var page struct {
+			NextPageToken, NewStartPageToken string
+			Changes                          []ChangeMeta
+		}
+		if err := c.changePage(ctx, "", q, &page); err != nil {
+			return nil, "", false, err
+		}
+		if len(changes)+len(page.Changes) > maxChanges {
+			return nil, "", true, nil
+		}
+		changes = append(changes, page.Changes...)
+		if page.NextPageToken == "" {
+			if page.NewStartPageToken == "" {
+				return nil, "", false, fmt.Errorf("missing Drive changes token")
+			}
+			return changes, page.NewStartPageToken, false, nil
+		}
+		pageToken = page.NextPageToken
+	}
 }
 
 var contentRangePattern = regexp.MustCompile("^bytes ([0-9]+)-([0-9]+)/([0-9]+)$")

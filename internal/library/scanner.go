@@ -301,128 +301,260 @@ func ScanGDrive(ctx context.Context, client *gdrive.Client, rootFolderID string)
 
 func scanGDrive(ctx context.Context, client gdriveLister, rootFolderID string) ([]Book, error) {
 
-	var (
-		mu       sync.Mutex
-		books    []Book
-		visited  = make(map[string]bool)
-		firstErr error
-		wg       sync.WaitGroup
-		sem      = make(chan struct{}, 6)
-	)
-
-	setErr := func(err error) {
-		if err == nil {
-			return
-		}
-		mu.Lock()
-		log.Printf("[WARN] drive scan: %v", err)
-		firstErr = errors.Join(firstErr, err)
-		mu.Unlock()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
+	tree := newDriveTree()
+	return tree.walk(ctx, client, rootFolderID, nil)
+}
 
-	var walk func(folderID, folderName, parentPath string, depth int)
-	walk = func(folderID, folderName, parentPath string, depth int) {
-		defer wg.Done()
-		if depth > 10 || ctx.Err() != nil {
-			return
-		}
-		mu.Lock()
-		if visited[folderID] {
-			mu.Unlock()
-			return
-		}
-		visited[folderID] = true
-		mu.Unlock()
+type gdriveBatchLister interface {
+	ListChildrenBatch(context.Context, []string) (map[string][]gdrive.FileMeta, error)
+}
+type driveChangeLister interface {
+	gdriveLister
+	GetStartPageToken(context.Context) (string, error)
+	ListChanges(context.Context, string, int) ([]gdrive.ChangeMeta, string, bool, error)
+}
+type cachedDriveFolder struct{ children []gdrive.FileMeta }
+type driveTree struct {
+	folders      map[string]*cachedDriveFolder
+	fileToParent map[string]string
+	books        []Book
+}
 
-		select {
-		case sem <- struct{}{}:
-		case <-ctx.Done():
-			return
-		}
-		children, err := client.ListChildren(ctx, folderID)
-		<-sem
-		if err != nil {
-			setErr(fmt.Errorf("folder %s: %w", folderID, err))
-			return
-		}
+func newDriveTree() *driveTree {
+	return &driveTree{folders: make(map[string]*cachedDriveFolder), fileToParent: make(map[string]string)}
+}
 
-		batch := dirBatch{source: "gdrive", dirID: folderID, folderName: folderName, parentPath: parentPath, depth: depth, groupMDChunk: true}
-		var subfolders []gdrive.FileMeta
-		for _, f := range children {
-			if strings.HasPrefix(f.Name, ".") {
-				continue
-			}
-			targetID, mime := f.ID, f.MimeType
-			if mime == gdrive.ShortcutMimeType && f.ShortcutDetails != nil {
-				targetID, mime = f.ShortcutDetails.TargetID, f.ShortcutDetails.TargetMimeType
-			}
-			if mime == gdrive.FolderMimeType {
-				f.ID, f.MimeType = targetID, mime
-				subfolders = append(subfolders, f)
-				continue
-			}
-			batch.classifyFile(targetID, f.Name, f.Size, f.ModifiedTime)
-		}
+type GDriveScanner struct {
+	mu           sync.Mutex
+	client       driveChangeLister
+	rootFolderID string
+	*driveTree
+	pageToken    string
+	lastFullScan time.Time
+}
 
-		var imgSubfolder *gdrive.FileMeta
-		if len(batch.mdFiles) > 0 && depth > 0 {
-			var remaining []gdrive.FileMeta
-			for i := range subfolders {
-				if strings.EqualFold(subfolders[i].Name, "images") {
-					imgSubfolder = &subfolders[i]
-				} else {
-					remaining = append(remaining, subfolders[i])
+func NewGDriveScanner(client *gdrive.Client, rootFolderID string) *GDriveScanner {
+	return &GDriveScanner{client: client, rootFolderID: rootFolderID}
+}
+
+// Scan serializes cache updates. A failed refresh never advances the saved token.
+func (s *GDriveScanner) Scan(ctx context.Context, force bool) ([]Book, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if !force && s.pageToken != "" && time.Since(s.lastFullScan) < 6*time.Hour {
+		changes, token, truncated, err := s.client.ListChanges(ctx, s.pageToken, 100)
+		if err == nil && !truncated && token != "" {
+			dirty := map[string]bool{}
+			for _, change := range changes {
+				id := change.FileID
+				if id == "" && change.File != nil {
+					id = change.File.ID
 				}
-			}
-			if imgSubfolder != nil {
-				subfolders = remaining
-			}
-		}
-
-		localBooks := batch.finalize(imgSubfolder != nil, func() map[string]string {
-			assets := make(map[string]string)
-			select {
-			case sem <- struct{}{}:
-				imgKids, err := client.ListChildren(ctx, imgSubfolder.ID)
-				<-sem
-				if err != nil {
-					setErr(fmt.Errorf("images %s: %w", imgSubfolder.ID, err))
-				} else {
-					for _, ik := range imgKids {
-						if IsImageExt(ik.Name) {
-							assets["images/"+ik.Name] = ik.ID
+				if p, ok := s.fileToParent[id]; ok {
+					dirty[p] = true
+				}
+				if id == s.rootFolderID {
+					dirty[id] = true
+				}
+				if change.File != nil && !change.Removed && !change.File.Trashed {
+					for _, p := range change.File.Parents {
+						if s.folders[p] != nil {
+							dirty[p] = true
 						}
 					}
 				}
-			case <-ctx.Done():
 			}
-			return assets
-		})
-
-		if len(localBooks) > 0 {
-			mu.Lock()
-			books = append(books, localBooks...)
-			mu.Unlock()
+			if len(dirty) == 0 {
+				s.pageToken = token
+				return append([]Book(nil), s.books...), nil
+			}
+			if len(dirty) <= 20 {
+				clean := make(map[string]*cachedDriveFolder)
+				for id, f := range s.folders {
+					if !dirty[id] {
+						clean[id] = f
+					}
+				}
+				tree := newDriveTree()
+				books, err := tree.walk(ctx, s.client, s.rootFolderID, clean)
+				if err == nil {
+					s.driveTree = tree
+					s.pageToken = token
+					return append([]Book(nil), books...), nil
+				}
+			}
 		}
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	started := time.Now()
+	token, tokenErr := s.client.GetStartPageToken(ctx)
+	tree := newDriveTree()
+	books, err := tree.walk(ctx, s.client, s.rootFolderID, nil)
+	if err == nil && tokenErr == nil && token != "" {
+		s.driveTree = tree
+		s.pageToken = token
+		s.lastFullScan = started
+	} else {
+		s.pageToken = ""
+	}
+	return append([]Book(nil), books...), err
+}
 
-		for _, sf := range subfolders {
+// Fetch only cache misses on this level. Fall back to individual requests to
+// isolate permission failures within a batch.
+func (t *driveTree) fetch(ctx context.Context, c gdriveLister, ids []string) error {
+	batch, ok := c.(gdriveBatchLister)
+	size := 1
+	if ok {
+		size = 20
+	}
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var failures error
+	record := func(id string, files []gdrive.FileMeta, err error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if err != nil {
+			failures = errors.Join(failures, fmt.Errorf("folder %s: %w", id, err))
+			return
+		}
+		t.folders[id] = &cachedDriveFolder{children: files}
+	}
+	sem := make(chan struct{}, 8)
+	for len(ids) > 0 && ctx.Err() == nil {
+		n := min(size, len(ids))
+		group := ids[:n]
+		ids = ids[n:]
+		sem <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-sem }()
 			if ctx.Err() != nil {
 				return
 			}
-			nextPath := sf.Name
-			if parentPath != "" {
-				nextPath = parentPath + "/" + sf.Name
+			if ok {
+				result, err := batch.ListChildrenBatch(ctx, group)
+				if err == nil || len(group) == 1 {
+					for _, id := range group {
+						record(id, result[id], err)
+					}
+					return
+				}
 			}
-			wg.Add(1)
-			go walk(sf.ID, sf.Name, nextPath, depth+1)
-		}
+			for _, id := range group {
+				if ctx.Err() != nil {
+					return
+				}
+				files, err := c.ListChildren(ctx, id)
+				record(id, files, err)
+			}
+		})
 	}
-
-	wg.Add(1)
-	go walk(rootFolderID, "Root", "", 0)
 	wg.Wait()
-	sortBooks(books)
-	return books, errors.Join(firstErr, ctx.Err())
+	return failures
+}
+
+type driveVisit struct {
+	id, name, path string
+	imagesOnly     bool
+}
+
+// Rebuild paths and classifications from reachable nodes, reusing unchanged
+// listings. Detached subtrees disappear without extra Drive requests.
+func (t *driveTree) walk(ctx context.Context, c gdriveLister, root string, clean map[string]*cachedDriveFolder) ([]Book, error) {
+	level := []driveVisit{{id: root, name: "Root"}}
+	visited := map[string]bool{}
+	var failures error
+	type pendingBook struct {
+		batch  dirBatch
+		images string
+	}
+	var pending []pendingBook
+	for depth := 0; len(level) > 0 && ctx.Err() == nil; depth++ {
+		var missing []string
+		for _, v := range level {
+			if _, seen := t.folders[v.id]; seen {
+				continue
+			}
+			t.folders[v.id] = clean[v.id]
+			if clean[v.id] == nil {
+				missing = append(missing, v.id)
+			}
+		}
+		if len(missing) > 0 {
+			failures = errors.Join(failures, t.fetch(ctx, c, missing))
+		}
+		var next []driveVisit
+		for _, v := range level {
+			folder := t.folders[v.id]
+			if folder == nil {
+				continue
+			}
+			for _, f := range folder.children {
+				t.fileToParent[f.ID] = v.id
+			}
+			if v.imagesOnly || visited[v.id] {
+				continue
+			}
+			visited[v.id] = true
+			d := dirBatch{source: "gdrive", dirID: v.id, folderName: v.name, parentPath: v.path, depth: depth, groupMDChunk: true}
+			var subs []driveVisit
+			for _, f := range folder.children {
+				if f.Trashed || strings.HasPrefix(f.Name, ".") {
+					continue
+				}
+				id, mime := f.ID, f.MimeType
+				if mime == gdrive.ShortcutMimeType && f.ShortcutDetails != nil {
+					id, mime = f.ShortcutDetails.TargetID, f.ShortcutDetails.TargetMimeType
+					t.fileToParent[id] = v.id
+				}
+				if mime == gdrive.FolderMimeType {
+					p := f.Name
+					if v.path != "" {
+						p = v.path + "/" + p
+					}
+					subs = append(subs, driveVisit{id: id, name: f.Name, path: p})
+				} else {
+					d.classifyFile(id, f.Name, f.Size, f.ModifiedTime)
+				}
+			}
+			images := ""
+			for _, sub := range subs {
+				if depth > 0 && len(d.mdFiles) > 0 && strings.EqualFold(sub.name, "images") {
+					images = sub.id
+					sub.imagesOnly = true
+				} else if depth >= 10 {
+					continue
+				}
+				next = append(next, sub)
+			}
+			pending = append(pending, pendingBook{d, images})
+		}
+		level = next
+	}
+	for _, p := range pending {
+		books := p.batch.finalize(p.images != "", func() map[string]string {
+			assets := map[string]string{}
+			if folder := t.folders[p.images]; folder != nil {
+				for _, f := range folder.children {
+					if !f.Trashed && !strings.HasPrefix(f.Name, ".") && IsImageExt(f.Name) {
+						assets["images/"+f.Name] = f.ID
+					}
+				}
+			}
+			return assets
+		})
+		t.books = append(t.books, books...)
+	}
+	sortBooks(t.books)
+	return t.books, errors.Join(failures, ctx.Err())
 }
 
 func ScanLocal(rootDir string) ([]Book, error) {

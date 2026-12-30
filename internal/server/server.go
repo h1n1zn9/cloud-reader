@@ -83,9 +83,10 @@ type Server struct {
 	zipCache               *reader.ZipCache
 	startedAt              time.Time
 
-	scanMu   sync.Mutex
-	scanning bool
-	lastErr  string
+	driveScanner *library.GDriveScanner
+	scanMu       sync.Mutex
+	scanning     bool
+	lastErr      string
 
 	// Singleflight deduplication for cover fetch + thumbnail decode
 	coverMu     sync.Mutex
@@ -125,6 +126,9 @@ func New(cfg *config.Config, drive *gdrive.Client, store *library.Store, srcMgr 
 		mdCache:     make(map[string][]reader.MDChapter),
 	}
 	s.SetTunnel(tun)
+	if drive != nil && cfg.GDriveFolderID != "" {
+		s.driveScanner = library.NewGDriveScanner(drive, cfg.GDriveFolderID)
+	}
 	return s
 }
 
@@ -152,24 +156,38 @@ func (s *Server) SetPCQueue(q *pcqueue.Manager) {
 func (s *Server) SetDriveInitError(err error) { s.driveInitErr = err }
 
 func (s *Server) ScanLibrary(ctx context.Context) (int, error) {
-	s.scanMu.Lock()
-	if s.scanning {
-		s.rescanPending.Store(true)
-		s.scanMu.Unlock()
+	if !s.beginScan(true) {
 		return 0, fmt.Errorf("scan already in progress")
 	}
+	return s.runScan(ctx)
+}
+
+func (s *Server) beginScan(queue bool) bool {
+	s.scanMu.Lock()
+	defer s.scanMu.Unlock()
+	if s.scanning {
+		if queue {
+			s.rescanPending.Store(true)
+		}
+		return false
+	}
+	s.scanning = true
+	s.lastErr = ""
+	return true
+}
+
+func (s *Server) runScan(ctx context.Context) (count int, scanErr error) {
 	s.missing.Range(func(k, v any) bool {
 		if time.Now().After(v.(time.Time)) {
 			s.missing.CompareAndDelete(k, v)
 		}
 		return true
 	})
-	s.scanning = true
-	s.lastErr = ""
-	s.scanMu.Unlock()
-
 	defer func() {
 		s.scanMu.Lock()
+		if scanErr != nil {
+			s.lastErr = scanErr.Error()
+		}
 		s.scanning = false
 		again := s.rescanPending.Swap(false)
 		s.scanMu.Unlock()
@@ -201,30 +219,37 @@ func (s *Server) ScanLibrary(ctx context.Context) (int, error) {
 			}
 		}
 	}
-	if s.drive != nil && s.cfg.GDriveFolderID != "" {
-		books, err := library.ScanGDrive(ctx, s.drive, s.cfg.GDriveFolderID)
-		merge("gdrive", books, err)
+	type result struct {
+		books []library.Book
+		err   error
+	}
+	var cloud, local, archive result
+	var wg sync.WaitGroup
+	if s.driveScanner != nil {
+		wg.Go(func() { cloud.books, cloud.err = s.driveScanner.Scan(ctx, false) })
 	} else if s.drive == nil && (s.driveInitErr != nil || s.cfg.GDriveFolderID != "") {
-		err := s.driveInitErr
-		if err == nil {
-			err = errors.New("Google Drive client unavailable")
+		cloud.err = s.driveInitErr
+		if cloud.err == nil {
+			cloud.err = errors.New("Google Drive client unavailable")
 		}
-		merge("gdrive", nil, err)
 	}
 	if s.cfg.LocalLibraryDir != "" {
-		books, err := library.ScanLocal(s.cfg.LocalLibraryDir)
-		merge("local", books, err)
+		wg.Go(func() { local.books, local.err = library.ScanLocal(s.cfg.LocalLibraryDir) })
 	}
 	if s.archiver != nil {
-		books, err := library.ScanLocal(s.archiver.ArchiveDir())
-		if !os.IsNotExist(err) {
-			merge("local", books, err)
-		}
+		wg.Go(func() { archive.books, archive.err = library.ScanLocal(s.archiver.ArchiveDir()) })
+	}
+	wg.Wait()
+	if s.driveScanner != nil || cloud.err != nil {
+		merge("gdrive", cloud.books, cloud.err)
+	}
+	if s.cfg.LocalLibraryDir != "" {
+		merge("local", local.books, local.err)
+	}
+	if s.archiver != nil && !os.IsNotExist(archive.err) {
+		merge("local", archive.books, archive.err)
 	}
 	if partialErr != nil {
-		s.scanMu.Lock()
-		s.lastErr = partialErr.Error()
-		s.scanMu.Unlock()
 		for _, book := range s.store.GetIndex().Books {
 			if failed[book.Source] && !seen[book.ID] {
 				allBooks = append(allBooks, book)
@@ -1039,9 +1064,22 @@ func (s *Server) handleScan(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if r.URL.Query().Get("async") == "1" {
+		started := s.beginScan(false)
+		status := http.StatusOK
+		if started {
+			status = http.StatusAccepted
+			go func() {
+				ctx, cancel := context.WithTimeout(s.bgCtx, 2*time.Minute)
+				defer cancel()
+				_, _ = s.runScan(ctx)
+			}()
+		}
+		writeJSON(w, status, map[string]bool{"ok": true, "started": started, "scanning": true})
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
 	defer cancel()
-
 	count, err := s.ScanLibrary(ctx)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})

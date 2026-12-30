@@ -13,8 +13,12 @@ func TestKeepChapterPositions(t *testing.T) {
 		m[strconv.Itoa(i)] = 0.5
 	}
 	got := mergeProgress(Progress{ChapterPositions: m}, Progress{Chapter: 2, ChapterPositions: map[string]float64{"399": 1}}).ChapterPositions
-	if len(got) != 300 || got["2"] != 0.5 || got["399"] != 1 || got["101"] != 0.5 {
-		t.Fatal(len(got))
+	if got != nil {
+		t.Fatal(got)
+	}
+	got = mergeProgress(Progress{}, Progress{Chapter: 2, ChapterPositions: m}).ChapterPositions
+	if len(got) != 1 || got["2"] != 0.5 {
+		t.Fatal(got)
 	}
 }
 func TestDiskCoverTouch(t *testing.T) {

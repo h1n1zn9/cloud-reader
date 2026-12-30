@@ -50,7 +50,7 @@ func TestPerUserProgressIsolationAndChapterPositions(t *testing.T) {
 	pA := st2.GetUserProgress("user_alpha_01")["book-1"]
 	pB := st2.GetUserProgress("user_beta_02")["book-1"]
 
-	if pA.Chapter != 3 || pA.ChapterPositions["2"] != 0.45 || pA.ChapterPositions["3"] != 0.72 {
+	if pA.Chapter != 3 || len(pA.ChapterPositions) != 1 || pA.ChapterPositions["3"] != 0.72 {
 		t.Fatalf("user A positions not preserved: %+v", pA)
 	}
 	if pB.Chapter != 1 || pB.ChapterPositions["1"] != 0.15 || pB.ChapterPositions["3"] != 0 {
@@ -122,5 +122,37 @@ func BenchmarkNaturalLess(b *testing.B) {
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
 		_ = NaturalLess("輕小說-EPUB/嗶哩輕小說/第009卷_ch001-030.epub", "輕小說-EPUB/嗶哩輕小說/第010卷_ch031-060.epub")
+	}
+}
+
+func TestImportLatestChapter(t *testing.T) {
+	st, err := NewStore(t.TempDir(), t.TempDir(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const uid = "user_alpha_01"
+	for _, id := range []string{"old", "new"} {
+		if err := st.SaveUserProgress(uid, Progress{BookID: id, Chapter: 4, ChapterPositions: map[string]float64{"4": 1, "3": 0.8}}); err != nil {
+			t.Fatal(err)
+		}
+		p := st.GetUserProgress(uid)[id]
+		if len(p.ChapterPositions) != 1 {
+			t.Fatal(p)
+		}
+		if id == "old" {
+			p.UpdatedAt = p.UpdatedAt.Add(-1)
+		} else {
+			p.UpdatedAt = p.UpdatedAt.Add(1)
+		}
+		p.Chapter = 3
+		p.ChapterPositions = map[string]float64{"3": 0, "4": 1}
+		st.state.Progress[id] = p
+	}
+	if _, err := st.ImportLegacyProgress(uid); err != nil {
+		t.Fatal(err)
+	}
+	got := st.GetUserProgress(uid)
+	if got["old"].Chapter != 4 || got["new"].Chapter != 3 || len(got["new"].ChapterPositions) != 1 {
+		t.Fatal(got)
 	}
 }
