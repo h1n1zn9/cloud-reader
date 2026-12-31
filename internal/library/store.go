@@ -3,7 +3,12 @@ package library
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
+	"maps"
+	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"os"
 	"path/filepath"
@@ -22,9 +27,10 @@ type memCoverEntry struct {
 }
 
 type Store struct {
-	dataDir    string
-	cacheDir   string
-	maxCacheMB int64
+	descriptions map[string]string
+	dataDir      string
+	cacheDir     string
+	maxCacheMB   int64
 
 	mu         sync.RWMutex
 	index      LibraryIndex
@@ -68,12 +74,14 @@ func NewStore(dataDir, cacheDir string, maxCacheMB int64) (*Store, error) {
 		coverMem:   make(map[string]memCoverEntry, maxMemCovers),
 	}
 	s.loadFromDisk()
+	s.loadDescriptionsLocked()
 	return s, nil
 }
 
 // ReloadUserData reloads user progress (state.json & cached per-user states) from disk after a backup restore.
 func (s *Store) ReloadUserData() {
 	s.mu.Lock()
+	s.loadDescriptionsLocked()
 	defer s.mu.Unlock()
 	if b, err := os.ReadFile(filepath.Join(s.dataDir, "state.json")); err == nil {
 		var st UserState
@@ -97,6 +105,7 @@ type SlimBooksSnapshot struct {
 }
 
 func (v SlimBooksSnapshot) JSON() json.RawMessage { return bytes.Clone(v.slimBooksJSON) }
+
 func (v SlimBooksSnapshot) WriteTo(w io.Writer) (int64, error) {
 	n, err := w.Write(v.slimBooksJSON)
 	return int64(n), err
@@ -610,4 +619,69 @@ func (s *Store) cacheUserLocked(uid string, st UserState) {
 		}
 	}
 	s.userStates[uid] = st
+}
+
+var ErrInvalidDescription = errors.New("invalid description key, length or entry count")
+
+func cleanDescriptionValue(text string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) && r != '\n' && r != '\t' {
+			return -1
+		}
+		return r
+	}, text)
+}
+
+func ValidateDescriptions(values map[string]string) error {
+	if len(values) > 5000 {
+		return ErrInvalidDescription
+	}
+	for k, v := range values {
+		if strings.TrimSpace(k) == "" || len(k) > 200 || utf8.RuneCountInString(v) > 4000 || cleanDescriptionValue(v) != v {
+			return ErrInvalidDescription
+		}
+	}
+	return nil
+}
+
+func (s *Store) loadDescriptionsLocked() {
+	dst := filepath.Join(s.dataDir, "descriptions.json")
+	s.descriptions = map[string]string{}
+	if raw, err := os.ReadFile(dst); err == nil {
+		var values map[string]string
+		if guard.DecodeState(dst, raw, &values) == nil && values != nil && ValidateDescriptions(values) == nil {
+			s.descriptions = values
+		}
+	}
+}
+
+func (s *Store) GetDescriptions() map[string]string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return maps.Clone(s.descriptions)
+}
+
+func (s *Store) SetDescription(key, text string) error {
+	text = cleanDescriptionValue(text)
+	if err := ValidateDescriptions(map[string]string{key: text}); err != nil {
+		return err
+	}
+	dst := filepath.Join(s.dataDir, "descriptions.json")
+	defer guard.Lock(dst)()
+	values := s.GetDescriptions()
+	if text == "" {
+		delete(values, key)
+	} else {
+		values[key] = text
+	}
+	if len(values) > 5000 {
+		return ErrInvalidDescription
+	}
+	if err := guard.WriteJSON(dst, values); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.descriptions = values
+	s.mu.Unlock()
+	return nil
 }

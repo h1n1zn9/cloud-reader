@@ -30,7 +30,12 @@ func TestScanRetainsUnavailableDrive(t *testing.T) {
 	defer s.bgCancel()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	n, err := s.ScanLibrary(ctx)
+	if _, err := s.ScanLibrary(ctx); err == nil || len(store.GetIndex().Books) != 2 {
+		t.Fatal("cancelled scan changed index", err)
+	}
+	s.driveScanner = nil
+	s.drive = nil
+	n, err := s.ScanLibrary(t.Context())
 	if err == nil || s.lastErr == "" || n != 2 {
 		t.Fatal(n, err)
 	}
@@ -178,15 +183,32 @@ func TestScanAsyncAndSync(t *testing.T) {
 	if !s.beginScan(false) {
 		t.Fatal("unexpected active scan")
 	}
+	checkStats := func(seq, done int, pending bool) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		s.handleStats(w, httptest.NewRequest("GET", "/api/stats", nil))
+		var stats map[string]any
+		if json.Unmarshal(w.Body.Bytes(), &stats) != nil || stats["scanSeq"] != float64(seq) || stats["completedScanSeq"] != float64(done) || stats["scanPending"] != pending || stats["scanning"] != (seq != done) {
+			t.Fatal(stats)
+		}
+	}
 	busy := request("/api/scan?async=1", 200)
-	if busy["started"] != false || busy["scanning"] != true || s.rescanPending.Load() {
+	if request("/api/scan?async=1", 200)["scanSeq"] != busy["scanSeq"] {
+		t.Fatal("duplicate pending scan")
+	}
+	checkStats(2, 0, true)
+	if busy["started"] != false || busy["scanning"] != true || !s.rescanPending.Load() || busy["scanSeq"] != float64(2) {
 		t.Fatal(busy)
 	}
 	if _, err := s.runScan(t.Context()); err != nil {
 		t.Fatal(err)
 	}
+	checkStats(2, 2, false)
+	if s.completedScanSeq != 2 || s.scanning || s.rescanPending.Load() {
+		t.Fatal("pending scan incomplete")
+	}
 	started := request("/api/scan?async=1", 202)
-	if started["started"] != true || started["scanning"] != true {
+	if started["scanSeq"] != float64(3) || started["started"] != true || started["scanning"] != true {
 		t.Fatal(started)
 	}
 	deadline := time.Now().Add(5 * time.Second)

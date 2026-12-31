@@ -1,6 +1,7 @@
 package ops
 
 import (
+	"bytes"
 	"cloud-reader/internal/guard"
 	"context"
 	"encoding/json"
@@ -21,6 +22,7 @@ func TestBackupExportExcludesSecretsAndRestoresCleanly(t *testing.T) {
 	// Write both safe user files (including per-user cookie progress) and sensitive files that MUST NEVER be exported
 	_ = os.WriteFile(filepath.Join(dir, "favorites.json"), []byte(`{"1:a":{"name":"Book A"}}`), 0o644)
 	_ = os.WriteFile(filepath.Join(dir, "categories.json"), []byte(`["追更中","神作"]`), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "descriptions.json"), []byte(`{"a":"note"}`), 0600)
 	_ = os.WriteFile(filepath.Join(dir, "state.json"), []byte(`{"progress":{"b1":{"chapter":3}}}`), 0o644)
 	_ = os.MkdirAll(filepath.Join(dir, "users", "alice_001"), 0o755)
 	_ = os.WriteFile(filepath.Join(dir, "users", "alice_001", "state.json"), []byte(`{"progress":{"b1":{"chapter":5,"chapterPositions":{"5":0.66}}}}`), 0o644)
@@ -38,8 +40,8 @@ func TestBackupExportExcludesSecretsAndRestoresCleanly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ExportSnapshot: %v", err)
 	}
-	if count != 6 {
-		t.Fatalf("expected 6 exported files (including per-user state/favorites/categories), got %d", count)
+	if count != 7 {
+		t.Fatalf("expected 7 exported files (including per-user state/favorites/categories), got %d", count)
 	}
 
 	var snap Snapshot
@@ -76,8 +78,11 @@ func TestBackupExportExcludesSecretsAndRestoresCleanly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RestoreSnapshot: %v", err)
 	}
-	if n != 6 || !restoredCalled {
-		t.Fatalf("expected 6 restored files & callback fired, got n=%d called=%v", n, restoredCalled)
+	if b, e := os.ReadFile(filepath.Join(dir2, "descriptions.json")); e != nil || !bytes.Contains(b, []byte("note")) {
+		t.Fatal(e)
+	}
+	if n != 7 || !restoredCalled {
+		t.Fatalf("expected 7 restored files & callback fired, got n=%d called=%v", n, restoredCalled)
 	}
 	if _, err := os.Stat(filepath.Join(dir2, "source_prefs.json")); !os.IsNotExist(err) {
 		t.Fatalf("SECURITY: unallowed file source_prefs.json was written during restore")
@@ -114,7 +119,7 @@ func TestRestoreSchemaBeforeWrites(t *testing.T) {
 	if err := os.WriteFile(p, []byte("{}"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	for _, bad := range []string{`"favorites.json":123`, `"state.json":null`, `"archive_history.json":[]`, `"users/alice01/categories.json":{}`, `"sources_repos.json":[1]`} {
+	for _, bad := range []string{`"descriptions.json":{"a":4}`, `"favorites.json":123`, `"state.json":null`, `"archive_history.json":[]`, `"users/alice01/categories.json":{}`, `"sources_repos.json":[1]`} {
 		if _, err := m.RestoreSnapshot([]byte(`{"files":{"categories.json":[],` + bad + `}}`)); err == nil || called {
 			t.Fatal(bad)
 		}

@@ -123,7 +123,7 @@ func (f *changeTree) ListChildren(ctx context.Context, id string) ([]gdrive.File
 func (f *changeTree) ListChildrenBatch(ctx context.Context, ids []string) (map[string][]gdrive.FileMeta, error) {
 	f.batches = append(f.batches, ids)
 	if f.fail && len(ids) > 1 {
-		return nil, errors.New("failed batch")
+		return nil, &gdrive.APIError{StatusCode: 400}
 	}
 	result := map[string][]gdrive.FileMeta{}
 	for _, id := range ids {
@@ -205,5 +205,45 @@ func TestDepthTenImageFolder(t *testing.T) {
 	books, err := scanGDrive(t.Context(), f, "0")
 	if err != nil || len(books) != 1 || books[0].AssetFiles["images/1.jpg"] != "asset" {
 		t.Fatal(books, err)
+	}
+}
+
+type failedBatch struct {
+	*changeTree
+	failure error
+}
+
+func (f failedBatch) ListChildrenBatch(context.Context, []string) (map[string][]gdrive.FileMeta, error) {
+	return nil, f.failure
+}
+func TestBatchErrors(t *testing.T) {
+	for _, e := range []*gdrive.APIError{{StatusCode: 400}, {StatusCode: 404}, {StatusCode: 403, Reason: "forbidden"}, {StatusCode: 403, Reason: "userRateLimitExceeded"}, {StatusCode: 403, Reason: "dailyLimitExceeded"}, {StatusCode: 429}, {StatusCode: 503}, {StatusCode: 401}} {
+		f := failedBatch{driveFixture(), e}
+		err := newDriveTree().fetch(t.Context(), f, []string{"a", "b"})
+		isolated := e.StatusCode == 400 || e.StatusCode == 404 || e.Reason == "forbidden"
+		if (err == nil) != isolated || isolated != (f.single == 2) {
+			t.Error(e, err, f.single)
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := ScanLocalContext(ctx, t.TempDir()); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if !IsImageExt("a.svg") || !IsAudioExt("a.ogg") || !IsAudioExt("a.flac") || !IsAudioExt("a.opus") {
+		t.Fatal("formats")
+	}
+}
+
+func TestIncrementalQuotaStops(t *testing.T) {
+	f := driveFixture()
+	s := &GDriveScanner{client: f, rootFolderID: "root"}
+	if _, err := s.Scan(t.Context(), false); err != nil {
+		t.Fatal(err)
+	}
+	f.changes = []gdrive.ChangeMeta{{FileID: "one", File: &gdrive.FileMeta{Parents: []string{"a"}}}}
+	s.client = failedBatch{f, &gdrive.APIError{StatusCode: 429}}
+	if _, err := s.Scan(t.Context(), false); err == nil || f.starts != 1 || f.single != 0 {
+		t.Fatal(err, f.starts, f.single)
 	}
 }

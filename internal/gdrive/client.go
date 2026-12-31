@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -16,12 +17,60 @@ import (
 	"time"
 )
 
+type APIError struct {
+	Op           string
+	StatusCode   int
+	Reason, Body string
+}
+
+func (e *APIError) Error() string {
+	return fmt.Sprintf("drive %s error (%d): %s", e.Op, e.StatusCode, e.Body)
+}
+
+func (e *APIError) Is(target error) bool { return e.StatusCode == 404 && target == fs.ErrNotExist }
+
 func driveReadError(op string, status int, body []byte) error {
-	err := fmt.Errorf("drive %s error (%d): %s", op, status, body)
-	if status == http.StatusNotFound {
-		return fmt.Errorf("%v: %w", err, fs.ErrNotExist)
+	e := &APIError{Op: op, StatusCode: status, Body: string(body)}
+	var data struct {
+		Error struct{ Errors []struct{ Reason string } }
 	}
-	return err
+	if json.Unmarshal(body, &data) == nil && len(data.Error.Errors) > 0 {
+		e.Reason = data.Error.Errors[0].Reason
+	}
+	return e
+}
+
+// IsBatchIsolatable requires every failure in a joined error to be item-specific.
+func IsBatchIsolatable(err error) bool {
+	if err == nil {
+		return false
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, child := range multi.Unwrap() {
+			if !IsBatchIsolatable(child) {
+				return false
+			}
+		}
+		return true
+	}
+	if inner := errors.Unwrap(err); inner != nil {
+		return IsBatchIsolatable(inner)
+	}
+	e, ok := err.(*APIError)
+	if !ok {
+		return false
+	}
+	switch e.StatusCode {
+	case 400, 404:
+		return true
+	case 403:
+		reason := strings.ToLower(e.Reason)
+		if reason == "" {
+			reason = strings.ToLower(e.Body)
+		}
+		return !strings.Contains(reason, "limit") && !strings.Contains(reason, "quota") && !strings.Contains(reason, "resource_exhausted")
+	}
+	return false
 }
 
 const FolderMimeType = "application/vnd.google-apps.folder"
@@ -233,7 +282,7 @@ func (c *Client) listFiles(ctx context.Context, query string) ([]FileMeta, error
 			return nil, err
 		}
 		if resp.StatusCode != http.StatusOK {
-			return nil, fmt.Errorf("drive list error (%d): %s", resp.StatusCode, string(body))
+			return nil, driveReadError("list", resp.StatusCode, body)
 		}
 
 		var page struct {
@@ -269,7 +318,7 @@ func (c *Client) changePage(ctx context.Context, path string, q url.Values, dst 
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("drive changes (%d): %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
+		return driveReadError("changes", resp.StatusCode, errBody)
 	}
 	return json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(dst)
 }
@@ -450,7 +499,7 @@ func (c *Client) CreateFolder(ctx context.Context, parentID, name string) (strin
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("create folder (%d): %s", resp.StatusCode, string(raw))
+		return "", driveReadError("create folder", resp.StatusCode, raw)
 	}
 	var out struct {
 		ID string `json:"id"`
@@ -489,7 +538,7 @@ func (c *Client) MoveAndRenameFile(ctx context.Context, fileID, oldParentID, new
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("move/rename (%d): %s", resp.StatusCode, string(raw))
+		return driveReadError("move/rename", resp.StatusCode, raw)
 	}
 	return nil
 }

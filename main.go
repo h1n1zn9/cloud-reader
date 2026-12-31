@@ -25,7 +25,10 @@ import (
 )
 
 func main() {
-	cfg := config.Load()
+	cfg, err := config.LoadValidated()
+	if err != nil {
+		log.Fatalf("config: %v", err)
+	}
 
 	// Hard-guard memory usage for 256MB / 512MB Pterodactyl containers
 	if cfg.MemLimitMB > 0 {

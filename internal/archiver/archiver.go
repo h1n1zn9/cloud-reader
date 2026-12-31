@@ -316,7 +316,9 @@ func (m *Manager) Start(req StartRequest) (*Job, error) {
 	if req.Limit > 0 && req.Limit < maxCh {
 		maxCh = req.Limit
 	}
+	note := ""
 	if len(chs) > maxCh {
+		note = fmt.Sprintf("⚠️ 單次上限 %d 章，已截取前 %d/%d 章，剩餘章節可稍後點「只補抓未歸檔」接續", maxCh, maxCh, len(chs))
 		chs = chs[:maxCh]
 		req.isTruncated = true
 	}
@@ -327,7 +329,7 @@ func (m *Manager) Start(req StartRequest) (*Job, error) {
 	}
 	now := time.Now().UTC()
 	id := fmt.Sprintf("job-%d-%d", now.Unix(), m.seq.Add(1))
-	j := &Job{
+	j := &Job{PartialNote: note,
 		ID: id, SourceID: req.SourceID, ItemType: req.ItemType, BookName: req.BookName,
 		Status: "queued", Total: len(chs), Message: "排隊等待抓取...", Destination: dest,
 		StartedAt: now, UpdatedAt: now,
@@ -335,11 +337,16 @@ func (m *Manager) Start(req StartRequest) (*Job, error) {
 	m.mu.Lock()
 	m.jobs = append(m.jobs, j)
 	if len(m.jobs) > 25 {
-		old := m.jobs[0]
-		m.jobs = m.jobs[1:]
-		delete(m.jobMap, old.ID)
+		for i, old := range m.jobs {
+			if old.Status == "done" || old.Status == "error" {
+				delete(m.jobMap, old.ID)
+				m.jobs = append(m.jobs[:i], m.jobs[i+1:]...)
+				break
+			}
+		}
 	}
 	m.jobMap[id] = j
+	cp := *j
 	m.mu.Unlock()
 	select {
 	case m.queue <- jobTask{job: j, req: req}:
@@ -350,7 +357,7 @@ func (m *Manager) Start(req StartRequest) (*Job, error) {
 		})
 		return j, fmt.Errorf("queue full")
 	}
-	return j, nil
+	return &cp, nil
 }
 
 func (m *Manager) updateJob(j *Job, fn func(*Job)) {
@@ -1538,15 +1545,26 @@ var unsafeNameRe = regexp.MustCompile(`[<>:"/\\|?*\x00-\x1f]+`)
 
 func safeFileName(s string) string { return SafeFileName(s) }
 
+var reservedDevice = regexp.MustCompile(`(?i)^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]) *(\.|$)`)
+
 func SafeFileName(s string) string {
+	original := s
 	s = unsafeNameRe.ReplaceAllString(strings.TrimSpace(s), "_")
 	s = strings.Trim(s, ". ")
 	if s == "" {
 		return "book"
 	}
+	if reservedDevice.MatchString(s) {
+		s = "_" + s
+	}
 	r := []rune(s)
-	if len(r) > 70 {
-		return string(r[:70])
+	if len(r) > 70 || len(s) > 180 {
+		sum := sha256.Sum256([]byte(original))
+		r = r[:min(len(r), 63)]
+		for len(string(r)) > 173 {
+			r = r[:len(r)-1]
+		}
+		return fmt.Sprintf("%s_%x", string(r), sum[:3])
 	}
 	return s
 }

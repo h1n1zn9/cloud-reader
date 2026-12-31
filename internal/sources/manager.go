@@ -1447,8 +1447,11 @@ func (m *Manager) ProxyImage(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Length", strconv.FormatInt(resp.ContentLength, 10))
 	}
 	bufPtr := proxyBufPool.Get().(*[]byte)
-	_, _ = io.CopyBuffer(w, io.LimitReader(body, 25<<20), *bufPtr)
+	_, copyErr := io.CopyBuffer(w, io.LimitReader(body, 25<<20), *bufPtr)
 	proxyBufPool.Put(bufPtr)
+	if copyErr != nil {
+		panic(http.ErrAbortHandler)
+	}
 }
 
 var (

@@ -3,7 +3,15 @@ const { spawn } = require('child_process');
 const path = require('path');
 const fs = require('fs');
 
-const binName = process.arch === 'arm64' ? 'cloud-reader-linux-arm64' : 'cloud-reader-linux-amd64';
+const os = require('os');
+const binName = new Map([
+  ['arm64', 'cloud-reader-linux-arm64'],
+  ['x64', 'cloud-reader-linux-amd64'],
+]).get(process.arch);
+if (!binName) {
+  console.error('[Start] 不支援的架構', process.arch);
+  process.exit(1);
+}
 const binPath = path.join(__dirname, binName);
 
 if (!fs.existsSync(binPath)) {
@@ -32,7 +40,10 @@ child.on('error', (err) => {
 
 child.on('exit', (code, signal) => {
   console.log(`[Start] CloudReader 已結束 (code=${code}, signal=${signal})`);
-  process.exit(code ?? 0);
+  if (code !== null) return process.exit(code);
+  console.error('[Start] 子程序遭訊號終止', signal);
+  const number = os.constants.signals[signal];
+  process.exit(number ? 128 + number : 1);
 });
 
 const forward = (sig) => {

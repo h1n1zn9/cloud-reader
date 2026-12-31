@@ -22,10 +22,11 @@ type EPUBChapter struct {
 }
 
 type EPUBMeta struct {
-	Title     string        `json:"title"`
-	Author    string        `json:"author"`
-	CoverPath string        `json:"coverPath,omitempty"`
-	Chapters  []EPUBChapter `json:"chapters"`
+	Description string        `json:"description,omitempty"`
+	Title       string        `json:"title"`
+	Author      string        `json:"author"`
+	CoverPath   string        `json:"coverPath,omitempty"`
+	Chapters    []EPUBChapter `json:"chapters"`
 }
 
 func ParseEPUBMeta(zc *ZipCache, book library.Book) (*EPUBMeta, error) {
@@ -80,9 +81,10 @@ func ParseEPUBMetaContext(ctx context.Context, zc *ZipCache, book library.Book) 
 
 	var pkg struct {
 		Metadata struct {
-			Title   string `xml:"title"`
-			Creator string `xml:"creator"`
-			Metas   []struct {
+			Title        string   `xml:"title"`
+			Descriptions []string `xml:"description"`
+			Creator      string   `xml:"creator"`
+			Metas        []struct {
 				Name    string `xml:"name,attr"`
 				Content string `xml:"content,attr"`
 			} `xml:"meta"`
@@ -112,16 +114,7 @@ func ParseEPUBMetaContext(ctx context.Context, zc *ZipCache, book library.Book) 
 		opfDir = ""
 	}
 	resolveRel := func(href string) string {
-		if unesc, err := url.PathUnescape(href); err == nil {
-			href = unesc
-		}
-		if hash := strings.IndexByte(href, '#'); hash >= 0 {
-			href = href[:hash]
-		}
-		if opfDir == "" {
-			return strings.TrimPrefix(path.Clean(href), "/")
-		}
-		return strings.TrimPrefix(path.Clean(opfDir+"/"+href), "/")
+		return epubPath(opfDir, href)
 	}
 
 	type manifestItem struct {
@@ -256,7 +249,14 @@ func ParseEPUBMetaContext(ctx context.Context, zc *ZipCache, book library.Book) 
 		})
 	}
 
-	return &EPUBMeta{
+	var description string
+	for _, raw := range pkg.Metadata.Descriptions {
+		description = CleanDescription(raw)
+		if description != "" {
+			break
+		}
+	}
+	return &EPUBMeta{Description: description,
 		Title:     title,
 		Author:    strings.TrimSpace(pkg.Metadata.Creator),
 		CoverPath: coverPath,
@@ -284,19 +284,7 @@ func parseNCXTitles(data []byte, ncxDir string, out map[string]string) {
 	var walk func(pts []ncxNavPoint)
 	walk = func(pts []ncxNavPoint) {
 		for _, pt := range pts {
-			src := pt.Content.Src
-			if hash := strings.IndexByte(src, '#'); hash >= 0 {
-				src = src[:hash]
-			}
-			if unesc, err := url.PathUnescape(src); err == nil {
-				src = unesc
-			}
-			var full string
-			if ncxDir == "" || ncxDir == "." {
-				full = strings.TrimPrefix(path.Clean(src), "/")
-			} else {
-				full = strings.TrimPrefix(path.Clean(ncxDir+"/"+src), "/")
-			}
+			full := epubPath(ncxDir, pt.Content.Src)
 			lbl := strings.TrimSpace(pt.Label)
 			if full != "" && lbl != "" {
 				if _, exists := out[full]; !exists {
@@ -312,24 +300,25 @@ func parseNCXTitles(data []byte, ncxDir string, out map[string]string) {
 }
 
 var navAnchorRe = regexp.MustCompile(`(?is)<a[^>]*href\s*=\s*["']([^"']+)["'][^>]*>(.*?)</a>`)
+var descBreak = regexp.MustCompile("(?i)<(?:br\\b|/(?:p|div|li)\\b)[^>]*>")
+var descGap = regexp.MustCompile("\\n(?:[ \\t]*\\n){2,}")
+
+func CleanDescription(raw string) string {
+	s := descBreak.ReplaceAllString(raw, "\n")
+	s = html.UnescapeString(stripTagsRe.ReplaceAllString(s, ""))
+	s = strings.TrimSpace(descGap.ReplaceAllString(strings.ReplaceAll(s, "\r\n", "\n"), "\n\n"))
+	if r := []rune(s); len(r) > 4000 {
+		return string(r[:4000]) + "…"
+	}
+	return s
+}
+
 var stripTagsRe = regexp.MustCompile(`(?s)<[^>]+>`)
 
 func parseNavTitles(navHTML, navDir string, out map[string]string) {
 	matches := navAnchorRe.FindAllStringSubmatch(navHTML, -1)
 	for _, m := range matches {
-		href := m[1]
-		if hash := strings.IndexByte(href, '#'); hash >= 0 {
-			href = href[:hash]
-		}
-		if unesc, err := url.PathUnescape(href); err == nil {
-			href = unesc
-		}
-		var full string
-		if navDir == "" || navDir == "." {
-			full = strings.TrimPrefix(path.Clean(href), "/")
-		} else {
-			full = strings.TrimPrefix(path.Clean(navDir+"/"+href), "/")
-		}
+		full := epubPath(navDir, m[1])
 		lbl := strings.TrimSpace(html.UnescapeString(stripTagsRe.ReplaceAllString(m[2], "")))
 		if full != "" && lbl != "" {
 			if _, exists := out[full]; !exists {
@@ -390,15 +379,7 @@ func RenderEPUBChapterContext(ctx context.Context, zc *ZipCache, book library.Bo
 			strings.HasPrefix(lower, "data:") || strings.HasPrefix(trimmed, "#") {
 			return orig
 		}
-		if unesc, err := url.PathUnescape(trimmed); err == nil {
-			trimmed = unesc
-		}
-		var resolved string
-		if chDir == "" {
-			resolved = strings.TrimPrefix(path.Clean(trimmed), "/")
-		} else {
-			resolved = strings.TrimPrefix(path.Clean(chDir+"/"+trimmed), "/")
-		}
+		resolved := epubPath(chDir, trimmed)
 		return "/api/books/" + book.ID + "/epub-asset/" + escapePathSegments(resolved)
 	}
 
@@ -475,4 +456,17 @@ func escapePathSegments(p string) string {
 		parts[i] = url.PathEscape(seg)
 	}
 	return strings.Join(parts, "/")
+}
+
+func epubPath(dir, href string) string {
+	if i := strings.IndexAny(href, "?#"); i >= 0 {
+		href = href[:i]
+	}
+	if decoded, err := url.PathUnescape(href); err == nil {
+		href = decoded
+	}
+	if strings.HasPrefix(href, "/") {
+		return strings.TrimPrefix(path.Clean(href), "/")
+	}
+	return path.Join(dir, href)
 }

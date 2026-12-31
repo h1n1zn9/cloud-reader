@@ -16,7 +16,10 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 BIN_DIR = os.path.join(BASE_DIR, "bin")
 
 arch_raw = platform.machine().lower()
-is_arm64 = "aarch64" in arch_raw or "arm64" in arch_raw
+is_arm64 = arch_raw in ("aarch64", "arm64")
+if not is_arm64 and arch_raw not in ("amd64", "x86_64"):
+    print(f"[Boot] 不支援的架構 {arch_raw}", file=sys.stderr)
+    sys.exit(1)
 go_bin_name = "cloud-reader-linux-arm64" if is_arm64 else "cloud-reader-linux-amd64"
 go_bin_path = os.path.join(BASE_DIR, go_bin_name)
 

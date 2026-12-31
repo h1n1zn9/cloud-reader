@@ -65,7 +65,9 @@ func (g *gzipResponseWriter) decide() {
 	g.shouldGzip = true
 	h.Del("Content-Length")
 	h.Set("Content-Encoding", "gzip")
-	h.Add("Vary", "Accept-Encoding")
+	if !strings.Contains(h.Get("Vary"), "Accept-Encoding") {
+		h.Add("Vary", "Accept-Encoding")
+	}
 	gw := gzipWriterPool.Get().(*gzip.Writer)
 	gw.Reset(g.ResponseWriter)
 	g.gw = gw
@@ -119,9 +121,34 @@ func skipGzipPath(p string) bool {
 		strings.Contains(p, "/epub-asset/") || strings.Contains(p, "/md-asset/") || strings.Contains(p, "/cover")
 }
 
+func acceptsGzip(header string) bool {
+	wildcard := false
+	for item := range strings.SplitSeq(header, ",") {
+		coding, params, _ := strings.Cut(item, ";")
+		on := true
+		for param := range strings.SplitSeq(params, ";") {
+			k, v, _ := strings.Cut(param, "=")
+			if strings.EqualFold(strings.TrimSpace(k), "q") {
+				v = strings.TrimSpace(v)
+				whole, frac, _ := strings.Cut(v, ".")
+				digits := len(frac) <= 3 && strings.Trim(frac, "0123456789") == ""
+				nonzero := strings.Trim(frac, "0") != ""
+				on = digits && ((whole == "1" && !nonzero) || (whole == "0" && nonzero))
+			}
+		}
+		switch strings.ToLower(strings.TrimSpace(coding)) {
+		case "x-gzip", "gzip":
+			return on
+		case "*":
+			wildcard = on
+		}
+	}
+	return wildcard
+}
+
 func withGzip(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if skipGzipPath(r.URL.Path) || r.Method == http.MethodHead || !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+		if skipGzipPath(r.URL.Path) || r.Method == http.MethodHead || !acceptsGzip(strings.Join(r.Header.Values("Accept-Encoding"), ",")) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -136,16 +163,15 @@ func withGzip(next http.Handler) http.Handler {
 // on first request, eliminating repeated CPU-heavy gzipping on 256MB containers.
 
 type staticAssetEntry struct {
-	raw         []byte
-	gz          []byte
-	contentType string
-	etag        string
+	raw          []byte
+	gz           []byte
+	contentType  string
+	etag, gzEtag string
 }
 
 type embeddedStaticServer struct {
 	loadMu sync.Mutex
 	fsys   fs.FS
-	fb     http.Handler
 
 	mu    sync.RWMutex
 	cache map[string]*staticAssetEntry
@@ -153,8 +179,8 @@ type embeddedStaticServer struct {
 
 func newEmbeddedStaticServer(fsys fs.FS) *embeddedStaticServer {
 	return &embeddedStaticServer{
-		fsys:  fsys,
-		fb:    http.FileServer(http.FS(fsys)),
+		fsys: fsys,
+
 		cache: make(map[string]*staticAssetEntry, 8),
 	}
 }
@@ -224,6 +250,7 @@ func (e *embeddedStaticServer) load(cleanPath string) (*staticAssetEntry, bool) 
 		gz:          gz,
 		contentType: ct,
 		etag:        etag,
+		gzEtag:      strings.TrimSuffix(etag, `"`) + `-gz"`,
 	}
 	e.mu.Lock()
 	e.cache[cleanPath] = ent
@@ -232,19 +259,23 @@ func (e *embeddedStaticServer) load(cleanPath string) (*staticAssetEntry, bool) 
 }
 
 func (e *embeddedStaticServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Static entries negotiate their own bytes and validators, even for small files.
+	if wrapped, ok := w.(*gzipResponseWriter); ok {
+		w = wrapped.ResponseWriter
+	}
 	urlPath := r.URL.Path
 	if urlPath == "/" {
 		urlPath = "/index.html"
 	}
 	clean := strings.TrimPrefix(path.Clean(urlPath), "/")
 	if clean == "" || clean == "." || strings.Contains(clean, "..") {
-		e.fb.ServeHTTP(w, r)
+		http.NotFound(w, r)
 		return
 	}
 
 	ent, ok := e.load(clean)
 	if !ok {
-		e.fb.ServeHTTP(w, r)
+		http.NotFound(w, r)
 		return
 	}
 
@@ -264,15 +295,20 @@ func (e *embeddedStaticServer) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		w.Header().Set("Service-Worker-Allowed", "/")
 	}
 
-	w.Header().Set("ETag", ent.etag)
+	compressed := len(ent.gz) > 0 && acceptsGzip(strings.Join(r.Header.Values("Accept-Encoding"), ","))
+	tag := ent.etag
+	if compressed {
+		tag = ent.gzEtag
+	}
+	w.Header().Set("ETag", tag)
 	w.Header().Add("Vary", "Accept-Encoding")
-	if checkETagMatch(r.Header.Get("If-None-Match"), ent.etag) {
+	if checkETagMatch(r.Header.Get("If-None-Match"), tag) {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
 
 	w.Header().Set("Content-Type", ent.contentType)
-	if len(ent.gz) > 0 && strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+	if compressed {
 		w.Header().Set("Content-Encoding", "gzip")
 		w.Header().Set("Content-Length", strconv.Itoa(len(ent.gz)))
 		if r.Method != http.MethodHead {

@@ -38,9 +38,9 @@ func TestCBZAndEPUBReaders(t *testing.T) {
 		zw := zip.NewWriter(&buf)
 		files := map[string]string{
 			"META-INF/container.xml": `<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`,
-			"OEBPS/content.opf":      `<?xml version="1.0" encoding="utf-8"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>無職測試卷</dc:title><dc:creator>測試作者</dc:creator></metadata><manifest><item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/><item id="ch1" href="Text/ch1.xhtml" media-type="application/xhtml+xml"/><item id="cov" href="Images/cover.jpg" media-type="image/jpeg" properties="cover-image"/><item id="ill" href="Images/i01.jpg" media-type="image/jpeg"/></manifest><spine toc="ncx"><itemref idref="ch1"/></spine></package>`,
-			"OEBPS/toc.ncx":          `<?xml version="1.0"?><ncx><navMap><navPoint id="p1"><navLabel><text>第一章 啟程</text></navLabel><content src="Text/ch1.xhtml"/></navPoint></navMap></ncx>`,
-			"OEBPS/Text/ch1.xhtml":   `<html><body><h1>第一章 啟程</h1><p onclick="bad()">正文內容</p><img src="../Images/i01.jpg"/><svg><image xlink:href="../Images/cover.jpg"/></svg></body></html>`,
+			"OEBPS/content.opf":      `<?xml version="1.0" encoding="utf-8"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>無職測試卷</dc:title><dc:creator>測試作者</dc:creator><dc:description> </dc:description><dc:description><![CDATA[<p>甲<br/>乙</p>]]></dc:description></metadata><manifest><item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/><item id="ch1" href="Text/ch%231.xhtml?q#p" media-type="application/xhtml+xml"/><item id="cov" href="Images/cover.jpg" media-type="image/jpeg" properties="cover-image"/><item id="ill" href="Images/i01.jpg" media-type="image/jpeg"/></manifest><spine toc="ncx"><itemref idref="ch1"/></spine></package>`,
+			"OEBPS/toc.ncx":          `<?xml version="1.0"?><ncx><navMap><navPoint id="p1"><navLabel><text>第一章 啟程</text></navLabel><content src="Text/ch%231.xhtml?q#p"/></navPoint></navMap></ncx>`,
+			"OEBPS/Text/ch#1.xhtml":  `<html><body><h1>第一章 啟程</h1><p onclick="bad()">正文內容</p><img src="/OEBPS/Images/i%2301.jpg?q#f"/><svg><image xlink:href="../Images/cover.jpg"/></svg></body></html>`,
 			"OEBPS/Images/cover.jpg": "FAKEJPEGCOVER",
 			"OEBPS/Images/i01.jpg":   "FAKEJPEGILLUST",
 		}
@@ -77,14 +77,14 @@ func TestCBZAndEPUBReaders(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseEPUBMeta: %v", err)
 	}
-	if meta.Title != "無職測試卷" || meta.CoverPath != "OEBPS/Images/cover.jpg" || len(meta.Chapters) != 1 || meta.Chapters[0].Title != "第一章 啟程" {
+	if meta.Description != "甲\n乙" || meta.Title != "無職測試卷" || meta.CoverPath != "OEBPS/Images/cover.jpg" || len(meta.Chapters) != 1 || meta.Chapters[0].Title != "第一章 啟程" {
 		t.Fatalf("unexpected epub meta: %+v", meta)
 	}
 	rendered, err := RenderEPUBChapter(zc, epubBook, meta.Chapters[0].Href)
 	if err != nil {
 		t.Fatalf("RenderEPUBChapter: %v", err)
 	}
-	if strings.Contains(rendered, "onclick") || !strings.Contains(rendered, "/api/books/epub1/epub-asset/OEBPS/Images/i01.jpg") ||
+	if strings.Contains(rendered, "onclick") || !strings.Contains(rendered, "/api/books/epub1/epub-asset/OEBPS/Images/i%2301.jpg") ||
 		!strings.Contains(rendered, "/api/books/epub1/epub-asset/OEBPS/Images/cover.jpg") {
 		t.Fatalf("illustration URLs not rewritten properly:\n%s", rendered)
 	}
@@ -210,5 +210,21 @@ func TestOptionalMetadataAndSpine(t *testing.T) {
 	meta, err := ParseEPUBMeta(cache, library.Book{ID: "fallback", Source: "local", SourceID: p, Format: "epub"})
 	if err != nil || len(meta.Chapters) != 1 || meta.Chapters[0].Href != "a.xhtml" || meta.Chapters[0].Title != "第 1 節" {
 		t.Fatal(meta, err)
+	}
+}
+
+func TestImagePathsAndDescription(t *testing.T) {
+	for src, want := range map[string]string{"a%20b.png?v=1#f": "a%20b.png", "%E4%B8%AD.jpg": "%E4%B8%AD.jpg", "中.jpg": "%E4%B8%AD.jpg", "50%.jpg": "50%25.jpg"} {
+		if got := renderMDImage("", src, "b"); !strings.Contains(got, "/md-asset/"+want+"\"") {
+			t.Error(src, got)
+		}
+	}
+	for _, src := range []string{"%2e%2e/x", "%61pi/x", "%2fx", "%5cx"} {
+		if renderMDImage("", src, "b") != "" {
+			t.Error(src)
+		}
+	}
+	if CleanDescription(" <div>A&amp;B</div><br><br>C ") != "A&B\n\nC" || CleanDescription(strings.Repeat("字", 4001)) != strings.Repeat("字", 4000)+"…" {
+		t.Fatal("description")
 	}
 }

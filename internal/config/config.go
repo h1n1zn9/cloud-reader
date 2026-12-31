@@ -3,6 +3,7 @@ package config
 import (
 	"bufio"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -36,7 +37,47 @@ type Config struct {
 }
 
 func Load() *Config {
-	loadDotEnv(".env")
+	cfg, _ := loadConfig()
+	return cfg
+}
+
+func LoadValidated() (*Config, error) {
+	c, err := loadConfig()
+	if err != nil {
+		return nil, err
+	}
+	for _, k := range []string{"PORT", "SERVER_PORT", "MAX_CACHE_MB", "MEM_LIMIT_MB", "AUTO_CHECK_HOURS", "AUTO_BACKUP_HOURS"} {
+		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+			if _, err := strconv.Atoi(v); err != nil {
+				return nil, fmt.Errorf("%s: %w", k, err)
+			}
+		}
+	}
+	for _, k := range []string{"TS_FUNNEL", "TS_DISABLE"} {
+		if _, ok := parseBool(os.Getenv(k)); !ok && strings.TrimSpace(os.Getenv(k)) != "" {
+			return nil, fmt.Errorf("%s: invalid boolean", k)
+		}
+	}
+	if err := c.Validate(); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+func (c *Config) Validate() error {
+	if c.Port < 1 || c.Port > 65535 {
+		return fmt.Errorf("PORT must be 1-65535")
+	}
+	for k, v := range map[string]int64{"MAX_CACHE_MB": c.MaxCacheMB, "MEM_LIMIT_MB": c.MemLimitMB, "AUTO_CHECK_HOURS": int64(c.AutoCheckHours), "AUTO_BACKUP_HOURS": int64(c.AutoBackupHours)} {
+		if v < 0 {
+			return fmt.Errorf("%s must be non-negative", k)
+		}
+	}
+	return nil
+}
+
+func loadConfig() (*Config, error) {
+	err := loadDotEnv(".env")
 
 	dataDir := envStr("DATA_DIR", "data")
 	cfg := &Config{
@@ -82,7 +123,7 @@ func Load() *Config {
 	// Allow pasting a full Google Drive folder URL into GDRIVE_FOLDER_ID.
 	cfg.GDriveFolderID = extractFolderID(cfg.GDriveFolderID)
 
-	return cfg
+	return cfg, err
 }
 
 func extractFolderID(raw string) string {
@@ -124,14 +165,18 @@ func findServiceAccountJSON(dir string) string {
 	return ""
 }
 
-func loadDotEnv(path string) {
+func loadDotEnv(path string) error {
 	f, err := os.Open(path)
 	if err != nil {
-		return
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
 	}
 	defer f.Close()
 
 	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" || strings.HasPrefix(line, "#") {
@@ -150,10 +195,14 @@ func loadDotEnv(path string) {
 			_ = os.Setenv(k, v)
 		}
 	}
+	if err := scanner.Err(); err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	return nil
 }
 
 func envStr(key, def string) string {
-	if v, ok := os.LookupEnv(key); ok {
+	if v, ok := os.LookupEnv(key); ok && (def == "" || strings.TrimSpace(v) != "") {
 		return v
 	}
 	return def
@@ -168,15 +217,19 @@ func envInt(key string, def int) int {
 	return def
 }
 
+func parseBool(v string) (bool, bool) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes", "on":
+		return true, true
+	case "0", "false", "no", "off":
+		return false, true
+	}
+	return false, false
+}
+
 func envBool(key string, def bool) bool {
-	if v, ok := os.LookupEnv(key); ok {
-		s := strings.ToLower(strings.TrimSpace(v))
-		if s == "1" || s == "true" || s == "yes" || s == "on" {
-			return true
-		}
-		if s == "0" || s == "false" || s == "no" || s == "off" {
-			return false
-		}
+	if v, ok := parseBool(os.Getenv(key)); ok {
+		return v
 	}
 	return def
 }

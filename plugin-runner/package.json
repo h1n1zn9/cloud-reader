@@ -2,6 +2,7 @@
   "name": "cloud-reader-plugin-runner",
   "version": "1.0.0",
   "private": true,
+  "engines": { "node": ">=22.0.0" },
   "type": "module",
   "dependencies": {
     "cheerio": "^1.0.0",

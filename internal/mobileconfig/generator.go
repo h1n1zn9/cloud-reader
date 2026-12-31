@@ -10,6 +10,7 @@ import (
 	"image/color"
 	"image/png"
 	"math"
+	"strings"
 	"sync"
 )
 
@@ -123,9 +124,18 @@ func deterministicUUID(seed string) string {
 		h[0:4], h[4:6], h[6:8], h[8:10], h[10:16])
 }
 
+func cleanXML(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\r' || r == '\t' || r >= 32 && r != 0xfffe && r != 0xffff {
+			return r
+		}
+		return -1
+	}, s)
+}
+
 func xmlEscape(s string) string {
 	var b bytes.Buffer
-	_ = xml.EscapeText(&b, []byte(s))
+	_ = xml.EscapeText(&b, []byte(cleanXML(s)))
 	return b.String()
 }
 
@@ -146,12 +156,14 @@ func wrapBase64(s string, width int) string {
 
 // Generate creates a valid iOS .mobileconfig Web Clip profile with FullScreen=true.
 func Generate(appTitle, targetURL string) []byte {
+	title := []rune(strings.TrimSpace(cleanXML(appTitle)))
+	appTitle = string(title[:min(len(title), 80)])
 	if appTitle == "" {
 		appTitle = "CloudReader"
 	}
 	iconB64 := wrapBase64(base64.StdEncoding.EncodeToString(AppIconPNG()), 76)
-	clipUUID := deterministicUUID("webclip:" + targetURL)
-	profileUUID := deterministicUUID("profile:" + targetURL)
+	clipUUID := deterministicUUID("webclip:" + targetURL + "\x00" + appTitle)
+	profileUUID := deterministicUUID("profile:" + targetURL + "\x00" + appTitle)
 	idSuffix := clipUUID[:8]
 
 	plist := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>

@@ -27,6 +27,7 @@ import (
 // Allowlisted user-data JSON files included in cloud backups.
 // Strictly EXCLUDES .env, service-account.json, source_prefs.json (cookies), and data/tsnet/.
 var backupAllowlist = []string{
+	"descriptions.json",
 	"favorites.json",
 	"categories.json",
 	"state.json",
@@ -35,6 +36,7 @@ var backupAllowlist = []string{
 }
 
 var backupAllowSet = map[string]bool{
+	"descriptions.json":    true,
 	"favorites.json":       true,
 	"categories.json":      true,
 	"state.json":           true,
@@ -227,6 +229,8 @@ func (m *Manager) restoreSnapshot(data []byte, write func(string, io.Reader) err
 			target = new(map[string]sources.Favorite)
 		case "archive_history.json":
 			target = new(map[string]archiver.BookArchiveRecord)
+		case "descriptions.json":
+			target = new(map[string]string)
 		case "state.json":
 			target = new(library.UserState)
 		default:
@@ -234,6 +238,11 @@ func (m *Manager) restoreSnapshot(data []byte, write func(string, io.Reader) err
 		}
 		if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) || json.Unmarshal(raw, target) != nil {
 			return 0, fmt.Errorf("invalid schema for %s", norm)
+		}
+		if values, ok := target.(*map[string]string); ok {
+			if err := library.ValidateDescriptions(*values); err != nil {
+				return 0, err
+			}
 		}
 		dst := filepath.Join(m.cfg.DataDir, filepath.FromSlash(norm))
 		if _, ok := files[dst]; ok {

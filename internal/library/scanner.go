@@ -24,7 +24,7 @@ import (
 func IsImageExt(name string) bool {
 	ext := strings.ToLower(path.Ext(name))
 	switch ext {
-	case ".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".bmp":
+	case ".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".bmp", ".svg":
 		return true
 	}
 	return false
@@ -33,7 +33,7 @@ func IsImageExt(name string) bool {
 func IsAudioExt(name string) bool {
 	ext := strings.ToLower(path.Ext(name))
 	switch ext {
-	case ".m4a", ".mp3", ".aac", ".wav", ".m4b":
+	case ".m4a", ".mp3", ".aac", ".wav", ".m4b", ".flac", ".ogg", ".opus":
 		return true
 	}
 	return false
@@ -383,6 +383,9 @@ func (s *GDriveScanner) Scan(ctx context.Context, force bool) ([]Book, error) {
 				}
 				tree := newDriveTree()
 				books, err := tree.walk(ctx, s.client, s.rootFolderID, clean)
+				if err != nil && !gdrive.IsBatchIsolatable(err) {
+					return books, err
+				}
 				if err == nil {
 					s.driveTree = tree
 					s.pageToken = token
@@ -441,6 +444,10 @@ func (t *driveTree) fetch(ctx context.Context, c gdriveLister, ids []string) err
 			}
 			if ok {
 				result, err := batch.ListChildrenBatch(ctx, group)
+				if err != nil && !gdrive.IsBatchIsolatable(err) {
+					record(group[0], nil, err)
+					return
+				}
 				if err == nil || len(group) == 1 {
 					for _, id := range group {
 						record(id, result[id], err)
@@ -558,6 +565,10 @@ func (t *driveTree) walk(ctx context.Context, c gdriveLister, root string, clean
 }
 
 func ScanLocal(rootDir string) ([]Book, error) {
+	return ScanLocalContext(context.Background(), rootDir)
+}
+
+func ScanLocalContext(ctx context.Context, rootDir string) ([]Book, error) {
 	absRoot, err := filepath.Abs(rootDir)
 	if err != nil {
 		return nil, err
@@ -568,6 +579,9 @@ func ScanLocal(rootDir string) ([]Book, error) {
 
 	var walk func(dir, folderName, parentPath string, depth int) error
 	walk = func(dir, folderName, parentPath string, depth int) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if depth > 10 {
 			return nil
 		}
@@ -598,6 +612,9 @@ func ScanLocal(rootDir string) ([]Book, error) {
 		if len(batch.mdFiles) > 0 && depth > 0 {
 			var remaining []os.DirEntry
 			for _, sd := range subdirs {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
 				if strings.EqualFold(sd.Name(), "images") {
 					imgSubDir = sd
 				} else {
@@ -626,6 +643,9 @@ func ScanLocal(rootDir string) ([]Book, error) {
 
 		sort.Slice(subdirs, func(i, j int) bool { return NaturalLess(subdirs[i].Name(), subdirs[j].Name()) })
 		for _, sd := range subdirs {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			nextPath := sd.Name()
 			if parentPath != "" {
 				nextPath = parentPath + "/" + sd.Name()

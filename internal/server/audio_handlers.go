@@ -41,6 +41,12 @@ func audioMimeByExt(name string) string {
 	switch strings.ToLower(path.Ext(name)) {
 	case ".m4a", ".m4b":
 		return "audio/mp4"
+	case ".flac":
+		return "audio/flac"
+	case ".ogg":
+		return "audio/ogg"
+	case ".opus":
+		return "audio/opus"
 	case ".mp3":
 		return "audio/mpeg"
 	case ".aac":

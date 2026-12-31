@@ -14,6 +14,10 @@ import (
 
 var _, nat64Net, _ = net.ParseCIDR("64:ff9b::/96")
 
+var _, localNAT64, _ = net.ParseCIDR("64:ff9b:1::/48")
+var _, sixToFour, _ = net.ParseCIDR("2002::/16")
+var _, teredo, _ = net.ParseCIDR("2001::/32")
+
 func SafeIP(ip net.IP) bool {
 	if ip == nil || !ip.IsGlobalUnicast() || ip.IsPrivate() {
 		return false
@@ -25,7 +29,7 @@ func SafeIP(ip net.IP) bool {
 			(v[0] == 192 && v[1] == 0 && v[2] == 0) ||
 			(v[0] == 198 && v[1]&254 == 18))
 	}
-	return !nat64Net.Contains(ip)
+	return !nat64Net.Contains(ip) && !localNAT64.Contains(ip) && !sixToFour.Contains(ip) && !teredo.Contains(ip)
 }
 
 func SameDomain(raw, target string) bool {

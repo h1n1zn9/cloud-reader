@@ -115,12 +115,12 @@ func (s *stagingArea) commit(deliver deliverFunc, localDstFor func(f stagedFile)
 			}
 		}
 	}
-	for _, f := range s.files {
+	for i, f := range s.files {
 		var backup string
 		if localDstFor != nil {
 			if dst := localDstFor(f); dst != "" {
 				if _, err := os.Stat(dst); err == nil {
-					backup = filepath.Join(s.dir, fmt.Sprintf("backup_%s", safeFileName(f.filename)))
+					backup = filepath.Join(s.dir, fmt.Sprintf("backup_%04d_%s", i, safeFileName(f.filename)))
 					if err := copyFile(dst, backup); err != nil {
 						rollback()
 						return fmt.Errorf("staging backup %s: %w", f.filename, err)

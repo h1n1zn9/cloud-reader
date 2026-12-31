@@ -487,3 +487,14 @@ body.novel-reader-open.has-audio-mini { --mini-offset: calc(var(--audio-mini-h) 
   #tab-shelf .header-actions { gap: 5px; flex-wrap: wrap; }
   #shelf-sort { margin-left: auto; }
 }
+
+button, a, input, textarea, select, .book-card { touch-action: manipulation; }
+.book-card:focus-visible, :is(button, a, input, textarea, select):focus-visible {
+  outline: 3px solid var(--focus-ring, var(--accent-2)); outline-offset: 2px;
+}
+.description-text { white-space: pre-line; overflow-wrap: anywhere; line-height: 1.7; margin: 0 0 10px; }
+.description-text.collapsed { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 6; overflow: hidden; }
+.description-text + button[hidden], .description-edit:empty { display: none; }
+.description-edit { margin: 6px 0 16px; }
+#desc-input { width: 100%; resize: vertical; }
+#desc-count { text-align: right; margin-bottom: 10px; }

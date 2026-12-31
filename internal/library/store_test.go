@@ -1,6 +1,7 @@
 package library
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -154,5 +155,27 @@ func TestImportLatestChapter(t *testing.T) {
 	got := st.GetUserProgress(uid)
 	if got["old"].Chapter != 4 || got["new"].Chapter != 3 || len(got["new"].ChapterPositions) != 1 {
 		t.Fatal(got)
+	}
+}
+
+func TestDescriptions(t *testing.T) {
+	st, err := NewStore(t.TempDir(), t.TempDir(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetDescription("x", "a\x00\n\tb"); err != nil {
+		t.Fatal(err)
+	}
+	st.ReloadUserData()
+	delete(st.GetDescriptions(), "x")
+	if st.GetDescriptions()["x"] != "a\n\tb" || st.SetDescription("x", strings.Repeat("書", 4001)) == nil || st.SetDescription(strings.Repeat("書", 67), "x") == nil {
+		t.Fatal("validation")
+	}
+	if err := st.SetDescription("x", ""); err != nil {
+		t.Fatal(err)
+	}
+	st.ReloadUserData()
+	if len(st.GetDescriptions()) != 0 {
+		t.Fatal("delete")
 	}
 }

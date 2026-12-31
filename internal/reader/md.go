@@ -185,12 +185,25 @@ func formatMDInline(s, bookID string) string {
 	return out
 }
 
+var hexEscape = regexp.MustCompile(`%[a-fA-F0-9]{2}`)
+
 func renderMDImage(alt, rawURL, bookID string) string {
 	u := strings.TrimSpace(rawURL)
 	if u == "" || strings.ContainsAny(u, "\x00\r\n\t\\") || strings.HasPrefix(u, "//") || strings.HasPrefix(u, "/") {
 		return ""
 	}
 	parsed, err := url.Parse(u)
+	if err != nil && !strings.Contains(u, ":") {
+		var fixed strings.Builder
+		for i, c := range u {
+			if c == '%' && (i+3 > len(u) || !hexEscape.MatchString(u[i:i+3])) {
+				fixed.WriteString("%25")
+			} else {
+				fixed.WriteRune(c)
+			}
+		}
+		parsed, err = url.Parse(fixed.String())
+	}
 	if err != nil {
 		return ""
 	}
@@ -201,7 +214,10 @@ func renderMDImage(alt, rawURL, bookID string) string {
 	} else if parsed.Host != "" {
 		return ""
 	} else {
-		clean := strings.TrimPrefix(path.Clean(u), "/")
+		if strings.ContainsAny(parsed.Path, "\x00\r\n\t\\") || path.IsAbs(parsed.Path) {
+			return ""
+		}
+		clean := path.Clean(parsed.Path)
 		if clean == "" || clean == "." || strings.HasPrefix(clean, "..") || strings.HasPrefix(strings.ToLower(clean), "api/") {
 			return ""
 		}

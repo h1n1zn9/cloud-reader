@@ -2,7 +2,7 @@
 <html lang="zh-Hant">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black" />
   <meta name="apple-mobile-web-app-title" content="CloudReader" />
@@ -13,7 +13,7 @@
     window.__crBootT0 = performance.now();
     window.__crBootPromise = fetch('/api/bootstrap', { credentials: 'same-origin' }).catch(function () { return null; });
   </script>
-  <link rel="stylesheet" href="/app.css?v=57" />
+  <link rel="stylesheet" href="/app.css?v=58" />
 </head>
 <body>
   <!-- Persistent Opaque Top Status Bar Shield (prevents iOS 26 top blur bleed) -->
@@ -270,7 +270,7 @@
   <!-- Online Series Detail Overlay -->
   <div id="novel-home" class="reader-overlay detail-overlay hidden">
     <div class="hud hud-top">
-      <button id="novel-home-close" class="hud-btn" type="button">‹ 書庫</button>
+      <button id="novel-home-close" aria-label="關閉" class="hud-btn" type="button">‹ 書庫</button>
       <div id="novel-home-topbar-title" class="hud-title">書籍首頁</div>
       <div style="width:52px"></div>
     </div>
@@ -279,7 +279,7 @@
 
   <div id="online-detail" class="reader-overlay detail-overlay hidden">
     <div class="hud hud-top">
-      <button id="detail-close" class="hud-btn" type="button">‹ 返回</button>
+      <button id="detail-close" aria-label="關閉" class="hud-btn" type="button">‹ 返回</button>
       <div id="detail-topbar-title" class="hud-title">作品詳情</div>
       <button id="detail-fav-btn" class="hud-btn accent-btn" type="button">♡ 收藏</button>
     </div>
@@ -289,7 +289,7 @@
   <!-- Manga Reader -->
   <div id="manga-reader" class="reader-overlay hidden">
     <div id="manga-hud-top" class="hud hud-top">
-      <button id="manga-close" class="hud-btn" type="button">‹ 返回</button>
+      <button id="manga-close" aria-label="關閉" class="hud-btn" type="button">‹ 返回</button>
       <div id="manga-title" class="hud-title"></div>
       <button id="manga-mode-btn" class="hud-btn" type="button">長條</button>
     </div>
@@ -313,7 +313,7 @@
   <!-- Light Novel Reader -->
   <div id="novel-reader" class="reader-overlay novel-theme-dark hidden">
     <div id="novel-hud-top" class="hud hud-top">
-      <button id="novel-close" class="hud-btn" type="button">‹ 返回</button>
+      <button id="novel-close" aria-label="關閉" class="hud-btn" type="button">‹ 返回</button>
       <div id="novel-title" class="hud-title"></div>
       <div class="hud-group">
         <button id="novel-audiobook" class="hud-btn hidden" type="button" title="有聲書" aria-label="有聲書">🎧</button>
@@ -356,7 +356,7 @@
       <div class="drawer-panel">
         <div class="drawer-header">
           <strong>章節目錄</strong>
-          <button id="novel-toc-close" class="hud-btn small" type="button">✕</button>
+          <button id="novel-toc-close" aria-label="關閉" class="hud-btn small" type="button">✕</button>
         </div>
         <div id="novel-toc-list" class="toc-list"></div>
       </div>
@@ -368,7 +368,7 @@
       <div class="drawer-panel">
         <div class="drawer-header">
           <strong>選擇卷次</strong>
-          <button id="novel-vol-close" class="hud-btn small" type="button">✕</button>
+          <button id="novel-vol-close" aria-label="關閉" class="hud-btn small" type="button">✕</button>
         </div>
         <div id="novel-vol-list" class="toc-list"></div>
       </div>
@@ -465,16 +465,16 @@
 
   <!-- Illustration Lightbox -->
   <div id="lightbox" class="lightbox hidden">
-    <button id="lightbox-close" class="lightbox-close" type="button">✕</button>
+    <button id="lightbox-close" aria-label="關閉" class="lightbox-close" type="button">✕</button>
     <img id="lightbox-img" src="" alt="插圖放大" />
   </div>
 
   <!-- Shared Modal (Collection Editor / Category Manager / Source Prefs / Repos) -->
-  <div id="modal-overlay" class="overlay hidden">
+  <div id="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="modal-title" tabindex="-1" class="overlay hidden">
     <div class="modal-card">
       <div class="modal-header">
         <strong id="modal-title"></strong>
-        <button id="modal-close" class="hud-btn small" type="button">✕</button>
+        <button id="modal-close" aria-label="關閉" class="hud-btn small" type="button">✕</button>
       </div>
       <div id="modal-body" class="modal-body"></div>
     </div>
@@ -482,6 +482,6 @@
 
   <input id="backup-file-input" type="file" accept="application/json,.json" class="hidden" />
   <div id="toast" class="toast hidden"></div>
-  <script src="/app.js?v=57"></script>
+  <script src="/app.js?v=58"></script>
 </body>
 </html>

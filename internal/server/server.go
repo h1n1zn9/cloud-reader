@@ -26,6 +26,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"cloud-reader/internal/archiver"
 	"cloud-reader/internal/config"
@@ -83,10 +84,11 @@ type Server struct {
 	zipCache               *reader.ZipCache
 	startedAt              time.Time
 
-	driveScanner *library.GDriveScanner
-	scanMu       sync.Mutex
-	scanning     bool
-	lastErr      string
+	driveScanner              *library.GDriveScanner
+	scanMu                    sync.Mutex
+	scanning                  bool
+	scanSeq, completedScanSeq uint64
+	lastErr                   string
 
 	// Singleflight deduplication for cover fetch + thumbnail decode
 	coverMu     sync.Mutex
@@ -163,43 +165,57 @@ func (s *Server) ScanLibrary(ctx context.Context) (int, error) {
 }
 
 func (s *Server) beginScan(queue bool) bool {
+	started, _ := s.reserveScan(queue)
+	return started
+}
+
+// reserveScan allocates the completion target under the same lock as queueing.
+// Concurrent callers share a single pending pass.
+func (s *Server) reserveScan(queue bool) (bool, uint64) {
 	s.scanMu.Lock()
 	defer s.scanMu.Unlock()
 	if s.scanning {
-		if queue {
-			s.rescanPending.Store(true)
+		if queue && !s.rescanPending.Swap(true) {
+			s.scanSeq++
 		}
-		return false
+		return false, s.scanSeq
 	}
+	s.scanSeq++
 	s.scanning = true
 	s.lastErr = ""
-	return true
+	return true, s.scanSeq
 }
 
-func (s *Server) runScan(ctx context.Context) (count int, scanErr error) {
+func (s *Server) runScan(ctx context.Context) (int, error) {
+	var cancel context.CancelFunc
+	for {
+		count, err := s.scanOnce(ctx)
+		if cancel != nil {
+			cancel()
+		}
+		s.scanMu.Lock()
+		s.completedScanSeq++
+		s.lastErr = ""
+		if err != nil {
+			s.lastErr = err.Error()
+		}
+		if !s.rescanPending.Swap(false) || s.bgCtx.Err() != nil {
+			s.scanning = false
+			s.scanMu.Unlock()
+			return count, err
+		}
+		s.scanMu.Unlock()
+		ctx, cancel = context.WithTimeout(s.bgCtx, 2*time.Minute)
+	}
+}
+
+func (s *Server) scanOnce(ctx context.Context) (count int, scanErr error) {
 	s.missing.Range(func(k, v any) bool {
 		if time.Now().After(v.(time.Time)) {
 			s.missing.CompareAndDelete(k, v)
 		}
 		return true
 	})
-	defer func() {
-		s.scanMu.Lock()
-		if scanErr != nil {
-			s.lastErr = scanErr.Error()
-		}
-		s.scanning = false
-		again := s.rescanPending.Swap(false)
-		s.scanMu.Unlock()
-		if again && s.bgCtx.Err() == nil {
-			go func() {
-				rCtx, cancel := context.WithTimeout(s.bgCtx, 2*time.Minute)
-				defer cancel()
-				_, _ = s.ScanLibrary(rCtx)
-			}()
-		}
-	}()
-
 	var allBooks []library.Book
 	var partialErr error
 	succeeded := false
@@ -234,10 +250,10 @@ func (s *Server) runScan(ctx context.Context) (count int, scanErr error) {
 		}
 	}
 	if s.cfg.LocalLibraryDir != "" {
-		wg.Go(func() { local.books, local.err = library.ScanLocal(s.cfg.LocalLibraryDir) })
+		wg.Go(func() { local.books, local.err = library.ScanLocalContext(ctx, s.cfg.LocalLibraryDir) })
 	}
 	if s.archiver != nil {
-		wg.Go(func() { archive.books, archive.err = library.ScanLocal(s.archiver.ArchiveDir()) })
+		wg.Go(func() { archive.books, archive.err = library.ScanLocalContext(ctx, s.archiver.ArchiveDir()) })
 	}
 	wg.Wait()
 	if s.driveScanner != nil || cloud.err != nil {
@@ -347,6 +363,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/auth/status", s.handleAuthStatus)
 	mux.HandleFunc("/api/auth/login", s.handleAuthLogin)
 	mux.HandleFunc("/api/auth/logout", s.handleAuthLogout)
+	mux.HandleFunc("/api/", s.requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 404, map[string]string{"error": "not found"})
+	}))
+	mux.HandleFunc("/api/descriptions", s.requireAuth(s.handleDescriptions))
 	mux.HandleFunc("/api/bootstrap", s.handleBootstrap)
 
 	// Protected API routes
@@ -562,6 +582,7 @@ func (s *Server) signSession(exp, version int64) string {
 	}
 	return s.signedToken(exp, version, hex.EncodeToString(nonce[:]))
 }
+
 func (s *Server) signedToken(exp, version int64, nonce string) string {
 	payload := fmt.Sprintf("%d.%d.%s", exp, version, nonce)
 	mac := hmac.New(sha256.New, s.sessionMACKey)
@@ -674,6 +695,7 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 			"favoriteCount": len(favorites),
 			"hasLegacy":     s.hasLegacyUserData(),
 		},
+		"descriptions":     s.store.GetDescriptions(),
 		"scannedAt":        snapshot.ScannedAt,
 		"progress":         progress,
 		"sources":          srcList,
@@ -699,9 +721,12 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	digest.Write(raw)
 	snapshot.WriteTo(digest)
 	digest.Write([]byte("}"))
+	if _, ok := w.(*gzipResponseWriter); ok {
+		digest.Write([]byte("-gz"))
+	}
 	etag := `"` + hex.EncodeToString(digest.Sum(nil)[:8]) + `"`
 	w.Header().Set("ETag", etag)
-	w.Header().Set("Vary", "Cookie")
+	w.Header().Set("Vary", "Cookie, Accept-Encoding")
 	w.Header().Set("Cache-Control", "private, no-cache")
 	if checkETagMatch(r.Header.Get("If-None-Match"), etag) {
 		w.WriteHeader(http.StatusNotModified)
@@ -852,6 +877,7 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	idx := s.store.GetIndex()
 	s.scanMu.Lock()
 	scanning := s.scanning
+	seq, completed, pending := s.scanSeq, s.completedScanSeq, s.rescanPending.Load()
 	lastErr := s.lastErr
 	s.scanMu.Unlock()
 
@@ -894,6 +920,9 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		"bookCount":          len(idx.Books),
 		"scannedAt":          idx.ScannedAt,
 		"scanning":           scanning,
+		"scanSeq":            seq,
+		"completedScanSeq":   completed,
+		"scanPending":        pending,
 		"lastError":          lastErr,
 		"pluginRunnerActive": runnerActive,
 		"sourceCount":        sourceCount,
@@ -1065,7 +1094,7 @@ func (s *Server) handleScan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Query().Get("async") == "1" {
-		started := s.beginScan(false)
+		started, seq := s.reserveScan(true)
 		status := http.StatusOK
 		if started {
 			status = http.StatusAccepted
@@ -1075,7 +1104,7 @@ func (s *Server) handleScan(w http.ResponseWriter, r *http.Request) {
 				_, _ = s.runScan(ctx)
 			}()
 		}
-		writeJSON(w, status, map[string]bool{"ok": true, "started": started, "scanning": true})
+		writeJSON(w, status, map[string]any{"scanSeq": seq, "ok": true, "started": started, "scanning": true})
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
@@ -1111,7 +1140,12 @@ func (s *Server) handleProgress(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMobileConfig(w http.ResponseWriter, r *http.Request) {
-	targetURL := strings.TrimSpace(r.URL.Query().Get("url"))
+	q := r.URL.Query()
+	if len(q.Get("url")) > 512 || utf8.RuneCountInString(q.Get("title")) > 80 {
+		http.Error(w, "invalid profile", 400)
+		return
+	}
+	targetURL := strings.TrimSpace(q.Get("url"))
 	if targetURL == "" {
 		targetURL = s.cfg.PublicURL
 	}
@@ -1127,13 +1161,22 @@ func (s *Server) handleMobileConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		targetURL = scheme + "://" + r.Host
 	}
-	title := strings.TrimSpace(r.URL.Query().Get("title"))
+	title := strings.TrimSpace(q.Get("title"))
 	if title == "" {
 		title = s.cfg.AppTitle
 	}
 
-	if u, e := url.Parse(targetURL); e != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") {
+	if u, e := url.Parse(targetURL); e != nil || u.User != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") {
 		http.Error(w, "invalid url", 400)
+		return
+	}
+	allowed := targetURL == s.cfg.PublicURL || s.sameOriginURL(targetURL, r)
+	if tun := s.tunnel.Load(); !allowed && tun != nil {
+		ts := tun.Status()
+		allowed = ts.Connected && ts.URL == targetURL
+	}
+	if !allowed || len(targetURL) > 512 || utf8.RuneCountInString(title) > 80 {
+		http.Error(w, "invalid profile", 400)
 		return
 	}
 	data := mobileconfig.Generate(title, targetURL)
@@ -1293,6 +1336,7 @@ func (s *Server) loadAndCacheCover(ctx context.Context, book library.Book) ([]by
 	}
 
 }
+
 func coverContextError(err error) bool {
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
@@ -1376,6 +1420,7 @@ func (s *Server) serveMangaPage(w http.ResponseWriter, r *http.Request, book lib
 		}
 		im := book.ImageFiles[idx]
 		if book.Source == "local" {
+			setAssetHeaders(w, reader.ContentTypeForName(im.ID))
 			http.ServeFile(w, r, im.ID)
 			return
 		}
@@ -1397,8 +1442,11 @@ func (s *Server) serveMangaPage(w http.ResponseWriter, r *http.Request, book lib
 			w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 		}
 		bufPtr := reader.StreamBufPool.Get().(*[]byte)
-		_, _ = io.CopyBuffer(w, rc, *bufPtr)
+		_, copyErr := io.CopyBuffer(w, rc, *bufPtr)
 		reader.StreamBufPool.Put(bufPtr)
+		if copyErr != nil {
+			panic(http.ErrAbortHandler)
+		}
 
 	default:
 		http.Error(w, "not a manga book", http.StatusBadRequest)
@@ -1441,7 +1489,7 @@ func (s *Server) getEPUBMeta(ctx context.Context, book library.Book) (*reader.EP
 	s.metaMu.Unlock()
 
 	// Check persistent disk metadata cache first -> 0 Drive requests after container restart!
-	if raw, ok := s.store.ReadMetaCache("epub_" + key); ok {
+	if raw, ok := s.store.ReadMetaCache("epub2_" + key); ok {
 		var cached reader.EPUBMeta
 		if json.Unmarshal(raw, &cached) == nil && len(cached.Chapters) > 0 {
 			s.metaMu.Lock()
@@ -1460,7 +1508,7 @@ func (s *Server) getEPUBMeta(ctx context.Context, book library.Book) (*reader.EP
 	}
 
 	if raw, mErr := json.Marshal(meta); mErr == nil {
-		s.store.WriteMetaCache("epub_"+key, raw)
+		s.store.WriteMetaCache("epub2_"+key, raw)
 	}
 
 	s.metaMu.Lock()
@@ -1563,7 +1611,7 @@ func (s *Server) getEPUBChapterHTML(ctx context.Context, book library.Book, href
 }
 
 func (s *Server) serveNovelMeta(w http.ResponseWriter, r *http.Request, book library.Book) {
-	etag := makeBookETag("novel-meta", book.ID, book.ModifiedTime)
+	etag := makeBookETag("novel-meta-v2", book.ID, book.ModifiedTime)
 	w.Header().Set("ETag", etag)
 	w.Header().Set("Cache-Control", "private, max-age=300")
 	if checkETagMatch(r.Header.Get("If-None-Match"), etag) {
@@ -1578,10 +1626,11 @@ func (s *Server) serveNovelMeta(w http.ResponseWriter, r *http.Request, book lib
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"book":     book,
-			"title":    meta.Title,
-			"author":   meta.Author,
-			"chapters": meta.Chapters,
+			"book":        book,
+			"title":       meta.Title,
+			"author":      meta.Author,
+			"description": meta.Description,
+			"chapters":    meta.Chapters,
 		})
 	case "txt":
 		chs, err := s.getTXTChapters(r.Context(), book)
@@ -1590,10 +1639,11 @@ func (s *Server) serveNovelMeta(w http.ResponseWriter, r *http.Request, book lib
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"book":     book,
-			"title":    book.Title,
-			"author":   "",
-			"chapters": chs,
+			"book":        book,
+			"title":       book.Title,
+			"author":      "",
+			"description": "",
+			"chapters":    chs,
 		})
 	case "md":
 		chs, err := s.getMDSingleChapters(r.Context(), book)
@@ -1602,10 +1652,11 @@ func (s *Server) serveNovelMeta(w http.ResponseWriter, r *http.Request, book lib
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"book":     book,
-			"title":    book.Title,
-			"author":   "",
-			"chapters": chs,
+			"book":        book,
+			"title":       book.Title,
+			"author":      "",
+			"description": "",
+			"chapters":    chs,
 		})
 	case "md-folder":
 		chs := make([]reader.MDChapter, len(book.ChapterFiles))
@@ -1620,10 +1671,11 @@ func (s *Server) serveNovelMeta(w http.ResponseWriter, r *http.Request, book lib
 		slim.ChapterFiles = nil
 		slim.AssetFiles = nil
 		writeJSON(w, http.StatusOK, map[string]any{
-			"book":     slim,
-			"title":    book.Title,
-			"author":   "",
-			"chapters": chs,
+			"book":        slim,
+			"title":       book.Title,
+			"author":      "",
+			"description": "",
+			"chapters":    chs,
 		})
 	default:
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "not a novel book"})
@@ -1641,10 +1693,12 @@ func (s *Server) prewarmNextEPUBChapter(book library.Book, meta *reader.EPUBMeta
 
 // serveNovelOpen combines novel/meta + initial chapter HTML into ONE single round-trip!
 func (s *Server) serveNovelOpen(w http.ResponseWriter, r *http.Request, book library.Book) {
-	if strings.TrimSpace(r.URL.Query().Get("chapter")) == "" {
+	chParam := strings.TrimSpace(r.URL.Query().Get("chapter"))
+	if chParam == "" || chParam == "auto" {
+		w.Header().Set("Vary", "Cookie")
 		w.Header().Set("Cache-Control", "private, no-cache")
 	}
-	chParam := strings.TrimSpace(r.URL.Query().Get("chapter"))
+
 	wantIdx := -1
 	if chParam == "first" {
 		wantIdx = 0
@@ -1686,9 +1740,9 @@ func (s *Server) serveNovelOpen(w http.ResponseWriter, r *http.Request, book lib
 			return
 		}
 		idx := clampIdx(len(meta.Chapters))
-		etag := makeBookETag("novel-open", book.ID, book.ModifiedTime, strconv.Itoa(idx))
+		etag := makeBookETag("novel-open-v2", book.ID, book.ModifiedTime, strconv.Itoa(idx))
 		w.Header().Set("ETag", etag)
-		if chParam == "" {
+		if chParam == "" || chParam == "auto" {
 			w.Header().Set("Cache-Control", "private, no-cache")
 		} else {
 			w.Header().Set("Cache-Control", "private, max-age=300")
@@ -1714,11 +1768,12 @@ func (s *Server) serveNovelOpen(w http.ResponseWriter, r *http.Request, book lib
 			s.queueChapter(book, meta, idx+1)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"book":     book,
-			"title":    meta.Title,
-			"author":   meta.Author,
-			"chapters": meta.Chapters,
-			"chapter":  chPayload,
+			"book":        book,
+			"title":       meta.Title,
+			"author":      meta.Author,
+			"description": meta.Description,
+			"chapters":    meta.Chapters,
+			"chapter":     chPayload,
 		})
 
 	case "txt":
@@ -1738,11 +1793,12 @@ func (s *Server) serveNovelOpen(w http.ResponseWriter, r *http.Request, book lib
 			}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"book":     book,
-			"title":    book.Title,
-			"author":   "",
-			"chapters": chs,
-			"chapter":  chPayload,
+			"book":        book,
+			"title":       book.Title,
+			"author":      "",
+			"description": "",
+			"chapters":    chs,
+			"chapter":     chPayload,
 		})
 
 	case "md":
@@ -1762,11 +1818,12 @@ func (s *Server) serveNovelOpen(w http.ResponseWriter, r *http.Request, book lib
 			}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"book":     book,
-			"title":    book.Title,
-			"author":   "",
-			"chapters": chs,
-			"chapter":  chPayload,
+			"book":        book,
+			"title":       book.Title,
+			"author":      "",
+			"description": "",
+			"chapters":    chs,
+			"chapter":     chPayload,
 		})
 
 	case "md-folder":
@@ -1797,11 +1854,12 @@ func (s *Server) serveNovelOpen(w http.ResponseWriter, r *http.Request, book lib
 		slim.ChapterFiles = nil
 		slim.AssetFiles = nil
 		writeJSON(w, http.StatusOK, map[string]any{
-			"book":     slim,
-			"title":    book.Title,
-			"author":   "",
-			"chapters": chs,
-			"chapter":  chPayload,
+			"book":        slim,
+			"title":       book.Title,
+			"author":      "",
+			"description": "",
+			"chapters":    chs,
+			"chapter":     chPayload,
 		})
 
 	default:
@@ -1911,6 +1969,7 @@ func (s *Server) serveMDAsset(w http.ResponseWriter, r *http.Request, book libra
 		return
 	}
 	if book.Source == "local" {
+		setAssetHeaders(w, reader.ContentTypeForName(refID))
 		http.ServeFile(w, r, refID)
 		return
 	}
@@ -1932,8 +1991,11 @@ func (s *Server) serveMDAsset(w http.ResponseWriter, r *http.Request, book libra
 		w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 	}
 	bufPtr := reader.StreamBufPool.Get().(*[]byte)
-	_, _ = io.CopyBuffer(w, rc, *bufPtr)
+	_, copyErr := io.CopyBuffer(w, rc, *bufPtr)
 	reader.StreamBufPool.Put(bufPtr)
+	if copyErr != nil {
+		panic(http.ErrAbortHandler)
+	}
 }
 
 func (s *Server) serveEPUBAsset(w http.ResponseWriter, r *http.Request, book library.Book, assetPath string) {
@@ -2117,4 +2179,38 @@ func (s *Server) fetchCover(ctx context.Context, book library.Book, key string) 
 	}
 
 	return data, ct, err
+}
+
+func (s *Server) handleDescriptions(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
+	var input struct {
+		Key         string
+		Description *string
+	}
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, 200, s.store.GetDescriptions())
+		return
+	case http.MethodPut:
+		raw, err := io.ReadAll(io.LimitReader(r.Body, 32768))
+		if err != nil || len(raw) >= 32768 || json.Unmarshal(raw, &input) != nil || input.Description == nil {
+			writeJSON(w, 400, map[string]string{"error": "invalid description"})
+			return
+		}
+	case http.MethodDelete:
+		input.Key = r.URL.Query().Get("key")
+		input.Description = new(string)
+	default:
+		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
+		return
+	}
+	if err := s.store.SetDescription(input.Key, *input.Description); err != nil {
+		if errors.Is(err, library.ErrInvalidDescription) {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+		} else {
+			writeJSON(w, 500, map[string]string{"error": "save failed"})
+		}
+		return
+	}
+	writeJSON(w, 200, map[string]bool{"ok": true})
 }

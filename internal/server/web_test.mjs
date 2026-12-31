@@ -165,7 +165,8 @@ test('shell and asset versions agree', () => {
   assert.equal(sw.match(/APP_VERSION = '(\d+)'/)[1], version);
   assert.equal(html.match(/app\.css\?v=(\d+)/)[1], version);
   assert.equal(html.match(/app\.js\?v=(\d+)/)[1], version);
-  assert.ok(Number(version) >= 54 && Number(sw.match(/cr-shell-v(\d+)/)[1]) >= 41);
+  assert.equal(version, '58');
+  assert.ok(sw.includes('cr-shell-v' + version));
 });
 
 test('CI covers development branches and checks both scripts', () => {
@@ -371,4 +372,99 @@ test('background scan shares polling and refreshes only books when finished', as
   });
   await Promise.all([ctx.doDriveScan(), ctx.doDriveScan()]);
   assert.deepEqual(calls, ['/api/scan?async=1', '/api/stats', '/api/stats', 'books', 'render']);
+});
+
+test('zoom, keyboard cards and modal focus cycle', () => {
+  const html = read('index.html');
+  assert.doesNotMatch(html, /maximum-scale|user-scalable/);
+  assert.match(html, /id="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="modal-title"/);
+  assert.match(html, /id="modal-close" aria-label="關閉"/);
+  const document = {};
+  const control = () => ({ tabIndex: 0, getClientRects: () => [1], focus() { document.activeElement = this; } });
+  const first = control(), last = control(), trigger = control();
+  let shown = false, clicks = 0, prevented = 0;
+  const c = helpers(['escapeHtml','coverCardHtml','handleReaderKey','openModal','closeModal'], {
+    document, modalTrigger: null, show: (_, v) => shown = v, isVis: () => shown,
+    $: id => id === 'modal-close' ? first : { querySelectorAll: () => [first,last] }, maybeApplyPendingSwReload() {},
+  });
+  assert.match(c.coverCardHtml({}), /role="button" tabindex="0"/);
+  const card = { click() { clicks++; }, closest: s => s === '.book-card' ? card : null };
+  const key = (key, shiftKey = false, target = card) => c.handleReaderKey({ key, shiftKey, target, preventDefault() { prevented++; } });
+  key(' '); assert.equal(prevented, 1);
+  key('Enter'); key('Enter', false, { closest: () => card });
+  assert.equal(clicks, 2);
+  trigger.focus(); c.openModal(); assert.equal(document.activeElement, first);
+  key('Tab', true); assert.equal(document.activeElement, last);
+  key('Tab'); assert.equal(document.activeElement, first);
+  key('Escape'); assert.equal(document.activeElement, trigger);
+  assert.equal(shown, false);
+});
+
+test('scan waits for target and pending work, releases lock at deadline', async () => {
+  let now = 0, refreshed = 0, message;
+  const results = [{ completedScanSeq: 8 }, { completedScanSeq: 9, scanPending: true }, { completedScanSeq: 9 }];
+  const c = helpers(['doDriveScan'], {
+    driveScanPending: false, $: () => null, state: { books: [] }, Date: { now: () => now },
+    setTimeout(fn, ms) { now += ms; fn(); }, toast: m => message = m,
+    api: async path => path.includes('scan?') ? { scanSeq: 9 } : results.shift() || { scanning: true },
+    refreshBooks() { refreshed++; }, renderActiveTab() {},
+  });
+  await c.doDriveScan();
+  assert.equal(results.length, 0);
+  now = 0; await c.doDriveScan();
+  assert.equal(now, 180000); assert.match(message, /逾時/);
+  assert.equal(c.driveScanPending, false); assert.equal(refreshed, 1);
+});
+
+test('audio saves confirmed chapters only, including ended and unsupported formats', () => {
+  const events = {}, saved = [], messages = [];
+  const el = { addEventListener(name, fn) { events[name] = fn; }, duration: 90, currentTime: 44,
+    src: 'a', load() { this.currentTime = 0; }, play() {}, pause() {}, removeAttribute() { this.src = ''; }, canPlayType: () => '' };
+  const audioState = { book: { id: 'b' }, tracks: ['a','b','c'].map(streamUrl => ({ streamUrl })), trackIdx: 0, trackLoaded: true };
+  const c = helpers(['initAudioModule','switchAudioTrack','loadAudioTrack','saveAudioProgressNow','scheduleAudioProgressSave','buildAudioProgressPayload'], {
+    audioState, document: el, window: el, getAudioEl: () => el, $: () => null, lsGet() {}, AUDIO_RATE_KEY: '',
+    bindMediaSessionHandlers() {}, loadTrackTiming() {}, syncAudioTrackUI() {}, syncAudioTimeUI() {},
+    syncAudioPlayButtons() {}, updateMediaSessionPosition() {}, writeLocalAudioProgress() {},
+    sendAudioProgressRemote: p => saved.push([p.chapter,p.audioSec]), toast: m => messages.push(m),
+  });
+  c.initAudioModule(); c.switchAudioTrack(1);
+  el.error = { code: 3 }; events.error(); events.pause(); events.pagehide(); c.scheduleAudioProgressSave();
+  assert.deepEqual(saved, [[0,44]]);
+  el.error = null; c.loadAudioTrack(1, { startSec: 22 }); events.loadedmetadata();
+  el.currentTime = 90; events.ended();
+  assert.equal(el.src, 'c'); assert.equal(el.currentTime, 0);
+  assert.deepEqual(saved, [[0,44],[1,22],[1,90]]);
+  events.loadedmetadata(); assert.deepEqual(saved.at(-1), [2,0]);
+  audioState.tracks[0].mime = 'audio/ogg'; c.switchAudioTrack(0);
+  assert.deepEqual(messages, Array(2).fill('此瀏覽器不支援此音訊格式'));
+});
+
+test('description uses stable first volume, escapes text and restores cached EPUB after clear', async () => {
+  const nodes = { root: { nextElementSibling: {}, querySelector: () => null } };
+  const state = { descriptions: { 'book:first': '<custom>' } }, calls = [];
+  const c = helpers(['escapeHtml','epubDescription','renderDescription','editDescription'], {
+    state, $: id => nodes[id] ||= {}, novelMetaMemCache: new Map(), putBoundedMap: (m,k,v) => m.set(k,v),
+    openModal() {}, closeModal() {}, isVis: () => true, syncBootSnapshotFromState() {},
+    api: async (path, opts) => {
+      calls.push(opts ? JSON.parse(opts.body) : path);
+      return { description: path.includes('/first/') ? '<epub>' : '' };
+    },
+  });
+  const render = () => c.renderDescription('root', { id:'second', format:'epub' }, { id:'first', format:'epub' }, () => true);
+  await render(); assert.match(nodes.root.innerHTML, /&lt;custom&gt;/); assert.equal(calls.length, 0);
+  nodes.root.nextElementSibling.onclick();
+  assert.equal(nodes['desc-count'].textContent, '8 / 4000');
+  await nodes['desc-clear'].onclick(); await new Promise(resolve => setImmediate(resolve));
+  await render();
+  assert.deepEqual(calls, [{ key:'book:first', description:'' }, '/api/books/second/novel/meta','/api/books/first/novel/meta']);
+  assert.match(nodes.root.innerHTML, /&lt;epub&gt;/);
+  nodes.root.nextElementSibling.onclick(); nodes['desc-input'].value = '更新';
+  await nodes['desc-save'].onclick(); assert.equal(state.descriptions['book:first'], '更新');
+  assert.match(nodes.root.innerHTML, /更新/);
+});
+
+test('both Drive favorites use resume volume and sync prompt matches server', () => {
+  assert.match(app, /state\.driveDetailFavBook = favBook;/);
+  assert.ok(app.includes('state.driveDetailFavBook || v.books[0]?.book'));
+  assert.match(app, /同步碼（12~64 碼/);
 });

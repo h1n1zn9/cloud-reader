@@ -8,7 +8,7 @@
   const progressPct = (cur, total) => total > 0 ? Math.min(100, Math.round((cur / total) * 100)) : 0;
   const parseJsonSafe = (raw, fb) => { try { return JSON.parse(raw || '') ?? fb; } catch { return fb; } };
 
-  const APP_ASSET_VERSION = '57';
+  const APP_ASSET_VERSION = '58';
   const encoder = new TextEncoder();
   const SW_RELOAD_GUARD_KEY = 'cr_sw_reload_guard_v1';
   const SW_UPDATE_CHECK_COOLDOWN_MS = 15000;
@@ -46,7 +46,7 @@
   }
   const initialState = () => ({
     activeTab: 'shelf',
-    books: [], progress: {}, stats: null, sources: [], repos: [], favorites: [],
+    books: [], progress: {}, stats: null, sources: [], repos: [], favorites: [], descriptions: {},
     categories: DEFAULT_CATS.slice(),
     shelfCat: '__all__', shelfType: 'all', shelfSort: lsGet('cr_shelf_sort', 'recent'), shelfSearch: '',
     sourceSubView: 'hub', sourceFilter: '',
@@ -97,6 +97,7 @@
   let bodyScrollLocked = false, savedBodyScrollY = 0, lockVisibility = '';
 
   const audioState = {
+    trackLoaded: false,
     inited: false, book: null, meta: null, tracks: [], trackIdx: 0, rate: 1,
     pendingSeekSec: null, pendingStartPct: null, loadSeq: 0,
     lastLocalSaveAt: 0, remoteSaveTimer: null, timing: null,
@@ -199,7 +200,7 @@
 
   function coverCardHtml({ cls = '', attrs = '', img = '', title = '', badgeCls = '', badgeText = '', extra = '', pct = 0, meta = '' }) {
     return `
-      <div class="book-card ${cls}" ${attrs}>
+      <div class="book-card ${cls}" role="button" tabindex="0" ${attrs}>
         <div class="cover-wrap">
           ${img ? `<img src="${escapeAttr(img)}" loading="lazy" decoding="async" onerror="this.style.display='none';this.nextElementSibling.style.display='block';" />` : ''}
           <div class="cover-fallback" style="${img ? 'display:none' : ''}">${escapeHtml(title)}</div>
@@ -661,7 +662,7 @@
       passwordRequired: Boolean(data?.passwordRequired ?? state.passwordRequired),
       appTitle: data?.appTitle || document.title,
       userId: state.userId, profile: state.profile, books: state.books, sources: state.sources,
-      repos: state.repos, favorites: state.favorites, categories: state.categories,
+      descriptions: state.descriptions, repos: state.repos, favorites: state.favorites, categories: state.categories,
       driveConfigured: Boolean(data ? data.driveConfigured : state.stats?.driveConfigured),
       driveUploadReady: Boolean(data ? data.driveUploadReady : state.stats?.driveUploadReady),
       localConfigured: Boolean(data ? data.localConfigured : state.stats?.localConfigured),
@@ -678,6 +679,7 @@
     state.books = data.books || [];
     state.sources = data.sources || [];
     state.repos = data.repos || [];
+    state.descriptions = data.descriptions || {};
     state.favorites = data.favorites || [];
     if (Array.isArray(data.categories) && data.categories.length) state.categories = data.categories;
     rebuildBookIndex(); rebuildSourceIndex(); rebuildFavIndex();
@@ -1094,7 +1096,7 @@
       on('btn-fav-save', 'onclick', async () => {
         try {
           state.favorites = (await postJson('/api/favorites', working)).favorites || [];
-          rebuildFavIndex(); syncBootSnapshotFromState(); show('modal-overlay', false); renderShelf();
+          rebuildFavIndex(); syncBootSnapshotFromState(); closeModal(); renderShelf();
           if (isVis('online-detail')) updateDetailFavButton();
           toast('收藏設定已儲存 ✨');
         } catch (err) { toast('儲存失敗：' + err.message); }
@@ -1102,13 +1104,13 @@
       on('btn-fav-remove', 'onclick', async () => {
         try {
           state.favorites = (await api(`/api/favorites?key=${encodeURIComponent(working.key)}`, { method: 'DELETE' })).favorites || [];
-          rebuildFavIndex(); syncBootSnapshotFromState(); show('modal-overlay', false); renderActiveTab();
+          rebuildFavIndex(); syncBootSnapshotFromState(); closeModal(); renderActiveTab();
           if (isVis('online-detail')) updateDetailFavButton();
           toast('已移出收藏');
         } catch (err) { toast('操作失敗：' + err.message); }
       });
     };
-    renderBody(); show('modal-overlay', true);
+    renderBody(); openModal();
   }
 
   function openCategoryManager() {
@@ -1127,11 +1129,11 @@
       on('btn-save-cats', 'onclick', async () => {
         try {
           state.categories = (await postJson('/api/categories', { categories: cats })).categories || cats;
-          syncBootSnapshotFromState(); show('modal-overlay', false); renderShelf(); toast('書單分類已更新 🏷');
+          syncBootSnapshotFromState(); closeModal(); renderShelf(); toast('書單分類已更新 🏷');
         } catch (err) { toast('儲存失敗：' + err.message); }
       });
     };
-    renderBody(); show('modal-overlay', true);
+    renderBody(); openModal();
   }
 
   // ==================== TAB 2: 來源（雲端＋腳本） ====================
@@ -1376,6 +1378,96 @@
     if ($('detail-body')) $('detail-body').scrollTop = 0;
     renderDriveSeriesDetail();
   }
+  async function epubDescription(book, valid) {
+    if (book?.format?.toLowerCase() !== 'epub') return '';
+    const key = `${book.id}:${book.modifiedTime || ''}`;
+    let meta = novelMetaMemCache.get(key);
+    if (!meta) {
+      try {
+        const data = await api('/api/books/' + encodeURIComponent(book.id) + '/novel/meta');
+        if (!valid()) return '';
+        meta = { title: data.title, chapters: data.chapters, description: data.description || '' };
+        putBoundedMap(novelMetaMemCache, key, meta, 16);
+      } catch { return ''; }
+    }
+    return meta.description || '';
+  }
+
+  async function renderDescription(id, book, first, valid) {
+    const root = $(id);
+    if (!root || !book || !valid()) return;
+    const key = 'book:' + (first?.id || book.id);
+    const current = () => valid() && $(id) === root;
+    let value = state.descriptions[key] || await epubDescription(book, current);
+    if (!current()) return;
+    if (!value && !state.descriptions[key] && first && first.id !== book.id) {
+      value = await epubDescription(first, current);
+    }
+    if (!current()) return;
+    value = state.descriptions[key] || value;
+    root.observer?.disconnect();
+    root.innerHTML = value ? `<p class="description-text collapsed">${escapeHtml(value)}</p>
+      <button type="button" class="btn-secondary" aria-expanded="false" hidden>展開全文</button>` : '';
+    const paragraph = root.querySelector('p');
+    if (paragraph) {
+      const toggle = root.querySelector('button');
+      const measure = () => {
+        if (paragraph.classList.contains('collapsed')) toggle.hidden = paragraph.scrollHeight <= paragraph.clientHeight;
+      };
+      toggle.onclick = () => {
+        const folded = paragraph.classList.toggle('collapsed');
+        toggle.textContent = folded ? '展開全文' : '收合';
+        toggle.setAttribute('aria-expanded', String(!folded));
+        measure();
+      };
+      measure();
+      if (typeof ResizeObserver === 'function') {
+        root.observer = new ResizeObserver(measure);
+        root.observer.observe(paragraph);
+      }
+    }
+    const edit = root.nextElementSibling;
+    edit.textContent = value ? '✏️ 編輯說明' : '＋ 新增說明';
+    edit.onclick = () => editDescription(key, value, () => renderDescription(id, book, first, current));
+  }
+
+  function editDescription(key, value, refresh) {
+    $('modal-title').textContent = '編輯說明';
+    $('modal-body').innerHTML = `<textarea id="desc-input" aria-label="書籍說明" class="pref-textarea" rows="8" maxlength="4000"></textarea>
+      <div id="desc-count" class="muted"></div>
+      <div class="detail-actions"><button class="btn-primary" id="desc-save">儲存</button>
+      <button class="btn-secondary" id="desc-clear">清除自訂</button>
+      <button class="btn-secondary" id="desc-cancel">取消</button></div>`;
+    const input = $('desc-input'), save = $('desc-save'), clear = $('desc-clear');
+    input.value = value;
+    input.oninput = () => {
+      $('desc-count').textContent = input.value.length + ' / 4000';
+      save.disabled = input.value.length > 4000;
+    };
+    input.oninput();
+    const submit = async description => {
+      save.disabled = clear.disabled = input.disabled = true;
+      const descriptions = state.descriptions;
+      try {
+        await api('/api/descriptions', { method: 'PUT', body: JSON.stringify({ key, description }) });
+        if (descriptions !== state.descriptions) return;
+        if (description) descriptions[key] = description;
+        else delete descriptions[key];
+        syncBootSnapshotFromState();
+        if ($('desc-input') === input && isVis('modal-overlay')) closeModal();
+        refresh();
+      } catch (err) {
+        clear.disabled = input.disabled = false;
+        input.oninput();
+        toast('儲存說明失敗：' + err.message);
+      }
+    };
+    save.onclick = () => submit(input.value.trim());
+    clear.onclick = () => submit('');
+    $('desc-cancel').onclick = closeModal;
+    openModal(input);
+  }
+
   function renderDriveSeriesDetail() {
     const ser = state.driveDetailSeries;
     if (!ser) return;
@@ -1384,6 +1476,7 @@
     const { latestBook, latestProg: resumeProg } = latestBookProg(variant.books.map((x) => x.book));
     const resumeBook = latestBook || primaryBook;
     const favBook = resumeBook || primaryBook;
+    state.driveDetailFavBook = favBook;
     const favExists = Boolean(favBook && favByKey.has(driveFavKey(favBook.id)));
     $('detail-topbar-title').textContent = ser.title;
     const topFavBtn = $('detail-fav-btn');
@@ -1404,9 +1497,12 @@
         <div class="section-header" style="margin-bottom:6px"><span>切換來源／格式</span></div>
         <div class="chip-strip" style="margin-bottom:14px">${variantPills}</div>
         <div class="detail-actions">${resumeBook ? `<button id="btn-drive-detail-start" class="btn-primary" style="flex:1" type="button">${startLabel}</button>` : ''}<button id="btn-drive-detail-fav" class="btn-secondary" type="button">${favExists ? '🏷 管理收藏' : '♡ 加入收藏'}</button></div>
+        <div id="drive-description"></div><button type="button" class="btn-secondary description-edit"></button>
         <div class="section-header"><span>${variant.books.length > 1 ? `分卷／章節檔（共 ${variant.books.length} 份）` : '檔案內容'}</span></div>
         <div class="chapter-list">${volRows}</div>
       </div>`;
+    renderDescription('drive-description', resumeBook, primaryBook, () =>
+      state.driveDetailSeries === ser && state.driveDetailFavBook === resumeBook);
     $('detail-body').querySelectorAll('.drive-var-pill').forEach((btn) => { btn.onclick = () => { state.driveDetailVariantIdx = Number(btn.dataset.vidx); renderDriveSeriesDetail(); }; });
     if (resumeBook?.type === 'novel') on('btn-drive-detail-start', 'onpointerdown', () => prefetchDriveNovelOpen(resumeBook));
     on('btn-drive-detail-start', 'onclick', () => openDriveBook(resumeBook));
@@ -1670,7 +1766,7 @@
     on('btn-download-profile', 'onclick', () => { const u = $('profile-url-input').value.trim(); if (u) { window.location.href = `/api/mobileconfig?url=${encodeURIComponent(u)}`; toast('正在下載 iPhone 描述檔...'); } });
     on('btn-copy-uid', 'onclick', () => state.userId && copyText(state.userId, '已複製你的個人同步碼 📋'));
     on('btn-switch-uid', 'onclick', async () => {
-      const nextId = prompt('輸入要綁定的個人同步碼（6~36 碼英數字、- 或 _，與另一台裝置填同一組即可同步）：', state.userId || '');
+      const nextId = prompt('輸入要綁定的個人同步碼（12~64 碼英數字、- 或 _，與另一台裝置填同一組即可同步）：', state.userId || '');
       if (!nextId?.trim()) return;
       try { const res = await postJson('/api/profile/switch', { userId: nextId.trim() }); await applyProfileRes(res); toast(`已切換至個人同步碼：${res.userId}（${state.favorites.length} 部收藏）✅`); }
       catch (e) { toast('切換失敗：' + e.message); }
@@ -2250,7 +2346,7 @@
       if (!opened) { opened = await api(openURL, { signal: request.signal }); if (request.stale()) return; }
       state.novelChapters = opened.chapters || [];
       if (opened.title) { state.novelRawTitle = opened.title; $('novel-title').textContent = state.novelPrefs.opencc === 'twp' ? toTrad(opened.title) : opened.title; }
-      putBoundedMap(novelMetaMemCache, metaKey, { title: opened.title || book.title, chapters: state.novelChapters }, 16);
+      putBoundedMap(novelMetaMemCache, metaKey, { description: opened.description || '', title: opened.title || book.title, chapters: state.novelChapters }, 16);
       if (!state.novelChapters.length) { $('novel-content').innerHTML = '<div class="manga-loading">找不到可讀章節</div>'; return; }
       let startCh = typeof opened.chapter?.index === 'number' ? Math.max(0, Math.min(opened.chapter.index, state.novelChapters.length - 1)) : 0;
       if (startOverride && typeof startOverride === 'object') {
@@ -2587,14 +2683,19 @@
     driveScanPending = true;
     $('btn-drive-scan')?.classList.add('spinning');
     try {
-      await api('/api/scan?async=1', { method: 'POST' });
+      const res = await api('/api/scan?async=1', { method: 'POST' });
+      const targetSeq = Number(res?.scanSeq || 0);
+      const deadline = Date.now() + 180000;
       toast('正在背景掃描書庫…');
       let waitMs = 400;
       do {
-        await new Promise(resolve => setTimeout(resolve, waitMs));
+        await new Promise(resolve => setTimeout(resolve, Math.min(waitMs, deadline - Date.now())));
         waitMs = Math.min(2000, waitMs + 400);
-        state.stats = await api('/api/stats');
-      } while (state.stats.scanning);
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) return toast('掃描等待逾時，請稍後重新整理書庫');
+        state.stats = await api('/api/stats', { timeoutMs: Math.min(30000, remaining) });
+      } while (state.stats.scanning || state.stats.scanPending ||
+        (targetSeq > 0 && state.stats.completedScanSeq !== undefined && !(Number(state.stats.completedScanSeq) >= targetSeq)));
       const error = state.stats.lastError;
       await refreshBooks(true);
       renderActiveTab();
@@ -2626,7 +2727,7 @@
           coverUrl: item.imageUrl || '', author: author || '',
           chapters: ordered.map((c, idx) => ({ index: idx + 1, name: c.name, url: c.url })), ...extraOpts,
         });
-        show('modal-overlay', false);
+        closeModal();
         toast(typeof okMsg === 'function' ? okMsg(res) : okMsg);
         pollDetailArchiveJob(item.name, false, true);
       } catch (err) { toast('操作失敗：' + err.message); }
@@ -2663,7 +2764,7 @@
       on('btn-arch-range', 'onclick', () => submitArchive('/api/archive/start', { ...getRange(), incrementalOnly: Boolean($('arch-inc-check').checked), limit: isManga ? 20 : 80 }, '已加入背景爬進雲端佇列 ☁️'));
       $('modal-body').querySelectorAll('.arch-preset-btn').forEach((btn) => { btn.onclick = () => submitArchive('/api/archive/start', { limit: Number(btn.dataset.limit), incrementalOnly: false }, '已加入背景爬進雲端佇列 ☁️'); });
     };
-    renderBody(); show('modal-overlay', true);
+    renderBody(); openModal();
   }
 
   function extractArchiveJobs(payload) {
@@ -2725,7 +2826,7 @@
   async function openPCQueueModal() {
     $('modal-title').textContent = '🖥️ 家用電腦下載派單佇列';
     $('modal-body').innerHTML = '<div class="muted">載入中...</div>';
-    show('modal-overlay', true);
+    openModal();
     const renderQueue = async () => {
       try {
         const data = await api('/api/pc-queue/list'), tasks = data.tasks || [];
@@ -2753,7 +2854,7 @@
   async function openArchiveJobsModal() {
     $('modal-title').textContent = '☁️ 雲端歸檔任務紀錄';
     $('modal-body').innerHTML = '<div class="muted">載入中...</div>';
-    show('modal-overlay', true);
+    openModal();
     try {
       const jobs = (await api('/api/archive/jobs')).jobs || [];
       $('modal-body').innerHTML = !jobs.length
@@ -2766,7 +2867,7 @@
     const openedFromBrowse = state.sourceSubView === 'online' && state.activeSource?.id === src.id && !isVis('online-detail') && !isVis('novel-reader') && !isVis('manga-reader');
     $('modal-title').textContent = `⚙ ${src.name} — 設定 & Cookie`;
     $('modal-body').innerHTML = '<div class="muted">載入設定中...</div>';
-    show('modal-overlay', true);
+    openModal();
     try {
       const data = await api(`/api/sources/${src.id}/prefs`);
       const saved = data.saved || {}, defs = data.definitions || [], safeBase = safeHttpUrl(src.baseUrl);
@@ -2793,7 +2894,7 @@
         $('modal-body').querySelectorAll('.plugin-pref-select').forEach((el) => { payload[el.dataset.key] = el.value; });
         try {
           await postJson(`/api/sources/${src.id}/prefs`, payload);
-          show('modal-overlay', false);
+          closeModal();
           toast('來源設定已儲存！');
           if (openedFromDetail && state.detailItem) {
             onlineDetailCache.delete(`${src.id}:${state.detailItem.link}`);
@@ -2812,13 +2913,48 @@
       try {
         const res = await postJson('/api/sources/repos', { repos });
         state.repos = res.repos || repos; state.sources = res.sources || []; rebuildSourceIndex();
-        show('modal-overlay', false); renderActiveTab(); toast(`已載入 ${res.count} 個來源！`);
+        closeModal(); renderActiveTab(); toast(`已載入 ${res.count} 個來源！`);
       } catch (e) { toast('更新失敗：' + e.message); }
     });
-    show('modal-overlay', true);
+    openModal();
   }
 
   // --- Events & Scroll Lock ---
+  let modalTrigger = null;
+  function openModal(initial = $('modal-close')) {
+    if (!isVis('modal-overlay')) modalTrigger = document.activeElement;
+    show('modal-overlay', true);
+    initial.focus();
+  }
+  function closeModal() {
+    show('modal-overlay', false);
+    modalTrigger?.focus?.();
+    modalTrigger = null;
+    maybeApplyPendingSwReload();
+  }
+  function handleReaderKey(e) {
+    if (isVis('modal-overlay')) {
+      if (e.key === 'Escape') closeModal();
+      if (e.key === 'Tab') {
+        const dialog = $('modal-overlay');
+        const items = [...dialog.querySelectorAll('button, a[href], input, textarea, select, [tabindex]')]
+          .filter(x => !x.disabled && x.tabIndex >= 0 && x.getClientRects().length);
+        const i = items.indexOf(document.activeElement);
+        if (i < 0 || (e.shiftKey ? i === 0 : i === items.length - 1)) {
+          e.preventDefault();
+          (items[e.shiftKey ? items.length - 1 : 0] || dialog).focus();
+        }
+      }
+      return true;
+    }
+    if (e.key !== 'Enter' && e.key !== ' ') return false;
+    const card = e.target.closest?.('.book-card');
+    if (!card || e.target.closest('button,a,input,textarea,select')) return false;
+    e.preventDefault();
+    if (!e.repeat) card.click();
+    return true;
+  }
+
   function bindEvents() {
     document.querySelectorAll('.tabbar-btn').forEach((btn) => { btn.onclick = () => switchTab(btn.dataset.tab); });
     on('login-form', 'onsubmit', async (e) => {
@@ -2892,10 +3028,10 @@
     on('detail-fav-btn', 'onclick', () => {
       if (state.driveDetailSeries) {
         const v = state.driveDetailSeries.variants[state.driveDetailVariantIdx] || state.driveDetailSeries.variants[0];
-        if (v?.books[0]?.book) toggleDriveBookFavorite(v.books[0].book, state.driveDetailSeries.title);
+        const favBook = state.driveDetailFavBook || v.books[0]?.book;
+        if (favBook) toggleDriveBookFavorite(favBook, state.driveDetailSeries.title);
       } else handleDetailFavClick();
     });
-    const closeModal = () => { show('modal-overlay', false); maybeApplyPendingSwReload(); };
     on('modal-close', 'onclick', closeModal);
     on('modal-overlay', 'onclick', (e) => { if (e.target === $('modal-overlay')) closeModal(); });
 
@@ -3123,12 +3259,13 @@
     on('lightbox-close', 'onclick', () => show('lightbox', false));
     on('lightbox', 'onclick', (e) => { if (e.target === $('lightbox')) show('lightbox', false); });
     window.addEventListener('keydown', (e) => {
+      if (handleReaderKey(e)) return;
       if (isVis('manga-reader') && state.mangaMode !== 'webtoon') {
         if (e.key === 'ArrowRight' && !e.repeat && e.target !== $('manga-slider')) turnMangaPaged(state.mangaMode === 'rtl' ? -1 : 1);
         if (e.key === 'ArrowLeft' && !e.repeat && e.target !== $('manga-slider')) turnMangaPaged(state.mangaMode === 'rtl' ? 1 : -1);
       }
       if (e.key === 'Escape') {
-        ['lightbox', 'modal-overlay', 'novel-toc-drawer', 'novel-vol-drawer', 'novel-settings-sheet'].forEach((id) => show(id, false));
+        ['lightbox', 'novel-toc-drawer', 'novel-vol-drawer', 'novel-settings-sheet'].forEach((id) => show(id, false));
         updateNovelAudioLocateBtn();
       }
     });
@@ -3268,18 +3405,25 @@
   function loadAudioTrack(idx, { startSec = 0, startPct = null, autoplay = true } = {}) {
     const el = getAudioEl(), track = audioState.tracks[idx];
     if (!el || !track) return;
+    audioState.trackLoaded = false;
     audioState.trackIdx = idx; loadTrackTiming(track, idx);
     audioState.pendingSeekSec = startSec > 0 ? startSec : null;
     audioState.pendingStartPct = startSec > 0 || startPct == null ? null : Math.max(0, Math.min(1, Number(startPct) || 0));
     syncAudioTrackUI(); syncAudioTimeUI(startSec, 0);
+    if (track.mime && typeof el.canPlayType === 'function' && el.canPlayType(track.mime) === '') {
+      el.pause(); el.removeAttribute('src'); el.load();
+      syncAudioPlayButtons(); toast('此瀏覽器不支援此音訊格式');
+      return;
+    }
     el.src = track.streamUrl; el.playbackRate = audioState.rate; el.load();
     if (autoplay) el.play()?.catch?.(syncAudioPlayButtons);
     syncAudioPlayButtons();
   }
   function switchAudioTrack(nextIdx, { autoplay = true } = {}) {
     if (nextIdx < 0 || nextIdx >= audioState.tracks.length) return;
+    if (audioState.trackLoaded) saveAudioProgressNow({ beacon: false });
     loadAudioTrack(nextIdx, { startSec: 0, autoplay });
-    saveAudioProgressNow({ beacon: false });
+
   }
   function toggleAudioPlay() {
     const el = getAudioEl();
@@ -3338,6 +3482,7 @@
     sendProgress(payload, beacon, Boolean(beacon));
   }
   function scheduleAudioProgressSave() {
+    if (!audioState.trackLoaded) return;
     if (!audioState.book) return;
     const now = Date.now(), payload = buildAudioProgressPayload();
     if (!payload) return;
@@ -3349,6 +3494,7 @@
     if (!audioState.remoteSaveTimer) {
       audioState.remoteSaveTimer = setTimeout(() => {
         audioState.remoteSaveTimer = null;
+        if (!audioState.trackLoaded) return;
         const latest = buildAudioProgressPayload();
         if (!latest) return;
         writeLocalAudioProgress(latest.bookId, latest, false);
@@ -3358,6 +3504,7 @@
     }
   }
   function saveAudioProgressNow({ beacon = false } = {}) {
+    if (!audioState.trackLoaded) return;
     if (audioState.remoteSaveTimer) { clearTimeout(audioState.remoteSaveTimer); audioState.remoteSaveTimer = null; }
     const payload = buildAudioProgressPayload();
     if (!payload) return;
@@ -3519,6 +3666,7 @@
       <div class="detail-hero-wrap"><div class="detail-hero"><img class="detail-cover" src="${escapeAttr(bookCoverURL(book))}" onerror="this.style.visibility='hidden'" /><div class="detail-info"><div class="detail-title">${escapeHtml(ser.title)}</div><div class="detail-author" id="novel-home-author">${hasProg ? `${volLabel ? escapeHtml(volLabel) + ' · ' : ''}讀到第 ${(prog.chapter || 0) + 1} / ${prog.total} 章` : (chapters ? `${volLabel ? escapeHtml(volLabel) + ' · ' : ''}共 ${chapters.length} 章` : '載入章節中...')}</div><div class="detail-tags"><span class="detail-tag">小說</span>${ser.hasAudiobook ? '<span class="novel-home-audio-tag">🎧 有聲書</span>' : ''}</div></div></div></div>
       <div class="detail-inner">
         <div class="detail-actions"><button id="btn-novel-home-continue" class="btn-primary" style="flex:1" type="button">${hasProg ? '▶ 繼續閱讀' : '▶ 開始閱讀'}</button><button id="btn-novel-home-fav" class="btn-secondary" type="button">${isFav ? '♥ 已收藏' : '♡ 收藏'}</button></div>
+        <div id="novel-description"></div><button type="button" class="btn-secondary description-edit"></button>
         ${volumeEntries.length > 1 ? `<div class="novel-home-volume-head"><span>卷</span><button id="btn-novel-home-vol-reverse" class="btn-secondary novel-home-vol-reverse" type="button">${state.novelHomeVolReversed ? '正排' : '倒排'}</button></div><div id="novel-home-volume-list" class="novel-home-volume-list">${volListOrdered.map((x) => `<button class="novel-home-volume-btn ${x.book.id === book.id ? 'active' : ''}" data-vol-id="${escapeAttr(x.book.id)}" type="button"${x.book.id === book.id ? ' aria-current="true"' : ''} title="${escapeAttr(x.label)}">${escapeHtml(x.label)}</button>`).join('')}</div>` : ''}
         <div class="section-header"><span id="novel-home-ch-heading">章節目錄${volLabel ? `（${escapeHtml(volLabel)}${chapters ? `，共 ${chapters.length} 章` : ''}）` : (chapters ? `（共 ${chapters.length} 章）` : '')}</span></div>
         <div id="novel-home-ch-list" class="chapter-list">${chHtml(chapters)}</div>
@@ -3544,12 +3692,14 @@
         const opened = await api(novelOpenRequestURL(book));
         if (seq !== state.novelHomeSeq || state.novelHomeBook?.id !== book.id) return;
         chapters = opened.chapters || [];
-        putBoundedMap(novelMetaMemCache, metaKey, { title: opened.title || book.title, chapters }, 16);
+        putBoundedMap(novelMetaMemCache, metaKey, { description: opened.description || '', title: opened.title || book.title, chapters }, 16);
         if ($('novel-home-ch-heading')) $('novel-home-ch-heading').textContent = `章節目錄（${volLabel ? volLabel + '，' : ''}共 ${chapters.length} 章）`;
         if ($('novel-home-author') && !hasProg) $('novel-home-author').textContent = `${volLabel ? volLabel + ' · ' : ''}共 ${chapters.length} 章`;
         if ($('novel-home-ch-list')) $('novel-home-ch-list').innerHTML = chHtml(chapters);
       } catch (e) { if (seq === state.novelHomeSeq && state.novelHomeBook?.id === book.id && $('novel-home-ch-list')) $('novel-home-ch-list').innerHTML = `<div class="manga-loading">章節載入失敗：${escapeHtml(e.message)}</div>`; }
     }
+    await renderDescription('novel-description', book, volumeEntries[0]?.book, () =>
+      seq === state.novelHomeSeq && state.novelHomeBook?.id === book.id);
   }
 
   function matchChapterToTrack(chapterTitle, chapterIdx, tracks) {
@@ -3769,6 +3919,7 @@
     clearNovelAudioHighlight();
     const el = getAudioEl();
     if (el) { el.pause(); el.removeAttribute('src'); el.load(); }
+    audioState.trackLoaded = false;
     audioState.book = audioState.meta = audioState.pendingSeekSec = audioState.pendingStartPct = null; audioState.tracks = [];
     syncMiniBarVisibility(); syncAudioPlayButtons();
     if ('mediaSession' in navigator) try { navigator.mediaSession.playbackState = 'none'; navigator.mediaSession.metadata = null; } catch {}
@@ -3800,9 +3951,12 @@
     $('audio-mini-rw15')?.addEventListener('click', () => seekAudioBy(-15));
     $('audio-mini-close')?.addEventListener('click', stopAndCloseAudio);
     el.addEventListener('loadedmetadata', () => {
+      if (!audioState.book || !el.src || el.error || el.readyState === 0) return;
       el.playbackRate = audioState.rate;
       if (audioState.pendingSeekSec != null && Number.isFinite(el.duration) && el.duration > 0) { el.currentTime = Math.max(0, Math.min(Math.max(0, el.duration - 0.5), audioState.pendingSeekSec)); audioState.pendingSeekSec = null; }
       else if (audioState.pendingStartPct != null && Number.isFinite(el.duration) && el.duration > 0) { el.currentTime = Math.max(0, Math.min(el.duration - 0.25, audioState.pendingStartPct * el.duration)); audioState.pendingStartPct = null; }
+      audioState.trackLoaded = true;
+      saveAudioProgressNow({ beacon: false });
       syncAudioTimeUI(el.currentTime, el.duration); updateMediaSessionPosition();
     });
     el.addEventListener('play', () => { el.playbackRate = audioState.rate; syncAudioPlayButtons(); updateMediaSessionPosition(); });
@@ -3813,18 +3967,14 @@
       if (!el.paused && !el.ended) { syncNovelAudioSentenceHighlight(); scheduleAudioProgressSave(); }
     });
     el.addEventListener('ended', () => {
-      if (!audioState.book) return;
+      if (!audioState.trackLoaded || !audioState.book) return;
       saveAudioProgressNow({ beacon: false });
       if (audioState.trackIdx + 1 < audioState.tracks.length) {
-        const nextIdx = audioState.trackIdx + 1, nextTrack = audioState.tracks[nextIdx];
-        audioState.trackIdx = nextIdx; audioState.pendingSeekSec = audioState.pendingStartPct = null;
-        loadTrackTiming(nextTrack, nextIdx); syncAudioTrackUI(); syncAudioTimeUI(0, 0);
-        el.src = nextTrack.streamUrl; el.playbackRate = audioState.rate;
-        el.play()?.catch?.(syncAudioPlayButtons);
-        saveAudioProgressNow({ beacon: false });
+        const nextIdx = audioState.trackIdx + 1;
+        loadAudioTrack(nextIdx, { startSec: 0, autoplay: true });
       } else { syncAudioPlayButtons(); toast('已播放至最後一章'); }
     });
-    el.addEventListener('error', () => { if (audioState.book && el.src) { syncAudioPlayButtons(); toast('音訊載入失敗，請檢查網路或重試'); } });
+    el.addEventListener('error', () => { if (audioState.book && el.src) { audioState.trackLoaded = false; syncAudioPlayButtons(); toast([3, 4].includes(el.error?.code) ? '此瀏覽器不支援此音訊格式' : '音訊載入失敗，請檢查網路或重試'); } });
     document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden' && audioState.book) saveAudioProgressNow({ beacon: false }); });
     window.addEventListener('pagehide', () => { if (audioState.book) saveAudioProgressNow({ beacon: true }); });
   }
